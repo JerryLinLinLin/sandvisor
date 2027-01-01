@@ -1759,9 +1759,7 @@ public sealed partial class MainViewModel
             {
                 string templateId = sandboxId[maintPrefix.Length..];
                 bool isOpen = count > 0;
-                Library.UpdateTemplateEditorDesktopOpen(templateId, isOpen);
-                TemplateSoftwareModal.UpdateEditorDesktopOpen(templateId, isOpen);
-                TemplateEditPathModal.UpdateEditorDesktopOpen(templateId, isOpen);
+                UpdateEditorDesktopOpen(templateId, isOpen);
                 return;
             }
 
@@ -1776,6 +1774,14 @@ public sealed partial class MainViewModel
 
             Sandboxes.UpdateRailWindowCount(sandboxId, count);
         });
+    }
+
+    private void UpdateEditorDesktopOpen(string templateId, bool isOpen)
+    {
+        Library.UpdateTemplateEditorDesktopOpen(templateId, isOpen);
+        TemplateSoftwareModal.UpdateEditorDesktopOpen(templateId, isOpen);
+        TemplateEditPathModal.UpdateEditorDesktopOpen(templateId, isOpen);
+        Apps.RefreshTemplateEditorStates();
     }
 
     private void OnRailSessionError(string sandboxId, string message)
@@ -1827,9 +1833,7 @@ public sealed partial class MainViewModel
             if (isMaintenance)
             {
                 string restartingTemplateId = sandboxId[maintPrefix.Length..];
-                Library.UpdateTemplateEditorDesktopOpen(restartingTemplateId, isEditorDesktopOpen: false);
-                TemplateSoftwareModal.UpdateEditorDesktopOpen(restartingTemplateId, isEditorDesktopOpen: false);
-                TemplateEditPathModal.UpdateEditorDesktopOpen(restartingTemplateId, isEditorDesktopOpen: false);
+                UpdateEditorDesktopOpen(restartingTemplateId, isOpen: false);
             }
 
             return;
@@ -1867,9 +1871,7 @@ public sealed partial class MainViewModel
                     && (nowRebootingOrShuttingDown || _railController.GetTrackedWindowCount(sandboxId) == 0))
                 {
                     string restartingTemplateId = sandboxId[maintPrefix.Length..];
-                    Library.UpdateTemplateEditorDesktopOpen(restartingTemplateId, isEditorDesktopOpen: false);
-                    TemplateSoftwareModal.UpdateEditorDesktopOpen(restartingTemplateId, isEditorDesktopOpen: false);
-                    TemplateEditPathModal.UpdateEditorDesktopOpen(restartingTemplateId, isEditorDesktopOpen: false);
+                    UpdateEditorDesktopOpen(restartingTemplateId, isOpen: false);
                 }
 
                 return;
@@ -1895,9 +1897,7 @@ public sealed partial class MainViewModel
         if (isMaintenance)
         {
             string templateId = sandboxId[maintPrefix.Length..];
-            Library.UpdateTemplateEditorDesktopOpen(templateId, isEditorDesktopOpen: false);
-            TemplateSoftwareModal.UpdateEditorDesktopOpen(templateId, isEditorDesktopOpen: false);
-            TemplateEditPathModal.UpdateEditorDesktopOpen(templateId, isEditorDesktopOpen: false);
+            UpdateEditorDesktopOpen(templateId, isOpen: false);
 
             string templateName = templateId;
             if (_lastState is not null)

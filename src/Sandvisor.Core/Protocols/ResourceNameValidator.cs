@@ -31,4 +31,19 @@ public static class ResourceNameValidator
         normalizedName = trimmed;
         return true;
     }
+
+    /// <summary>
+    /// Turns a name that comes from a guest into one that <see cref="TryNormalize"/> accepts, so the app can be saved
+    /// under it later. Returns null when nothing readable is left.
+    /// </summary>
+    public static string? CleanGuestName(string? rawName)
+    {
+        string cleaned = string.Concat((rawName ?? string.Empty).Where(static ch => !char.IsControl(ch))).Trim();
+        if (cleaned.Length > MaxLength)
+        {
+            cleaned = cleaned[..MaxLength].TrimEnd();
+        }
+
+        return cleaned.Length == 0 ? null : cleaned;
+    }
 }

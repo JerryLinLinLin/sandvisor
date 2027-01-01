@@ -1,8 +1,8 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
              xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
              xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:views="clr-namespace:Sandvisor.App.Views"
              xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
              x:Name="AddAppWizardRoot"
              x:Class="Sandvisor.App.Views.AddAppWizardModalView"
@@ -239,166 +239,10 @@
             </StackPanel>
           </Border>
 
-          <!-- Embedded Software Store Split (Category Rail + True Virtualized 2-Column Catalog List) -->
-          <Grid Grid.Row="2" ColumnDefinitions="154,1,*">
-            <!-- Categories Rail -->
-            <ScrollViewer Grid.Column="0"
-                          HorizontalScrollBarVisibility="Disabled"
-                          VerticalScrollBarVisibility="Auto">
-              <ItemsControl Margin="10,10" ItemsSource="{Binding WizardCategories}">
-                <ItemsControl.ItemTemplate>
-                  <DataTemplate x:DataType="vm:WizardCategoryOption">
-                    <Button Classes="NavBtn"
-                            Classes.Active="{Binding IsSelected}"
-                            Height="31"
-                            Margin="0,1"
-                            Command="{Binding #AddAppWizardRoot.((vm:AppsViewModel)DataContext).SelectWizardCategoryCommand}"
-                            CommandParameter="{Binding}">
-                      <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                        <controls:SvgIcon Kind="{Binding IconKind}" IconSize="14.5" />
-                        <TextBlock Text="{Binding DisplayName}"
-                                   FontSize="12.5"
-                                   TextTrimming="CharacterEllipsis"
-                                   VerticalAlignment="Center" />
-                      </StackPanel>
-                    </Button>
-                  </DataTemplate>
-                </ItemsControl.ItemTemplate>
-              </ItemsControl>
-            </ScrollViewer>
-
-            <Border Grid.Column="1" Background="{DynamicResource LineBrush}" />
-
-            <!-- Search + Virtualized 2-Column App Store Cards -->
-            <Grid Grid.Column="2" RowDefinitions="Auto,*">
-              <Border Grid.Row="0" Padding="14,12,16,8">
-                <Panel Height="29">
-                  <TextBox x:Name="WizardStoreSearchBox"
-                           Classes="OverviewSearchField"
-                           Text="{Binding WizardStoreSearch, Mode=TwoWay}"
-                           PlaceholderText="{Binding AppsSearchPlaceholder, Source={x:Static loc:Loc.Instance}}" />
-                  <controls:SvgIcon Kind="Search"
-                                    IconSize="13.5"
-                                    Foreground="{DynamicResource InkMutedBrush}"
-                                    HorizontalAlignment="Left"
-                                    VerticalAlignment="Center"
-                                    Margin="9,0,0,0"
-                                    IsHitTestVisible="False" />
-                </Panel>
-              </Border>
-
-              <appControls:RecyclingListBox x:Name="WizardStoreCardsControl"
-                                            Grid.Row="1"
-                                            Classes="WizardVirtualList"
-                                            ItemsSource="{Binding WizardStoreRows}"
-                                            ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                                            ScrollViewer.VerticalScrollBarVisibility="Auto">
-                <ListBox.ItemsPanel>
-                  <ItemsPanelTemplate>
-                    <VirtualizingStackPanel CacheLength="0.25" />
-                  </ItemsPanelTemplate>
-                </ListBox.ItemsPanel>
-                <ListBox.DataTemplates>
-                  <DataTemplate DataType="vm:AddAppStoreCardViewModel">
-                    <Button Classes="WizardStoreCard"
-                            Classes.Selected="{Binding IsSelected}"
-                            Command="{Binding #AddAppWizardRoot.((vm:AppsViewModel)DataContext).ToggleWizardStoreCardCommand}"
-                            CommandParameter="{Binding}">
-                      <Grid ColumnDefinitions="Auto,10,*,Auto">
-                        <Border Grid.Column="0"
-                                Width="32"
-                                Height="32"
-                                CornerRadius="7"
-                                Background="{DynamicResource SubtleBgBrush}"
-                                VerticalAlignment="Center">
-                          <Panel HorizontalAlignment="Center" VerticalAlignment="Center">
-                            <Border Width="28"
-                                    Height="28"
-                                    CornerRadius="6"
-                                    Padding="3"
-                                    Background="{DynamicResource AppIconLightPlateBgBrush}"
-                                    IsVisible="{Binding ShowLightIconPlate}">
-                              <Image Source="{Binding IconBitmap}"
-                                     Width="22"
-                                     Height="22"
-                                     Stretch="Uniform"
-                                     RenderOptions.BitmapInterpolationMode="HighQuality" />
-                            </Border>
-                            <Image Source="{Binding IconBitmap}"
-                                   Width="22"
-                                   Height="22"
-                                   Stretch="Uniform"
-                                   RenderOptions.BitmapInterpolationMode="HighQuality"
-                                   IsVisible="{Binding ShowBareIcon}" />
-                            <controls:SvgIcon Kind="Package"
-                                              IconSize="15"
-                                              Foreground="{DynamicResource InkMutedBrush}"
-                                              IsVisible="{Binding HasNoIcon}" />
-                          </Panel>
-                        </Border>
-
-                        <StackPanel Grid.Column="2" Spacing="2" VerticalAlignment="Center">
-                          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
-                            <TextBlock Grid.Column="0"
-                                       Text="{Binding DisplayName}"
-                                       FontSize="12.5"
-                                       FontWeight="Medium"
-                                       TextTrimming="CharacterEllipsis"
-                                       VerticalAlignment="Center" />
-                            <Border Grid.Column="1"
-                                    IsVisible="{Binding ShowStatusTag}"
-                                    CornerRadius="4"
-                                    Padding="5,1"
-                                    Background="{DynamicResource SubtleBgBrush}"
-                                    BorderBrush="{DynamicResource LineBrush}"
-                                    BorderThickness="1"
-                                    VerticalAlignment="Center">
-                              <TextBlock Text="{Binding StatusTagText}"
-                                         FontSize="10"
-                                         Foreground="{DynamicResource InkMutedBrush}" />
-                            </Border>
-                          </Grid>
-                          <TextBlock Text="{Binding Summary}"
-                                     FontSize="11"
-                                     Foreground="{DynamicResource InkMutedBrush}"
-                                     TextTrimming="CharacterEllipsis" />
-                        </StackPanel>
-
-                        <Border Grid.Column="3"
-                                Classes="WizardCardCheckBadge"
-                                Width="18"
-                                Height="18"
-                                CornerRadius="9"
-                                Background="{DynamicResource AccentBrush}"
-                                IsVisible="{Binding IsSelected}"
-                                VerticalAlignment="Center"
-                                Margin="6,0,0,0">
-                          <controls:SvgIcon Kind="Check"
-                                            IconSize="11"
-                                            StrokeThickness="2.2"
-                                            Foreground="#FFFFFF"
-                                            HorizontalAlignment="Center"
-                                            VerticalAlignment="Center" />
-                        </Border>
-                      </Grid>
-                    </Button>
-                  </DataTemplate>
-
-                  <DataTemplate DataType="vm:WizardStorePairRow">
-                    <Grid ColumnDefinitions="*,8,*" Margin="0,0,0,8">
-                      <ContentControl Grid.Column="0"
-                                      Content="{Binding Left}"
-                                      HorizontalContentAlignment="Stretch" />
-                      <ContentControl Grid.Column="2"
-                                      IsVisible="{Binding HasRight}"
-                                      Content="{Binding Right}"
-                                      HorizontalContentAlignment="Stretch" />
-                    </Grid>
-                  </DataTemplate>
-                </ListBox.DataTemplates>
-              </appControls:RecyclingListBox>
-            </Grid>
-          </Grid>
+          <!-- The software store shared with the template editor -->
+          <views:SoftwareStoreView x:Name="WizardStoreView"
+                                   Grid.Row="2"
+                                   DataContext="{Binding WizardStore}" />
         </Grid>
 
         <!-- STEP 2: LAUNCH SETUP & SHORTCUT PREVIEW -->
@@ -436,167 +280,7 @@
               </Grid>
             </Border>
 
-            <!-- Default Run Mode -->
-            <Grid ColumnDefinitions="*,Auto">
-              <TextBlock Grid.Column="0"
-                         Text="{Binding AppsSettingsRunMode, Source={x:Static loc:Loc.Instance}}"
-                         FontSize="13"
-                         Foreground="{DynamicResource InkBrush}"
-                         VerticalAlignment="Center" />
-              <Border Grid.Column="1" Classes="SegTrack">
-                <StackPanel Orientation="Horizontal" Spacing="2">
-                  <Button Classes="SegBtn"
-                          Classes.Active="{Binding IsWizardLifeAsk}"
-                          Command="{Binding SetWizardLifeAskCommand}"
-                          Content="{Binding AppsSettingsRunModeAsk, Source={x:Static loc:Loc.Instance}}" />
-                  <Button Classes="SegBtn"
-                          Classes.Active="{Binding IsWizardLifeTemp}"
-                          Command="{Binding SetWizardLifeTempCommand}"
-                          Content="{Binding AppsSettingsRunModeTemp, Source={x:Static loc:Loc.Instance}}" />
-                  <Button Classes="SegBtn"
-                          Classes.Active="{Binding IsWizardLifePersist}"
-                          Command="{Binding SetWizardLifePersistCommand}"
-                          Content="{Binding AppsSettingsRunModePersist, Source={x:Static loc:Loc.Instance}}" />
-                </StackPanel>
-              </Border>
-            </Grid>
-
-            <!-- Network -->
-            <Grid ColumnDefinitions="*,Auto">
-              <TextBlock Grid.Column="0"
-                         Text="{Binding AppsSettingsNetwork, Source={x:Static loc:Loc.Instance}}"
-                         FontSize="13"
-                         Foreground="{DynamicResource InkBrush}"
-                         VerticalAlignment="Center" />
-              <Border Grid.Column="1" Classes="SegTrack">
-                <StackPanel Orientation="Horizontal" Spacing="2">
-                  <Button Classes="SegBtn"
-                          Classes.Active="{Binding IsWizardNetOffline}"
-                          Command="{Binding SetWizardNetOfflineCommand}"
-                          Content="{Binding HomePrefOffline, Source={x:Static loc:Loc.Instance}}" />
-                  <Button Classes="SegBtn"
-                          Classes.Active="{Binding IsWizardNetInternet}"
-                          Command="{Binding SetWizardNetInternetCommand}"
-                          Content="{Binding HomePrefInternetOnly, Source={x:Static loc:Loc.Instance}}" />
-                  <Button Classes="SegBtn"
-                          Classes.Active="{Binding IsWizardNetCustom}"
-                          Command="{Binding OpenWizardCustomNetworkCommand}"
-                          Content="{Binding HomePrefCustomNet, Source={x:Static loc:Loc.Instance}}" />
-                </StackPanel>
-              </Border>
-            </Grid>
-
-            <!-- Behavior Monitoring (Default OFF) -->
-            <Grid ColumnDefinitions="*,Auto">
-              <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                <TextBlock Text="{Binding AppsSettingsMonitoring, Source={x:Static loc:Loc.Instance}}"
-                           FontSize="13"
-                           Foreground="{DynamicResource InkBrush}"
-                           VerticalAlignment="Center" />
-                <controls:InfoTip Tip="{Binding AppsSettingsMonitoringTip, Source={x:Static loc:Loc.Instance}}" />
-              </StackPanel>
-              <ToggleButton x:Name="WizardMonitoringToggle"
-                            Grid.Column="1"
-                            Classes="FlatToggle"
-                            IsChecked="{Binding WizardBehaviorMonitoring, Mode=TwoWay}" />
-            </Grid>
-
-            <Border Height="1" Background="{DynamicResource LineBrush}" />
-
-            <!-- Desktop & Start Menu Shortcuts -->
-            <Grid ColumnDefinitions="*,Auto">
-              <TextBlock Grid.Column="0"
-                         Text="{Binding AppsSettingsDesktopShortcut, Source={x:Static loc:Loc.Instance}}"
-                         FontSize="13"
-                         Foreground="{DynamicResource InkBrush}"
-                         VerticalAlignment="Center" />
-              <ToggleButton x:Name="WizardDesktopShortcutToggle"
-                            Grid.Column="1"
-                            Classes="FlatToggle"
-                            IsChecked="{Binding WizardCreateDesktopShortcut, Mode=TwoWay}" />
-            </Grid>
-
-            <Grid ColumnDefinitions="*,Auto">
-              <TextBlock Grid.Column="0"
-                         Text="{Binding AppsSettingsStartMenuShortcut, Source={x:Static loc:Loc.Instance}}"
-                         FontSize="13"
-                         Foreground="{DynamicResource InkBrush}"
-                         VerticalAlignment="Center" />
-              <ToggleButton x:Name="WizardStartMenuShortcutToggle"
-                            Grid.Column="1"
-                            Classes="FlatToggle"
-                            IsChecked="{Binding WizardCreateStartMenuShortcut, Mode=TwoWay}" />
-            </Grid>
-
-            <!-- Live Badged Shortcut Icon Preview -->
-            <Border CornerRadius="10"
-                    Background="{DynamicResource SubtleBgBrush}"
-                    BorderBrush="{DynamicResource LineBrush}"
-                    BorderThickness="1"
-                    Padding="16,12">
-              <Grid ColumnDefinitions="Auto,14,*">
-                <Panel Grid.Column="0" Width="48" Height="48" VerticalAlignment="Center">
-                  <Border Width="44"
-                          Height="44"
-                          CornerRadius="9"
-                          Padding="4"
-                          Background="{DynamicResource AppIconLightPlateBgBrush}"
-                          HorizontalAlignment="Left"
-                          VerticalAlignment="Top"
-                          IsVisible="{Binding ShowWizardPreviewLightPlate}">
-                    <Image Source="{Binding WizardPreviewAppIcon}"
-                           Width="36"
-                           Height="36"
-                           Stretch="Uniform"
-                           RenderOptions.BitmapInterpolationMode="HighQuality" />
-                  </Border>
-                  <Image Source="{Binding WizardPreviewAppIcon}"
-                         Width="44"
-                         Height="44"
-                         Stretch="Uniform"
-                         RenderOptions.BitmapInterpolationMode="HighQuality"
-                         HorizontalAlignment="Left"
-                         VerticalAlignment="Top"
-                         IsVisible="{Binding ShowWizardPreviewBareIcon}" />
-                  <Border Width="44"
-                          Height="44"
-                          CornerRadius="9"
-                          Background="{DynamicResource MainBgBrush}"
-                          BorderBrush="{DynamicResource LineBrush}"
-                          BorderThickness="1"
-                          HorizontalAlignment="Left"
-                          VerticalAlignment="Top"
-                          IsVisible="{Binding !HasWizardPreviewIcon}">
-                    <controls:SvgIcon Kind="LayoutGrid"
-                                      IconSize="20"
-                                      Foreground="{DynamicResource InkMutedBrush}"
-                                      HorizontalAlignment="Center"
-                                      VerticalAlignment="Center" />
-                  </Border>
-                  <Border Width="20"
-                          Height="20"
-                          CornerRadius="5.5"
-                          Background="#FFFFFF"
-                          BorderBrush="{DynamicResource LineStrongBrush}"
-                          BorderThickness="0.75"
-                          Padding="1.5"
-                          HorizontalAlignment="Right"
-                          VerticalAlignment="Bottom">
-                    <controls:BrandLogo Width="16" Height="16" />
-                  </Border>
-                </Panel>
-
-                <StackPanel Grid.Column="2" Spacing="3" VerticalAlignment="Center">
-                  <TextBlock Text="{Binding AppsWizardShortcutPreviewTitle, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="12.5"
-                             FontWeight="SemiBold" />
-                  <TextBlock Text="{Binding AppsWizardShortcutPreviewCaption, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="11.5"
-                             Foreground="{DynamicResource InkSecondaryBrush}"
-                             TextWrapping="Wrap" />
-                </StackPanel>
-              </Grid>
-            </Border>
+            <views:AppLaunchSetupView />
           </StackPanel>
         </ScrollViewer>
 
@@ -634,6 +318,13 @@
                        FontSize="12.5"
                        Foreground="{DynamicResource InkSecondaryBrush}"
                        HorizontalAlignment="Center" />
+            <TextBlock x:Name="WizardCompletedNoteText"
+                       Text="{Binding WizardCompletedNote}"
+                       IsVisible="{Binding HasWizardCompletedNote}"
+                       FontSize="12.5"
+                       Foreground="{DynamicResource InkSecondaryBrush}"
+                       TextAlignment="Center"
+                       TextWrapping="Wrap" />
           </StackPanel>
 
           <ItemsControl ItemsSource="{Binding WizardProgressSteps}">
@@ -691,6 +382,11 @@
                        TextWrapping="Wrap" />
           </Border>
         </StackPanel>
+
+        <!-- App details, over the store -->
+        <views:StoreDetailDrawerView x:Name="DetailDrawerHost"
+                                     Classes="HasFooter"
+                                     DataContext="{Binding WizardStore}" />
       </Panel>
 
       <!-- FOOTER -->
@@ -702,27 +398,19 @@
               BorderThickness="0,1,0,0">
         <Panel>
           <!-- Step 1 Footer: Strictly concise "Next" primary button -->
-          <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding IsWizardStep1}">
-            <Grid Grid.Column="0"
-                  ColumnDefinitions="Auto,*"
-                  ColumnSpacing="8"
-                  Margin="0,0,12,0"
-                  VerticalAlignment="Center">
-              <TextBlock Grid.Column="0"
-                         Text="{Binding WizardSelectedCountText}"
-                         FontSize="12.5"
-                         FontWeight="Medium"
-                         Foreground="{DynamicResource InkBrush}"
-                         VerticalAlignment="Center" />
-              <TextBlock Grid.Column="1"
-                         Text="{Binding WizardStep1FooterHint}"
-                         IsVisible="{Binding CanWizardAdvanceFromStep1}"
-                         FontSize="12"
-                         Foreground="{DynamicResource InkMutedBrush}"
-                         TextTrimming="CharacterEllipsis"
-                         VerticalAlignment="Center" />
-            </Grid>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+          <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12" IsVisible="{Binding IsWizardStep1}">
+            <views:SoftwareStoreSelectionView x:Name="WizardStoreSelection"
+                                              Grid.Column="0"
+                                              DataContext="{Binding WizardStore}" />
+            <TextBlock Grid.Column="1"
+                       Text="{Binding WizardStep1FooterHint}"
+                       IsVisible="{Binding CanWizardAdvanceFromStep1}"
+                       FontSize="12"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       HorizontalAlignment="Right"
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center" />
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
               <Button Classes="BtnQuiet"
                       Command="{Binding CloseAddAppWizardCommand}"
                       Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />

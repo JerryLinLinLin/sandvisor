@@ -1,0 +1,172 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.AppLaunchSetupView"
+             x:DataType="vm:AppsViewModel">
+
+  <StackPanel Spacing="16">
+    <!-- Default Run Mode -->
+    <Grid ColumnDefinitions="*,Auto">
+      <TextBlock Grid.Column="0"
+                 Text="{Binding AppsSettingsRunMode, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="13"
+                 Foreground="{DynamicResource InkBrush}"
+                 VerticalAlignment="Center" />
+      <Border Grid.Column="1" Classes="SegTrack">
+        <StackPanel Orientation="Horizontal" Spacing="2">
+          <Button Classes="SegBtn"
+                  Classes.Active="{Binding IsWizardLifeAsk}"
+                  Command="{Binding SetWizardLifeAskCommand}"
+                  Content="{Binding AppsSettingsRunModeAsk, Source={x:Static loc:Loc.Instance}}" />
+          <Button Classes="SegBtn"
+                  Classes.Active="{Binding IsWizardLifeTemp}"
+                  Command="{Binding SetWizardLifeTempCommand}"
+                  Content="{Binding AppsSettingsRunModeTemp, Source={x:Static loc:Loc.Instance}}" />
+          <Button Classes="SegBtn"
+                  Classes.Active="{Binding IsWizardLifePersist}"
+                  Command="{Binding SetWizardLifePersistCommand}"
+                  Content="{Binding AppsSettingsRunModePersist, Source={x:Static loc:Loc.Instance}}" />
+        </StackPanel>
+      </Border>
+    </Grid>
+
+    <!-- Network -->
+    <Grid ColumnDefinitions="*,Auto">
+      <TextBlock Grid.Column="0"
+                 Text="{Binding AppsSettingsNetwork, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="13"
+                 Foreground="{DynamicResource InkBrush}"
+                 VerticalAlignment="Center" />
+      <Border Grid.Column="1" Classes="SegTrack">
+        <StackPanel Orientation="Horizontal" Spacing="2">
+          <Button Classes="SegBtn"
+                  Classes.Active="{Binding IsWizardNetOffline}"
+                  Command="{Binding SetWizardNetOfflineCommand}"
+                  Content="{Binding HomePrefOffline, Source={x:Static loc:Loc.Instance}}" />
+          <Button Classes="SegBtn"
+                  Classes.Active="{Binding IsWizardNetInternet}"
+                  Command="{Binding SetWizardNetInternetCommand}"
+                  Content="{Binding HomePrefInternetOnly, Source={x:Static loc:Loc.Instance}}" />
+          <Button Classes="SegBtn"
+                  Classes.Active="{Binding IsWizardNetCustom}"
+                  Command="{Binding OpenWizardCustomNetworkCommand}"
+                  Content="{Binding HomePrefCustomNet, Source={x:Static loc:Loc.Instance}}" />
+        </StackPanel>
+      </Border>
+    </Grid>
+
+    <!-- Behavior Monitoring (Default OFF) -->
+    <Grid ColumnDefinitions="*,Auto">
+      <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+        <TextBlock Text="{Binding AppsSettingsMonitoring, Source={x:Static loc:Loc.Instance}}"
+                   FontSize="13"
+                   Foreground="{DynamicResource InkBrush}"
+                   VerticalAlignment="Center" />
+        <controls:InfoTip Tip="{Binding AppsSettingsMonitoringTip, Source={x:Static loc:Loc.Instance}}" />
+      </StackPanel>
+      <ToggleButton x:Name="WizardMonitoringToggle"
+                    Grid.Column="1"
+                    Classes="FlatToggle"
+                    IsChecked="{Binding WizardBehaviorMonitoring, Mode=TwoWay}" />
+    </Grid>
+
+    <Border Height="1" Background="{DynamicResource LineBrush}" />
+
+    <!-- Desktop & Start Menu Shortcuts -->
+    <Grid ColumnDefinitions="*,Auto">
+      <TextBlock Grid.Column="0"
+                 Text="{Binding AppsSettingsDesktopShortcut, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="13"
+                 Foreground="{DynamicResource InkBrush}"
+                 VerticalAlignment="Center" />
+      <ToggleButton x:Name="WizardDesktopShortcutToggle"
+                    Grid.Column="1"
+                    Classes="FlatToggle"
+                    IsChecked="{Binding WizardCreateDesktopShortcut, Mode=TwoWay}" />
+    </Grid>
+
+    <Grid ColumnDefinitions="*,Auto">
+      <TextBlock Grid.Column="0"
+                 Text="{Binding AppsSettingsStartMenuShortcut, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="13"
+                 Foreground="{DynamicResource InkBrush}"
+                 VerticalAlignment="Center" />
+      <ToggleButton x:Name="WizardStartMenuShortcutToggle"
+                    Grid.Column="1"
+                    Classes="FlatToggle"
+                    IsChecked="{Binding WizardCreateStartMenuShortcut, Mode=TwoWay}" />
+    </Grid>
+
+    <!-- Live Badged Shortcut Icon Preview -->
+    <Border CornerRadius="10"
+            Background="{DynamicResource SubtleBgBrush}"
+            BorderBrush="{DynamicResource LineBrush}"
+            BorderThickness="1"
+            Padding="16,12">
+      <Grid ColumnDefinitions="Auto,14,*">
+        <Panel Grid.Column="0" Width="48" Height="48" VerticalAlignment="Center">
+          <Border Width="44"
+                  Height="44"
+                  CornerRadius="9"
+                  Padding="4"
+                  Background="{DynamicResource AppIconLightPlateBgBrush}"
+                  HorizontalAlignment="Left"
+                  VerticalAlignment="Top"
+                  IsVisible="{Binding ShowWizardPreviewLightPlate}">
+            <Image Source="{Binding WizardPreviewAppIcon}"
+                   Width="36"
+                   Height="36"
+                   Stretch="Uniform"
+                   RenderOptions.BitmapInterpolationMode="HighQuality" />
+          </Border>
+          <Image Source="{Binding WizardPreviewAppIcon}"
+                 Width="44"
+                 Height="44"
+                 Stretch="Uniform"
+                 RenderOptions.BitmapInterpolationMode="HighQuality"
+                 HorizontalAlignment="Left"
+                 VerticalAlignment="Top"
+                 IsVisible="{Binding ShowWizardPreviewBareIcon}" />
+          <Border Width="44"
+                  Height="44"
+                  CornerRadius="9"
+                  Background="{DynamicResource MainBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  HorizontalAlignment="Left"
+                  VerticalAlignment="Top"
+                  IsVisible="{Binding !HasWizardPreviewIcon}">
+            <controls:SvgIcon Kind="LayoutGrid"
+                              IconSize="20"
+                              Foreground="{DynamicResource InkMutedBrush}"
+                              HorizontalAlignment="Center"
+                              VerticalAlignment="Center" />
+          </Border>
+          <Border Width="20"
+                  Height="20"
+                  CornerRadius="5.5"
+                  Background="#FFFFFF"
+                  BorderBrush="{DynamicResource LineStrongBrush}"
+                  BorderThickness="0.75"
+                  Padding="1.5"
+                  HorizontalAlignment="Right"
+                  VerticalAlignment="Bottom">
+            <controls:BrandLogo Width="16" Height="16" />
+          </Border>
+        </Panel>
+
+        <StackPanel Grid.Column="2" Spacing="3" VerticalAlignment="Center">
+          <TextBlock Text="{Binding AppsWizardShortcutPreviewTitle, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12.5"
+                     FontWeight="SemiBold" />
+          <TextBlock Text="{Binding AppsWizardShortcutPreviewCaption, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="11.5"
+                     Foreground="{DynamicResource InkSecondaryBrush}"
+                     TextWrapping="Wrap" />
+        </StackPanel>
+      </Grid>
+    </Border>
+  </StackPanel>
+</UserControl>

@@ -410,6 +410,8 @@ public sealed partial class MainWindow : Window
         UnmountHost(AppRunningChoiceHost);
         UnmountHost(AppSettingsModalHost);
         UnmountHost(AddAppWizardModalHost);
+        UnmountHost(NewAppsHost);
+        UnmountHost(ManualInstallHost);
         UnmountHost(TemplateBlockingHost);
         UnmountHost(CustomNetworkEditorHost);
         UnmountHost(LicensesContentHost);
@@ -953,9 +955,23 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            if (_viewModel.Apps.IsManualInstallDialogOpen)
+            {
+                _viewModel.Apps.CloseManualInstallDialogCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
             if (_viewModel.IsCustomNetworkDialogOpen)
             {
                 _viewModel.CustomNetworkDialog.CancelCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
+            if (_viewModel.Apps.IsNewAppsModalOpen)
+            {
+                _viewModel.Apps.CloseNewAppsCommand.Execute(null);
                 e.Handled = true;
                 return;
             }
@@ -983,7 +999,15 @@ public sealed partial class MainWindow : Window
 
             if (_viewModel.Apps.IsAddAppWizardOpen)
             {
-                _viewModel.Apps.CloseAddAppWizardCommand.Execute(null);
+                if (_viewModel.Apps.WizardStore.IsDetailDrawerOpen)
+                {
+                    _viewModel.Apps.WizardStore.CloseDetail();
+                }
+                else
+                {
+                    _viewModel.Apps.CloseAddAppWizardCommand.Execute(null);
+                }
+
                 e.Handled = true;
                 return;
             }
@@ -997,9 +1021,9 @@ public sealed partial class MainWindow : Window
 
             if (_viewModel.IsTemplateSoftwareModalOpen)
             {
-                if (_viewModel.TemplateSoftwareModal.IsDetailDrawerOpen)
+                if (_viewModel.TemplateSoftwareModal.Store.IsDetailDrawerOpen)
                 {
-                    _viewModel.TemplateSoftwareModal.CloseDetailDrawerCommand.Execute(null);
+                    _viewModel.TemplateSoftwareModal.Store.CloseDetail();
                 }
                 else
                 {
@@ -1291,6 +1315,24 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnNewAppsBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, NewAppsBackdrop))
+        {
+            _viewModel.Apps.CloseNewAppsCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void OnManualInstallBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, ManualInstallBackdrop))
+        {
+            _viewModel.Apps.CloseManualInstallDialogCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
     private void OnTemplateBlockingBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
     {
         if (ReferenceEquals(e.Source, TemplateBlockingBackdrop))
@@ -1311,6 +1353,8 @@ public sealed partial class MainWindow : Window
             or nameof(AppsViewModel.IsRunningChoiceModalOpen)
             or nameof(AppsViewModel.IsAppSettingsModalOpen)
             or nameof(AppsViewModel.IsAddAppWizardOpen)
+            or nameof(AppsViewModel.IsNewAppsModalOpen)
+            or nameof(AppsViewModel.IsManualInstallDialogOpen)
             or nameof(AppsViewModel.IsTemplateBlockingDialogOpen))
         {
             SyncModalHosts();
@@ -1697,6 +1741,36 @@ public sealed partial class MainWindow : Window
         else
         {
             UnmountHost(AddAppWizardModalHost);
+        }
+
+        if (_viewModel.Apps.IsNewAppsModalOpen)
+        {
+            if (NewAppsHost.Content is not NewAppsModalView)
+            {
+                NewAppsHost.Content = new NewAppsModalView
+                {
+                    DataContext = _viewModel.Apps,
+                };
+            }
+        }
+        else
+        {
+            UnmountHost(NewAppsHost);
+        }
+
+        if (_viewModel.Apps.IsManualInstallDialogOpen)
+        {
+            if (ManualInstallHost.Content is not ManualInstallDialog)
+            {
+                ManualInstallHost.Content = new ManualInstallDialog
+                {
+                    DataContext = _viewModel.Apps,
+                };
+            }
+        }
+        else
+        {
+            UnmountHost(ManualInstallHost);
         }
 
         if (_viewModel.Apps.IsTemplateBlockingDialogOpen)

@@ -1,0 +1,57 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.SoftwareStoreSelectionView"
+             x:DataType="vm:SoftwareStoreViewModel">
+
+  <!-- What is picked so far. Sits in the footer of each window that hosts the store. -->
+  <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+    <TextBlock x:Name="StoreSelectedCountText"
+               Text="{Binding SelectedCountText}"
+               FontSize="12.5"
+               FontWeight="Medium"
+               Foreground="{DynamicResource InkBrush}"
+               VerticalAlignment="Center" />
+
+    <StackPanel Orientation="Horizontal"
+                Spacing="4"
+                VerticalAlignment="Center"
+                Background="Transparent"
+                IsVisible="{Binding HasSelection}"
+                ToolTip.Tip="{Binding SelectedAppsTooltip}">
+      <ItemsControl ItemsSource="{Binding SelectedPreviewIcons}">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate>
+            <StackPanel Orientation="Horizontal" Spacing="4" />
+          </ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+        <ItemsControl.ItemTemplate>
+          <DataTemplate x:DataType="vm:SelectedAppPreviewItem">
+            <controls:AppIcon Source="{Binding IconBitmap}"
+                              FallbackGlyph="{Binding FallbackGlyph}"
+                              NeedsLightBackdrop="{Binding NeedsLightBackdrop}"
+                              BoxSize="22"
+                              IconSize="15"
+                              BoxCornerRadius="5" />
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+      <TextBlock Text="{Binding SelectedOverflowText}"
+                 IsVisible="{Binding HasSelectedOverflow}"
+                 FontFamily="{StaticResource MonoFontFamily}"
+                 FontSize="11"
+                 Foreground="{DynamicResource InkMutedBrush}"
+                 Margin="2,0,0,0"
+                 VerticalAlignment="Center" />
+    </StackPanel>
+
+    <Button Classes="BtnQuietLink"
+            Height="22"
+            Padding="4,0"
+            IsVisible="{Binding HasSelection}"
+            Command="{Binding ClearSelectionCommand}"
+            Content="{Binding SoftwareStoreClearSelection, Source={x:Static loc:Loc.Instance}}" />
+  </StackPanel>
+</UserControl>

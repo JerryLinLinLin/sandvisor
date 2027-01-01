@@ -867,8 +867,8 @@
       <ContentControl x:Name="TemplateSoftwareModalHost"
                       HorizontalAlignment="Stretch"
                       VerticalAlignment="Stretch"
-                      MaxWidth="1000"
-                      MaxHeight="660" />
+                      MaxWidth="820"
+                      MaxHeight="610" />
     </Border>
 
     <!-- OVERLAY 2C-C: APPS LAUNCHER MODALS (ZIndex=84 Strictly Below CustomNetworkBackdrop ZIndex=85) -->
@@ -923,6 +923,32 @@
                       VerticalAlignment="Stretch"
                       MaxWidth="820"
                       MaxHeight="610" />
+    </Border>
+
+    <Border x:Name="NewAppsBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding Apps.IsNewAppsModalOpen}"
+            ZIndex="84"
+            Padding="20"
+            PointerPressed="OnNewAppsBackdropPointerPressed">
+      <ContentControl x:Name="NewAppsHost"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="560"
+                      VerticalAlignment="Center" />
+    </Border>
+
+    <Border x:Name="ManualInstallBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding Apps.IsManualInstallDialogOpen}"
+            ZIndex="86"
+            Padding="20"
+            PointerPressed="OnManualInstallBackdropPointerPressed">
+      <ContentControl x:Name="ManualInstallHost"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="460"
+                      VerticalAlignment="Center" />
     </Border>
 
     <!-- OVERLAY 2C-D: TEMPLATE SANDBOX BLOCKING RESOLUTION DIALOG (Above AddAppWizard ZIndex=84 & CustomNetwork ZIndex=85, Below DialogBackdrop ZIndex=90) -->
@@ -1186,12 +1212,40 @@
                      FontSize="15"
                      FontWeight="SemiBold"
                      TextWrapping="Wrap" />
-          <TextBlock Text="{Binding Message}"
+          <TextBlock IsVisible="{Binding HasMessage}"
+                     Text="{Binding Message}"
                      FontSize="13"
                      LineHeight="20"
                      Foreground="{DynamicResource InkSecondaryBrush}"
                      TextWrapping="Wrap"
                      Margin="0,0,0,4" />
+          <ItemsControl x:Name="DialogSteps"
+                        IsVisible="{Binding HasSteps}"
+                        ItemsSource="{Binding Steps}"
+                        Margin="0,2,0,4">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate>
+                <StackPanel Spacing="10" />
+              </ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:DialogStep">
+                <Grid ColumnDefinitions="18,*">
+                  <TextBlock Grid.Column="0"
+                             Text="{Binding Number}"
+                             FontSize="13"
+                             LineHeight="20"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource InkMutedBrush}" />
+                  <TextBlock Grid.Column="1"
+                             Text="{Binding Text}"
+                             FontSize="13"
+                             LineHeight="20"
+                             TextWrapping="Wrap" />
+                </Grid>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
           <CheckBox x:Name="DialogOptionCheckBox"
                     IsVisible="{Binding HasCheckbox}"
                     IsChecked="{Binding IsCheckboxChecked, Mode=TwoWay}"

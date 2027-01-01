@@ -67,7 +67,7 @@ internal interface ITemplateSoftwareExecutionDriver
 }
 
 /// <summary>
-/// Coordinates headless serial WinGet install/upgrade/uninstall queues on software templates.
+/// Coordinates headless serial WinGet install/upgrade queues on software templates.
 /// Holds per-template locks strictly for atomic state transitions (never across long-running
 /// package installs), prevents mid-install <c>SealTemplate</c>/<c>DeleteTemplate</c> races,
 /// performs Host Bounce for 3010/1641 reboots before inventory scanning, and executes autonomous
@@ -798,11 +798,8 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
             string maintId = SandboxRuntimeCoordinator.GetMaintenanceSandboxId(trimmedId);
             if (!_runtime.TryGetRunningSession(maintId, out ActiveSandboxSession? runningSession) || runningSession is null)
             {
-                return new IpcResponse(
-                    requestId,
-                    Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotRunning", template.Name),
-                    ErrorCode: IpcErrorCodes.PreconditionFailed);
+                return await CheckStoppedTemplateAsync(requestId, trimmedId, maintId, cancellationToken)
+                    .ConfigureAwait(false);
             }
 
             if (runningSession.State == SandboxInstanceState.Restarting)
@@ -823,6 +820,57 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                 State: refreshedState,
                 Template: updated);
         }
+    }
+
+    private async Task<IpcResponse> CheckStoppedTemplateAsync(
+        string requestId,
+        string templateId,
+        string maintenanceSandboxId,
+        CancellationToken cancellationToken)
+    {
+        // After a shutdown inside Windows the template is locked under the sandbox lock alone. Wait for that to finish
+        // and read the saved template again, or this check would write the unlocked state back.
+        using IDisposable sandboxLock = await _runtime.AcquireSandboxLockAsync(maintenanceSandboxId, cancellationToken)
+            .ConfigureAwait(false);
+        if (_runtime.TryGetRunningSession(maintenanceSandboxId, out ActiveSandboxSession? restartedSession)
+            && restartedSession is not null)
+        {
+            return ServiceRequestHelpers.SandboxRestartingResponse(requestId, restartedSession.Name);
+        }
+
+        SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+        SoftwareTemplateRecord template = ServiceRequestHelpers.FindTemplate(state, templateId)
+            ?? throw new InvalidOperationException(SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", templateId));
+        SoftwareTemplateRecord updated;
+        try
+        {
+            updated = await _runtime.CheckTemplateDiskSoftwareAsync(
+                template,
+                ServiceRequestHelpers.FindBaseImage(state, template.BaseImageId),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException && !cancellationToken.IsCancellationRequested)
+        {
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                _logger.LogWarning(ex, "Reading software from the disk of template '{TemplateId}' failed.", template.Id);
+            }
+
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateDiskCheckFailed", template.Name, ex.Message));
+        }
+
+        updated = updated with { UpdatedAtUtc = DateTimeOffset.UtcNow };
+        _ = await _configStore
+            .UpdateTemplateSoftwareAsync(updated.Id, _ => updated, cancellationToken)
+            .ConfigureAwait(false);
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            State: await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false),
+            Template: updated);
     }
 
     public async Task<SoftwareTemplateRecord> ScanAndPersistTemplateInventoryBestEffortAsync(
@@ -848,24 +896,23 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
             }
 
             IReadOnlyList<TemplateSoftwareEntry> sanitizedEntries = SanitizeGuestInventoryEntries(scan.Entries);
-            var displayNames = new List<string>(sanitizedEntries.Count);
-            for (int i = 0; i < sanitizedEntries.Count; i++)
-            {
-                if (!string.Equals(sanitizedEntries[i].Category, "builtin", StringComparison.OrdinalIgnoreCase))
-                {
-                    displayNames.Add(sanitizedEntries[i].DisplayName);
-                }
-            }
-
             DateTimeOffset scannedAtUtc = DateTimeOffset.UtcNow;
-            SoftwareTemplateRecord? updated = await _configStore.UpdateTemplateAsync(
+            SoftwareTemplateRecord? updated = await _configStore.UpdateTemplateSoftwareAsync(
                 template.Id,
-                latest => latest with
+                latest =>
                 {
-                    InstalledSoftware = displayNames,
-                    SoftwareInventory = sanitizedEntries,
-                    SoftwareInventoryScannedAtUtc = scannedAtUtc,
-                    UpdatedAtUtc = scannedAtUtc,
+                    IReadOnlyList<TemplateSoftwareEntry> inventory = TemplateSoftwareMerger.MergeGuestScan(
+                        latest.SoftwareInventory,
+                        sanitizedEntries,
+                        latest.SoftwareDiskSnapshot,
+                        markNewlyFound: latest.NeedsSoftwareCheck == true);
+                    return latest with
+                    {
+                        InstalledSoftware = TemplateSoftwareMerger.GetInstalledSoftwareNames(inventory),
+                        SoftwareInventory = inventory,
+                        SoftwareInventoryScannedAtUtc = scannedAtUtc,
+                        UpdatedAtUtc = scannedAtUtc,
+                    };
                 },
                 cancellationToken).ConfigureAwait(false);
             return updated ?? template;
@@ -1062,9 +1109,7 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                     {
                         nextItem.Status = TemplateSoftwareJobItemStatus.Downloading;
                         nextItem.PercentComplete = 15;
-                        nextItem.DetailKey = nextItem.Kind == TemplateSoftwareOperationKind.Uninstall
-                            ? "SoftwareJob.StepUninstalling"
-                            : "SoftwareJob.StepInstalling";
+                        nextItem.DetailKey = "SoftwareJob.StepInstalling";
                         nextItem.Detail = SandvisorLocalizer.Get(nextItem.DetailKey);
                         job.CurrentItemWingetId = nextItem.WingetId;
                         job.CurrentItemCts?.Dispose();
@@ -1251,6 +1296,31 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                 ready.WingetExecutablePath,
                 jobToken).ConfigureAwait(false);
 
+            string[] installedWingetIds;
+            lock (_stateLock)
+            {
+                installedWingetIds =
+                [
+                    .. job.Items
+                        .Where(static item => item.Kind == TemplateSoftwareOperationKind.Install
+                            && item.Status is TemplateSoftwareJobItemStatus.Succeeded or TemplateSoftwareJobItemStatus.AlreadyUpToDate)
+                        .Select(static item => item.WingetId),
+                ];
+            }
+
+            if (installedWingetIds.Length > 0)
+            {
+                latestTemplate = await _configStore.UpdateTemplateAsync(
+                    latestTemplate.Id,
+                    latest => latest with
+                    {
+                        SoftwareInventory = latest.SoftwareInventory is null
+                            ? null
+                            : TemplateSoftwareMerger.MarkInstalledFromStore(latest.SoftwareInventory, installedWingetIds),
+                    },
+                    jobToken).ConfigureAwait(false) ?? latestTemplate;
+            }
+
             bool hasFailures;
             bool shouldAutoSeal;
             bool openRdpAfter;
@@ -1386,12 +1456,11 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
         for (int i = 0; i < rawEntries.Count && sanitized.Count < maxHostInventoryEntries; i++)
         {
             TemplateSoftwareEntry? raw = rawEntries[i];
-            if (raw is null || string.IsNullOrWhiteSpace(raw.DisplayName))
+            if (raw is null || ResourceNameValidator.CleanGuestName(raw.DisplayName) is not string displayName)
             {
                 continue;
             }
 
-            string displayName = TruncateField(raw.DisplayName.Trim(), 128)!;
             string? normalizedWingetId = WingetIdValidator.TryNormalize(raw.WingetId, out string validId)
                 ? validId
                 : null;

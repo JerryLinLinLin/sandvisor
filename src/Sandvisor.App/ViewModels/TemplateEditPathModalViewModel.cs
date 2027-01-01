@@ -102,6 +102,7 @@ public sealed partial class TemplateEditPathModalViewModel : ObservableObject
     public void SyncFromState(
         SandvisorStateDocument state,
         IReadOnlyList<RunningSandboxInfo> runningSandboxes,
+        IReadOnlyList<string> editingTemplateIds,
         TemplateSoftwareJobState? latestJob,
         bool? isEditorDesktopOpen = null)
     {
@@ -132,6 +133,7 @@ public sealed partial class TemplateEditPathModalViewModel : ObservableObject
         (int dependentSandboxCount, bool maintOpen) = TemplateSoftwareModalViewModel.ResolveTemplateRuntimeUsage(
             state,
             runningSandboxes,
+            editingTemplateIds,
             updated.Id);
         if (dependentSandboxCount > 0)
         {

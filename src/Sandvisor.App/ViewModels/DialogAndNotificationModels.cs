@@ -49,6 +49,8 @@ public enum ModalDialogKind
     PendingChooseTarget = 4,
 }
 
+public sealed record DialogStep(int Number, string Text);
+
 public sealed partial class ModalDialogViewModel : ObservableObject
 {
     private readonly Func<Task>? _onPrimaryAsync;
@@ -71,7 +73,8 @@ public sealed partial class ModalDialogViewModel : ObservableObject
         Action? onCancel = null,
         string? checkboxLabel = null,
         bool initialCheckboxChecked = false,
-        Func<bool, Task>? onPrimaryWithCheckboxAsync = null)
+        Func<bool, Task>? onPrimaryWithCheckboxAsync = null,
+        IReadOnlyList<string>? steps = null)
     {
         Kind = kind;
         Title = title;
@@ -82,6 +85,7 @@ public sealed partial class ModalDialogViewModel : ObservableObject
         CancelLabel = cancelLabel;
         CheckboxLabel = checkboxLabel;
         IsCheckboxChecked = initialCheckboxChecked;
+        Steps = [.. (steps ?? []).Select(static (text, index) => new DialogStep(index + 1, text))];
         _onPrimaryAsync = onPrimaryAsync;
         _onPrimaryWithCheckboxAsync = onPrimaryWithCheckboxAsync;
         _onSecondaryAsync = onSecondaryAsync;
@@ -94,6 +98,12 @@ public sealed partial class ModalDialogViewModel : ObservableObject
     public string Title { get; }
 
     public string Message { get; }
+
+    public bool HasMessage => !string.IsNullOrWhiteSpace(Message);
+
+    public IReadOnlyList<DialogStep> Steps { get; }
+
+    public bool HasSteps => Steps.Count > 0;
 
     public string PrimaryLabel { get; }
 

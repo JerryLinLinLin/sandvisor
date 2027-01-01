@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using System.Diagnostics;
 using System.Globalization;
 using Avalonia.Media;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -26,271 +25,6 @@ public enum InventorySourceFilter
     All = 0,
     Store = 1,
     Manual = 2,
-}
-
-public sealed partial class StoreCategoryTabItem : ObservableObject
-{
-    public StoreCategoryTabItem(string categoryId, string labelKey, IconKind iconKind)
-    {
-        CategoryId = categoryId;
-        LabelKey = labelKey;
-        IconKind = iconKind;
-    }
-
-    public string CategoryId { get; }
-
-    public string LabelKey { get; }
-
-    public IconKind IconKind { get; }
-
-    public string Label => Loc.GetApp(LabelKey);
-
-    [ObservableProperty]
-    public partial bool IsSelected { get; set; }
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ItemCountText))]
-    public partial int ItemCount { get; set; }
-
-    public string ItemCountText => ItemCount.ToString(CultureInfo.InvariantCulture);
-
-    public void RefreshLocalizedText() => OnPropertyChanged(nameof(Label));
-}
-
-public sealed partial class SelectedAppPreviewItem : ObservableObject
-{
-    public SelectedAppPreviewItem(
-        string wingetId,
-        string displayName,
-        IImage? iconBitmap,
-        bool needsLightBackdrop)
-    {
-        WingetId = wingetId;
-        DisplayName = displayName;
-        IconBitmap = iconBitmap;
-        NeedsLightBackdrop = needsLightBackdrop;
-    }
-
-    public string WingetId { get; }
-
-    public string DisplayName { get; }
-
-    public string FallbackGlyph => DisplayName.Length > 0 ? DisplayName[..1] : "P";
-
-    [ObservableProperty]
-    public partial IImage? IconBitmap { get; set; }
-
-    [ObservableProperty]
-    public partial bool NeedsLightBackdrop { get; set; }
-}
-
-public sealed partial class StoreAppCardViewModel : ObservableObject
-{
-    private readonly Action<StoreAppCardViewModel> _onSelectionToggled;
-
-    public StoreAppCardViewModel(
-        SoftwareCatalogEntry entry,
-        Action<StoreAppCardViewModel> onSelectionToggled)
-    {
-        Entry = entry;
-        _onSelectionToggled = onSelectionToggled;
-        NeedsLightBackdrop = entry.NeedsLightBackdrop;
-    }
-
-    public SoftwareCatalogEntry Entry { get; }
-
-    public string WingetId => Entry.WingetId;
-
-    public string DisplayName => Entry.DisplayName;
-
-    public string Publisher => !string.IsNullOrWhiteSpace(Entry.Publisher)
-        ? Entry.Publisher
-        : ExtractPublisherFromWingetId(Entry.WingetId);
-
-    public string IconKey => Entry.IconKey;
-
-    public string Category => Entry.Category;
-
-    [ObservableProperty]
-    public partial bool NeedsLightBackdrop { get; set; }
-
-    public string FallbackGlyph => DisplayName.Length > 0 ? DisplayName[..1] : "?";
-
-    public string Summary => Entry.Summary?.Resolve(SandvisorLocalizer.EffectiveLanguage) ?? string.Empty;
-
-    public string CardSubtitle => !string.IsNullOrWhiteSpace(Summary) ? Summary : Publisher;
-
-    public string VersionText => !string.IsNullOrWhiteSpace(InstalledVersion)
-        ? InstalledVersion
-        : (!string.IsNullOrWhiteSpace(Entry.LatestVersion)
-            ? Entry.LatestVersion
-            : (Entry.EstimatedSizeMb > 0 ? $"~{Entry.EstimatedSizeMb} MB" : string.Empty));
-
-    public bool HasVersionText => !string.IsNullOrWhiteSpace(VersionText);
-
-    [ObservableProperty]
-    public partial IImage? IconBitmap { get; set; }
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanSelect))]
-    [NotifyPropertyChangedFor(nameof(HasUpdate))]
-    [NotifyPropertyChangedFor(nameof(ShowUpdateAction))]
-    [NotifyPropertyChangedFor(nameof(ShowInstalledCheck))]
-    [NotifyPropertyChangedFor(nameof(IsInstalledUpToDate))]
-    [NotifyPropertyChangedFor(nameof(ShowInstallAction))]
-    [NotifyPropertyChangedFor(nameof(ShowSelectedAction))]
-    [NotifyPropertyChangedFor(nameof(VersionText))]
-    [NotifyPropertyChangedFor(nameof(HasVersionText))]
-    [NotifyPropertyChangedFor(nameof(InstalledTooltip))]
-    [NotifyPropertyChangedFor(nameof(UpdateTooltip))]
-    public partial bool IsInstalled { get; set; }
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(VersionText))]
-    [NotifyPropertyChangedFor(nameof(HasVersionText))]
-    [NotifyPropertyChangedFor(nameof(InstalledTooltip))]
-    [NotifyPropertyChangedFor(nameof(UpdateTooltip))]
-    public partial string? InstalledVersion { get; set; }
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasUpdate))]
-    [NotifyPropertyChangedFor(nameof(ShowUpdateAction))]
-    [NotifyPropertyChangedFor(nameof(ShowInstalledCheck))]
-    [NotifyPropertyChangedFor(nameof(IsInstalledUpToDate))]
-    [NotifyPropertyChangedFor(nameof(UpdateTooltip))]
-    public partial string? AvailableUpdateVersion { get; set; }
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanSelect))]
-    [NotifyPropertyChangedFor(nameof(ShowUpdateAction))]
-    [NotifyPropertyChangedFor(nameof(ShowInstalledCheck))]
-    [NotifyPropertyChangedFor(nameof(IsInstalledUpToDate))]
-    [NotifyPropertyChangedFor(nameof(ShowInstallAction))]
-    [NotifyPropertyChangedFor(nameof(ShowSelectedAction))]
-    public partial bool IsReadOnly { get; set; }
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanSelect))]
-    [NotifyPropertyChangedFor(nameof(ShowUpdateAction))]
-    [NotifyPropertyChangedFor(nameof(ShowInstalledCheck))]
-    [NotifyPropertyChangedFor(nameof(IsInstalledUpToDate))]
-    [NotifyPropertyChangedFor(nameof(ShowInstallAction))]
-    [NotifyPropertyChangedFor(nameof(ShowSelectedAction))]
-    [NotifyPropertyChangedFor(nameof(ShowQueuedSpinner))]
-    public partial bool IsQueuedInActiveJob { get; set; }
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ShowInstallAction))]
-    [NotifyPropertyChangedFor(nameof(ShowSelectedAction))]
-    public partial bool IsSelected { get; set; }
-
-    public bool CanSelect => !IsInstalled && !IsReadOnly && !IsQueuedInActiveJob;
-
-    public bool HasUpdate => IsInstalled && !string.IsNullOrWhiteSpace(AvailableUpdateVersion);
-
-    public bool ShowUpdateAction => HasUpdate && !IsReadOnly && !IsQueuedInActiveJob;
-
-    public bool ShowInstalledCheck => IsInstalled && !ShowUpdateAction && !IsQueuedInActiveJob;
-
-    public bool IsInstalledUpToDate => ShowInstalledCheck;
-
-    public bool ShowInstallAction => CanSelect && !IsSelected;
-
-    public bool ShowSelectedAction => CanSelect && IsSelected;
-
-    public bool ShowQueuedSpinner => IsQueuedInActiveJob;
-
-    public string InstalledTooltip => !string.IsNullOrWhiteSpace(InstalledVersion)
-        ? $"{Loc.Instance.SoftwareStoreInstalledBadge} {InstalledVersion}"
-        : Loc.Instance.SoftwareStoreInstalledBadge;
-
-    public string UpdateTooltip => HasUpdate
-        ? (!string.IsNullOrWhiteSpace(InstalledVersion)
-            ? $"{InstalledVersion} → {AvailableUpdateVersion}"
-            : $"→ {AvailableUpdateVersion}")
-        : string.Empty;
-
-    partial void OnIsSelectedChanged(bool value)
-    {
-        _onSelectionToggled(this);
-    }
-
-    public void RefreshLocalizedText()
-    {
-        OnPropertyChanged(nameof(Summary));
-        OnPropertyChanged(nameof(CardSubtitle));
-        OnPropertyChanged(nameof(VersionText));
-        OnPropertyChanged(nameof(InstalledTooltip));
-        OnPropertyChanged(nameof(UpdateTooltip));
-    }
-
-    private static string ExtractPublisherFromWingetId(string wingetId)
-    {
-        int dot = wingetId.IndexOf('.');
-        return dot > 0 ? wingetId[..dot] : wingetId;
-    }
-}
-
-public sealed partial class CommunityPackageItemViewModel : ObservableObject
-{
-    public CommunityPackageItemViewModel(WingetCommunityPackage package)
-    {
-        Package = package;
-    }
-
-    public WingetCommunityPackage Package { get; }
-
-    public string WingetId => Package.WingetId;
-
-    public string DisplayName => Package.Name;
-
-    public string Publisher => string.IsNullOrWhiteSpace(Package.Publisher) ? WingetId : Package.Publisher;
-
-    public string? LatestVersion => Package.LatestVersion;
-
-    public string FallbackGlyph => DisplayName.Length > 0 ? DisplayName[..1] : "P";
-
-    public string MetaText => !string.IsNullOrWhiteSpace(LatestVersion)
-        ? $"{WingetId}  {LatestVersion}"
-        : WingetId;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasIconBitmap))]
-    [NotifyPropertyChangedFor(nameof(ShowPackagePlaceholder))]
-    public partial IImage? IconBitmap { get; set; }
-
-    [ObservableProperty]
-    public partial bool NeedsLightBackdrop { get; set; }
-
-    public bool HasIconBitmap => IconBitmap is not null;
-
-    public bool ShowPackagePlaceholder => IconBitmap is null;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanToggle))]
-    [NotifyPropertyChangedFor(nameof(ShowInstalledCheck))]
-    [NotifyPropertyChangedFor(nameof(ShowInstallAction))]
-    [NotifyPropertyChangedFor(nameof(ShowSelectedAction))]
-    public partial bool IsInstalled { get; set; }
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ShowInstallAction))]
-    [NotifyPropertyChangedFor(nameof(ShowSelectedAction))]
-    public partial bool IsSelected { get; set; }
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanToggle))]
-    [NotifyPropertyChangedFor(nameof(ShowInstallAction))]
-    [NotifyPropertyChangedFor(nameof(ShowSelectedAction))]
-    public partial bool IsReadOnly { get; set; }
-
-    public bool CanToggle => !IsInstalled && !IsReadOnly;
-
-    public bool ShowInstalledCheck => IsInstalled;
-
-    public bool ShowInstallAction => CanToggle && !IsSelected;
-
-    public bool ShowSelectedAction => CanToggle && IsSelected;
 }
 
 public sealed partial class InventoryAppItemViewModel : ObservableObject
@@ -332,7 +66,6 @@ public sealed partial class InventoryAppItemViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanUpdate))]
     [NotifyPropertyChangedFor(nameof(CanUninstall))]
-    [NotifyPropertyChangedFor(nameof(CanRemoveInDesktop))]
     public partial bool IsReadOnly { get; set; }
 
     [ObservableProperty]
@@ -347,9 +80,7 @@ public sealed partial class InventoryAppItemViewModel : ObservableObject
 
     public bool CanUpdate => HasUpdate && IsStoreManaged && !IsReadOnly;
 
-    public bool CanUninstall => IsStoreManaged && !IsReadOnly && !IsSystemBuiltIn;
-
-    public bool CanRemoveInDesktop => IsManual && !IsReadOnly && !IsSystemBuiltIn;
+    public bool CanUninstall => !IsReadOnly && !IsSystemBuiltIn;
 
     public void RefreshLocalizedText()
     {
@@ -380,12 +111,9 @@ public sealed partial class SoftwareQueueItemViewModel : ObservableObject
 
     public bool ShowKindLabel => Kind != TemplateSoftwareOperationKind.Install;
 
-    public string KindLabel => Kind switch
-    {
-        TemplateSoftwareOperationKind.Upgrade => Loc.Instance.SoftwareStoreOpUpgrade,
-        TemplateSoftwareOperationKind.Uninstall => Loc.Instance.SoftwareStoreOpUninstall,
-        _ => Loc.Instance.SoftwareStoreOpInstall,
-    };
+    public string KindLabel => Kind == TemplateSoftwareOperationKind.Upgrade
+        ? Loc.Instance.SoftwareStoreOpUpgrade
+        : Loc.Instance.SoftwareStoreOpInstall;
 
     [ObservableProperty]
     public partial IImage? IconBitmap { get; set; }
@@ -461,8 +189,6 @@ public sealed partial class SoftwareQueueItemViewModel : ObservableObject
 
 public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, IDisposable
 {
-    private const int MaxDockPreviewIcons = 5;
-
     private readonly ISandvisorBackendClient _backend;
     private readonly SoftwareCatalogService _catalog;
     private readonly Func<Task> _refreshStateAsync;
@@ -471,26 +197,22 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     private readonly Func<string, string, Task> _sealTemplateAsync;
     private readonly Action<string, string, ToastSeverity> _showToast;
     private readonly Action<string> _showErrorDialog;
+    private readonly Action<ModalDialogViewModel> _showDialog;
+    private readonly Action _closeDialog;
     private readonly Action _closeModal;
 
-    private readonly List<StoreAppCardViewModel> _allCuratedCards = [];
-    private readonly Dictionary<string, TemplateSoftwareOperationRequest> _selectedPendingOps = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _availableUpdatesByWingetId = new(StringComparer.OrdinalIgnoreCase);
-    private readonly DelayedSkeletonGate _communitySkeletonGate;
     private readonly DelayedSkeletonGate _inventorySkeletonGate;
 
-    private CancellationTokenSource? _communitySearchCts;
     private CancellationTokenSource? _updateCheckCts;
     private CancellationTokenSource? _jobPollCts;
-    private CancellationTokenSource? _detailFetchCts;
     private SoftwareTemplateRecord? _template;
     private SandvisorGlobalSettings? _globalSettings;
     private int _dependentSandboxCount;
     private int _openGeneration;
-    private int _detailGeneration;
     private List<TemplateSoftwareOperationRequest>? _pendingRestartOps;
     private bool _pendingRestartAutoSeal;
-    private bool _lastBuiltDockSpacer;
+    private bool _isUpdateOnlyJob;
     private bool _disposed;
 
     public TemplateSoftwareModalViewModel(
@@ -513,99 +235,34 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         _sealTemplateAsync = sealTemplateAsync;
         _showToast = ui.ShowToast;
         _showErrorDialog = ui.ShowErrorDialog;
+        _showDialog = ui.ShowDialog;
+        _closeDialog = ui.CloseDialog;
         _closeModal = closeModal;
-        _communitySkeletonGate = new DelayedSkeletonGate(NotifyCommunitySkeletonChanged);
         _inventorySkeletonGate = new DelayedSkeletonGate(NotifyInventorySkeletonChanged);
-
-        CategoryTabs =
-        [
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.All, "SoftwareStore.CatAll", IconKind.LayoutGrid),
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.Browser, "SoftwareStore.CatBrowsers", IconKind.Globe),
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.Dev, "SoftwareStore.CatDev", IconKind.Code),
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.Ai, "SoftwareStore.CatAi", IconKind.Sparkles),
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.Office, "SoftwareStore.CatOffice", IconKind.FileText),
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.Messaging, "SoftwareStore.CatCommunication", IconKind.MessageSquare),
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.Security, "SoftwareStore.CatSecurity", IconKind.Shield),
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.Media, "SoftwareStore.CatMedia", IconKind.Film),
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.Creative, "SoftwareStore.CatCreative", IconKind.Palette),
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.Network, "SoftwareStore.CatNetwork", IconKind.Cloud),
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.Util, "SoftwareStore.CatUtilities", IconKind.Wrench),
-        ];
-        CategoryTabs[0].IsSelected = true;
-
-        _catalog.CatalogUpdated += OnCatalogUpdated;
-        _catalog.IconsUpdated += OnCatalogOrIconsUpdated;
-        CommunityResults.CollectionChanged += OnCommunityResultsCollectionChanged;
-        DetailDrawer.PropertyChanged += OnDetailDrawerPropertyChanged;
-        RebuildCatalogCards();
+        Store = new SoftwareStoreViewModel(
+            catalog,
+            SoftwareStoreUsage.EditTemplate,
+            new SoftwareStoreActions(
+                OpenEditorDesktopAsync,
+                operation => SubmitOrAppendOperationsAsync([operation]),
+                ShowUninstallDialog));
+        Store.SelectionChanged += OnStoreSelectionChanged;
+        _catalog.IconsUpdated += OnIconsUpdated;
     }
 
-    private bool _suppressCommunityFeedRebuild;
-
-    public event Action? CategorySelectionChanged;
-
-    public event Action? DetailDrawerOpened;
-
-    private void OnCommunityResultsCollectionChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
-    {
-        if (_suppressCommunityFeedRebuild)
-        {
-            return;
-        }
-
-        NotifyCommunityCollectionChanged();
-    }
-
-    private void NotifyCommunityCollectionChanged()
-    {
-        OnPropertyChanged(nameof(HasCommunityResults));
-        OnPropertyChanged(nameof(ShowCommunitySection));
-        OnPropertyChanged(nameof(ShowCommunitySearchSkeleton));
-        NotifyDirectWingetIdProperties();
-        OnPropertyChanged(nameof(ShowStoreEmptyState));
-        RebuildStoreFeedRows();
-    }
+    public SoftwareStoreViewModel Store { get; }
 
     internal void SetSkeletonTimingsForTesting(TimeSpan showDelay, TimeSpan minHoldDuration)
     {
-        _communitySkeletonGate.ShowDelay = showDelay;
-        _communitySkeletonGate.MinHoldDuration = minHoldDuration;
         _inventorySkeletonGate.ShowDelay = showDelay;
         _inventorySkeletonGate.MinHoldDuration = minHoldDuration;
-        DetailDrawer.SetSkeletonTimingsForTesting(showDelay, minHoldDuration);
-    }
-
-    public StoreDetailDrawerViewModel DetailDrawer { get; } = new();
-
-    public bool IsDetailDrawerOpen => DetailDrawer.IsOpen;
-
-    public ObservableCollection<StoreCategoryTabItem> CategoryTabs { get; }
-
-    public ObservableCollection<StoreAppCardViewModel> FilteredCuratedApps { get; } = [];
-
-    public ObservableCollection<StoreFeedRow> StoreFeedRows { get; } = [];
-
-    [ObservableProperty]
-    public partial bool IsCompactColumns { get; set; }
-
-    partial void OnIsCompactColumnsChanged(bool value)
-    {
-        RebuildStoreFeedRows();
+        Store.SetSkeletonTimingsForTesting(showDelay, minHoldDuration);
     }
 
     partial void OnModeChanged(TemplateSoftwareModalMode value)
     {
-        CloseDetailDrawer();
+        Store.CloseDetail();
     }
-
-    partial void OnIsSearchingCommunityChanged(bool value)
-    {
-        RebuildStoreFeedRows();
-    }
-
-    public ObservableCollection<SelectedAppPreviewItem> SelectedPreviewIcons { get; } = [];
-
-    public ObservableCollection<CommunityPackageItemViewModel> CommunityResults { get; } = [];
 
     public ObservableCollection<InventoryAppItemViewModel> FilteredInventoryApps { get; } = [];
 
@@ -637,9 +294,9 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     [NotifyPropertyChangedFor(nameof(ShowFinalizeButtonInInventory))]
     [NotifyPropertyChangedFor(nameof(CanRefreshInventoryFromVm))]
     [NotifyPropertyChangedFor(nameof(ShowToolbarRefreshInventoryButton))]
-    [NotifyPropertyChangedFor(nameof(ShowSelectionDock))]
     [NotifyPropertyChangedFor(nameof(ShowModalFooter))]
     [NotifyPropertyChangedFor(nameof(ShowReadOnlyFooter))]
+    [NotifyPropertyChangedFor(nameof(ShowStoreFooter))]
     public partial TemplateSoftwareModalMode Mode { get; set; } = TemplateSoftwareModalMode.Store;
 
     [ObservableProperty]
@@ -648,17 +305,12 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     [NotifyPropertyChangedFor(nameof(ShowReadOnlyIndicator))]
     [NotifyPropertyChangedFor(nameof(ShowAirGappedTempInternetIndicator))]
     [NotifyPropertyChangedFor(nameof(ShowAutoSealOption))]
-    [NotifyPropertyChangedFor(nameof(CanDirectInstallWingetId))]
-    [NotifyPropertyChangedFor(nameof(IsDirectWingetIdSelected))]
-    [NotifyPropertyChangedFor(nameof(ShowDirectWingetInstallAction))]
-    [NotifyPropertyChangedFor(nameof(ShowDirectWingetSelectedAction))]
-    [NotifyPropertyChangedFor(nameof(ShowStoreEmptyState))]
     [NotifyPropertyChangedFor(nameof(ShowFinalizeButtonInInventory))]
     [NotifyPropertyChangedFor(nameof(CanRefreshInventoryFromVm))]
     [NotifyPropertyChangedFor(nameof(ShowToolbarRefreshInventoryButton))]
-    [NotifyPropertyChangedFor(nameof(ShowSelectionDock))]
     [NotifyPropertyChangedFor(nameof(ShowModalFooter))]
     [NotifyPropertyChangedFor(nameof(ShowReadOnlyFooter))]
+    [NotifyPropertyChangedFor(nameof(ShowStoreFooter))]
     public partial bool IsReadOnlyTemplate { get; set; }
 
     [ObservableProperty]
@@ -712,21 +364,6 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
     [ObservableProperty]
     public partial bool AutoSealAfterInstall { get; set; } = true;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasSearchQuery))]
-    [NotifyPropertyChangedFor(nameof(CanDirectInstallWingetId))]
-    [NotifyPropertyChangedFor(nameof(IsDirectWingetIdSelected))]
-    [NotifyPropertyChangedFor(nameof(ShowDirectWingetInstallAction))]
-    [NotifyPropertyChangedFor(nameof(ShowDirectWingetSelectedAction))]
-    [NotifyPropertyChangedFor(nameof(DirectWingetIdText))]
-    [NotifyPropertyChangedFor(nameof(ShowStoreEmptyState))]
-    public partial string SearchQuery { get; set; } = string.Empty;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ShowCommunitySection))]
-    [NotifyPropertyChangedFor(nameof(ShowStoreEmptyState))]
-    public partial bool IsSearchingCommunity { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsInventoryFilterAll))]
@@ -807,7 +444,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     public bool ShowHeaderStatusText => IsQueueMode;
 
     public string HeaderStatusText => IsQueueMode
-        ? Loc.Instance.SoftwareStoreHeaderInstalling
+        ? _isUpdateOnlyJob ? Loc.Instance.SoftwareStoreHeaderUpdating : Loc.Instance.SoftwareStoreHeaderInstalling
         : string.Empty;
 
     public bool IsEditable => !IsReadOnlyTemplate;
@@ -843,83 +480,11 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
     public bool IsDotOn => !IsDotBlue && !IsDotWarn;
 
-    public bool HasSearchQuery => !string.IsNullOrWhiteSpace(SearchQuery);
-
-    public bool HasCommunityResults => CommunityResults.Count > 0;
-
-    public bool ShowCommunitySection => IsSearchingCommunity || CommunityResults.Count > 0 || ShowCommunitySearchSkeleton;
-
-    public bool ShowCommunitySearchSkeleton => _communitySkeletonGate.IsSkeletonVisible && CommunityResults.Count == 0;
-
-    public bool CanDirectInstallWingetId
-    {
-        get
-        {
-            if (IsReadOnlyTemplate || !WingetIdValidator.TryNormalize(SearchQuery, out string normalized))
-            {
-                return false;
-            }
-
-            if (IsAlreadyInstalled(normalized))
-            {
-                return false;
-            }
-
-            for (int i = 0; i < FilteredCuratedApps.Count; i++)
-            {
-                if (string.Equals(FilteredCuratedApps[i].WingetId, normalized, StringComparison.OrdinalIgnoreCase))
-                {
-                    return false;
-                }
-            }
-
-            for (int i = 0; i < CommunityResults.Count; i++)
-            {
-                if (string.Equals(CommunityResults[i].WingetId, normalized, StringComparison.OrdinalIgnoreCase))
-                {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-    }
-
-    public bool IsDirectWingetIdSelected =>
-        WingetIdValidator.TryNormalize(SearchQuery, out string normalized)
-        && _selectedPendingOps.ContainsKey(normalized);
-
-    public bool ShowDirectWingetInstallAction => CanDirectInstallWingetId && !IsDirectWingetIdSelected;
-
-    public bool ShowDirectWingetSelectedAction => CanDirectInstallWingetId && IsDirectWingetIdSelected;
-
-    public string DirectWingetIdText => SearchQuery.Trim();
-
-    public bool ShowStoreEmptyState =>
-        FilteredCuratedApps.Count == 0
-        && !IsSearchingCommunity
-        && !_communitySkeletonGate.IsPending
-        && !ShowCommunitySearchSkeleton
-        && CommunityResults.Count == 0
-        && !CanDirectInstallWingetId;
-
-    public bool HasSelection => _selectedPendingOps.Count > 0;
-
-    public bool ShowSelectionDock => IsStoreMode && IsEditable && HasSelection;
-
-    public bool HasSelectedOverflow => _selectedPendingOps.Count > MaxDockPreviewIcons;
-
-    public string SelectedOverflowText => HasSelectedOverflow
-        ? $"+{(_selectedPendingOps.Count - MaxDockPreviewIcons).ToString(CultureInfo.InvariantCulture)}"
-        : string.Empty;
-
-    public string SelectedAppsTooltip => _selectedPendingOps.Count > 0
-        ? string.Join(", ", _selectedPendingOps.Values.Select(static op => op.DisplayName))
-        : string.Empty;
-
     public string StorePrimaryActionText => IsJobActiveForCurrentTemplate
-        ? Loc.FormatApp("SoftwareStore.AddToQueueFormat", _selectedPendingOps.Count)
-        : Loc.FormatApp("SoftwareStore.InstallSelectedFormat", _selectedPendingOps.Count);
+        ? Loc.FormatApp("SoftwareStore.AddToQueueFormat", Store.SelectedCount)
+        : Loc.FormatApp("SoftwareStore.InstallSelectedFormat", Store.SelectedCount);
+
+    public bool ShowStoreFooter => IsStoreMode && IsEditable;
 
     public bool ShowAutoSealOption => IsEditable && !IsJobActiveForCurrentTemplate;
 
@@ -959,7 +524,15 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
     public string UpdateAllButtonText => Loc.FormatApp("SoftwareStore.UpdateAllFormat", UpdatableAppCount);
 
-    public bool CanRefreshInventoryFromVm => IsMaintenanceOpen && !IsReadOnlyTemplate && !IsJobActiveForCurrentTemplate && !IsRefreshingInventory;
+    /// <summary>
+    /// Gets whether the list can be read again: from the running desktop, or from the disk of a locked template whose
+    /// last check failed.
+    /// </summary>
+    public bool CanRefreshInventoryFromVm => !IsJobActiveForCurrentTemplate
+        && !IsRefreshingInventory
+        && (IsMaintenanceOpen
+            ? !IsReadOnlyTemplate
+            : _template is { IsSealedReadOnly: true, NeedsSoftwareCheck: true });
 
     public bool ShowToolbarRefreshInventoryButton => CanRefreshInventoryFromVm && !ShowRdpActiveBanner;
 
@@ -975,6 +548,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         IsQueueMode
         || IsFinishedMode
         || ShowReadOnlyFooter
+        || ShowStoreFooter
         || (IsInventoryMode && ShowFinalizeButtonInInventory);
 
     public bool HasFailedSummaryItems => FailedSummaryItems.Count > 0;
@@ -997,9 +571,8 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
         _openGeneration++;
         StopJobPolling();
-        CancelCommunitySearch();
         CancelUpdateCheck();
-        CloseDetailDrawer();
+        Store.CloseDetail();
         _inventorySkeletonGate.Reset();
 
         _template = template;
@@ -1009,13 +582,11 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         _availableUpdatesByWingetId.Clear();
         QueueItems.Clear();
         FailedSummaryItems.Clear();
-        SelectedPreviewIcons.Clear();
         QueueLogText = string.Empty;
         QueueProgressPercent = 0;
         QueueProgressSummaryText = string.Empty;
         IsCheckingUpdates = false;
         IsRefreshingInventory = false;
-        IsSearchingCommunity = false;
 
         TemplateName = template.Name;
         IsReadOnlyTemplate = dependentSandboxCount > 0;
@@ -1023,9 +594,6 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         IsEditorDesktopOpen = isMaintenanceOpen && isEditorDesktopOpen;
         IsDraftTemplate = !template.IsSealedReadOnly;
         ShowAirGappedRestartConfirm = false;
-        SearchQuery = string.Empty;
-        CommunityResults.Clear();
-        _selectedPendingOps.Clear();
         AutoSealAfterInstall = template.IsSealedReadOnly && !isMaintenanceOpen;
         IsQueueLogExpanded = false;
         IsBuiltInSectionExpanded = false;
@@ -1033,8 +601,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         IsFinishedAutoSealed = false;
 
         _catalog.EnsureTemplateIconsLoaded(template);
-        _catalog.EnsureAllStoreIconsDownloaded(GetSelectedCategoryId());
-        _ = _catalog.RefreshCatalogAsync();
+        Store.Open(template, IsReadOnlyTemplate);
 
         bool matchesThisTemplate = activeOrLatestJob is not null
             && string.Equals(activeOrLatestJob.TemplateId, template.Id, StringComparison.OrdinalIgnoreCase);
@@ -1042,7 +609,6 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         bool hasCompletedJobToShow = showCompletedJobSummary && matchesThisTemplate && activeOrLatestJob!.IsCompleted;
         IsJobActiveForCurrentTemplate = hasRunningJobForThis;
 
-        RebuildCatalogCards();
         RebuildInventoryLists();
 
         if (hasRunningJobForThis && activeOrLatestJob is not null)
@@ -1064,12 +630,12 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         }
 
         NotifyAllComputedProperties();
-        SyncDetailDrawerState();
     }
 
     public void SyncFromState(
         SandvisorStateDocument state,
         IReadOnlyList<RunningSandboxInfo> runningSandboxes,
+        IReadOnlyList<string> editingTemplateIds,
         TemplateSoftwareJobState? latestJob,
         bool? isEditorDesktopOpen = null)
     {
@@ -1094,7 +660,11 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
             return;
         }
 
-        (int depCount, bool maintOpen) = ResolveTemplateRuntimeUsage(state, runningSandboxes, updated.Id);
+        (int depCount, bool maintOpen) = ResolveTemplateRuntimeUsage(
+            state,
+            runningSandboxes,
+            editingTemplateIds,
+            updated.Id);
 
         bool inventoryChanged = updated.SoftwareInventoryScannedAtUtc != _template.SoftwareInventoryScannedAtUtc
             || (updated.SoftwareInventory?.Count ?? 0) != (_template.SoftwareInventory?.Count ?? 0);
@@ -1111,38 +681,26 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
         if (readOnlyChanged)
         {
-            if (nextReadOnly)
-            {
-                ClearSelection();
-            }
-
-            for (int i = 0; i < _allCuratedCards.Count; i++)
-            {
-                _allCuratedCards[i].IsReadOnly = nextReadOnly;
-            }
-
             for (int i = 0; i < FilteredInventoryApps.Count; i++)
             {
                 FilteredInventoryApps[i].IsReadOnly = nextReadOnly;
-            }
-
-            for (int i = 0; i < CommunityResults.Count; i++)
-            {
-                CommunityResults[i].IsReadOnly = nextReadOnly;
             }
         }
 
         if (inventoryChanged)
         {
             _catalog.EnsureTemplateIconsLoaded(updated);
-            RefreshInstalledMarkersOnCatalogCards();
-            RefreshInstalledMarkersOnCommunityAndPendingOps();
             RebuildInventoryLists();
-            SyncCatalogUpdateMarkers();
+            Store.SetAvailableUpdates(_availableUpdatesByWingetId);
             if (HasCheckedAllUpToDate)
             {
                 HasCheckedAllUpToDate = _availableUpdatesByWingetId.Count == 0;
             }
+        }
+
+        if (readOnlyChanged || inventoryChanged)
+        {
+            Store.SetTarget(updated, nextReadOnly);
         }
 
         if (latestJob is not null
@@ -1154,16 +712,10 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         {
             IsJobActiveForCurrentTemplate = false;
             StopJobPolling();
-            ClearQueuedMarkersOnCatalogCards();
+            Store.SetQueuedPackages(new HashSet<string>());
         }
 
         NotifyAllComputedProperties();
-        if (readOnlyChanged || inventoryChanged)
-        {
-            SyncDirectWingetFeedRow();
-        }
-
-        SyncDetailDrawerState();
     }
 
     public void UpdateEditorDesktopOpen(string templateId, bool isEditorDesktopOpen)
@@ -1186,16 +738,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
     public void RefreshLocalizedText()
     {
-        for (int i = 0; i < CategoryTabs.Count; i++)
-        {
-            CategoryTabs[i].RefreshLocalizedText();
-        }
-
-        for (int i = 0; i < _allCuratedCards.Count; i++)
-        {
-            _allCuratedCards[i].RefreshLocalizedText();
-        }
-
+        Store.RefreshLocalizedText();
         for (int i = 0; i < FilteredInventoryApps.Count; i++)
         {
             FilteredInventoryApps[i].RefreshLocalizedText();
@@ -1211,18 +754,15 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
             QueueItems[i].RefreshLocalizedText();
         }
 
-        DetailDrawer.RefreshLocalizedText();
         NotifyAllComputedProperties();
-        SyncDetailDrawerState();
     }
 
     public void OnModalClosed()
     {
         _openGeneration++;
         StopJobPolling();
-        CancelCommunitySearch();
         CancelUpdateCheck();
-        CloseDetailDrawer();
+        Store.Close();
         _inventorySkeletonGate.Reset();
     }
 
@@ -1235,17 +775,12 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
         _disposed = true;
         _openGeneration++;
-        _catalog.CatalogUpdated -= OnCatalogUpdated;
-        _catalog.IconsUpdated -= OnCatalogOrIconsUpdated;
-        CommunityResults.CollectionChanged -= OnCommunityResultsCollectionChanged;
-        DetailDrawer.PropertyChanged -= OnDetailDrawerPropertyChanged;
+        _catalog.IconsUpdated -= OnIconsUpdated;
+        Store.SelectionChanged -= OnStoreSelectionChanged;
         StopJobPolling();
-        CancelCommunitySearch();
         CancelUpdateCheck();
-        CancelDetailFetch();
-        _communitySkeletonGate.Dispose();
         _inventorySkeletonGate.Dispose();
-        DetailDrawer.Dispose();
+        Store.Dispose();
     }
 
     [RelayCommand]
@@ -1253,7 +788,6 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     {
         Mode = TemplateSoftwareModalMode.Store;
         NotifyAllComputedProperties();
-        SyncDetailDrawerState();
     }
 
     [RelayCommand]
@@ -1261,7 +795,6 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     {
         Mode = TemplateSoftwareModalMode.Inventory;
         NotifyAllComputedProperties();
-        SyncDetailDrawerState();
     }
 
     [RelayCommand]
@@ -1275,350 +808,24 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     }
 
     [RelayCommand]
-    private void SelectCategory(StoreCategoryTabItem? tab)
-    {
-        if (tab is null)
-        {
-            return;
-        }
-
-        for (int i = 0; i < CategoryTabs.Count; i++)
-        {
-            CategoryTabs[i].IsSelected = ReferenceEquals(CategoryTabs[i], tab);
-        }
-
-        ApplyStoreFilters();
-        _catalog.EnsureAllStoreIconsDownloaded(tab.CategoryId);
-        CategorySelectionChanged?.Invoke();
-    }
-
-    [RelayCommand]
-    private void OpenCuratedCardDetail(StoreAppCardViewModel? card)
-    {
-        if (card is null)
-        {
-            return;
-        }
-
-        OpenDetailDrawerInternal(
-            wingetId: card.WingetId,
-            displayName: card.DisplayName,
-            publisher: card.Publisher,
-            versionDisplay: card.HasUpdate
-                ? (!string.IsNullOrWhiteSpace(card.InstalledVersion)
-                    ? $"{card.InstalledVersion} → {card.AvailableUpdateVersion}"
-                    : card.AvailableUpdateVersion)
-                : card.VersionText,
-            manifestVersion: card.AvailableUpdateVersion ?? card.InstalledVersion ?? card.Entry.LatestVersion,
-            iconBitmap: card.IconBitmap,
-            needsLightBackdrop: card.NeedsLightBackdrop,
-            curatedEntry: card.Entry,
-            isManualApp: false,
-            isBuiltInApp: false);
-    }
-
-    [RelayCommand]
-    private void OpenCommunityPackageDetail(CommunityPackageItemViewModel? item)
-    {
-        if (item is null)
-        {
-            return;
-        }
-
-        TemplateSoftwareEntry? installed = FindInstalledEntry(item.WingetId);
-        string? ver = !string.IsNullOrWhiteSpace(installed?.Version) ? installed.Version : item.LatestVersion;
-        OpenDetailDrawerInternal(
-            wingetId: item.WingetId,
-            displayName: item.DisplayName,
-            publisher: item.Publisher,
-            versionDisplay: ver,
-            manifestVersion: ver,
-            iconBitmap: item.IconBitmap,
-            needsLightBackdrop: item.NeedsLightBackdrop,
-            curatedEntry: _catalog.FindCatalogEntry(item.WingetId),
-            isManualApp: false,
-            isBuiltInApp: false);
-    }
-
-    [RelayCommand]
     private void OpenInventoryItemDetail(InventoryAppItemViewModel? item)
     {
-        if (item is null)
+        if (item is not null)
         {
-            return;
+            Store.OpenInstalledAppDetail(item);
         }
-
-        string? ver = item.HasUpdate && !string.IsNullOrWhiteSpace(item.Entry.Version)
-            ? $"{item.Entry.Version} → {item.AvailableUpdateVersion}"
-            : (string.IsNullOrWhiteSpace(item.Entry.Version) ? null : item.Entry.Version);
-        OpenDetailDrawerInternal(
-            wingetId: item.WingetId,
-            displayName: item.DisplayName,
-            publisher: item.Entry.Publisher,
-            versionDisplay: ver,
-            manifestVersion: item.AvailableUpdateVersion ?? item.Entry.Version,
-            iconBitmap: item.IconBitmap,
-            needsLightBackdrop: item.NeedsLightBackdrop,
-            curatedEntry: _catalog.FindCatalogEntry(item.WingetId),
-            isManualApp: item.IsManual,
-            isBuiltInApp: item.IsSystemBuiltIn);
-    }
-
-    [RelayCommand]
-    private void CloseDetailDrawer()
-    {
-        CancelDetailFetch();
-        if (!DetailDrawer.IsOpen)
-        {
-            return;
-        }
-
-        DetailDrawer.Close();
-        OnPropertyChanged(nameof(IsDetailDrawerOpen));
-    }
-
-    [RelayCommand]
-    private void ToggleDetailInstallSelection()
-    {
-        if (!DetailDrawer.IsOpen
-            || IsReadOnlyTemplate
-            || DetailDrawer.IsManualApp
-            || DetailDrawer.IsBuiltInApp
-            || string.IsNullOrWhiteSpace(DetailDrawer.WingetId))
-        {
-            return;
-        }
-
-        string wingetId = DetailDrawer.WingetId;
-        StoreAppCardViewModel? card = FindCuratedCard(wingetId);
-        if (card is not null)
-        {
-            ToggleStoreCardSelection(card);
-            SyncDetailDrawerState();
-            return;
-        }
-
-        for (int i = 0; i < CommunityResults.Count; i++)
-        {
-            if (string.Equals(CommunityResults[i].WingetId, wingetId, StringComparison.OrdinalIgnoreCase))
-            {
-                ToggleCommunityPackage(CommunityResults[i]);
-                SyncDetailDrawerState();
-                return;
-            }
-        }
-
-        if (IsAlreadyInstalled(wingetId))
-        {
-            return;
-        }
-
-        if (!_selectedPendingOps.Remove(wingetId))
-        {
-            _selectedPendingOps[wingetId] = new TemplateSoftwareOperationRequest(
-                WingetId: wingetId,
-                DisplayName: DetailDrawer.DisplayName,
-                Kind: TemplateSoftwareOperationKind.Install);
-        }
-
-        RebuildSelectedPreviewIcons();
-        NotifySelectionProperties();
-        NotifyDirectWingetIdProperties();
-        SyncDetailDrawerState();
-    }
-
-    [RelayCommand]
-    private async Task UpdateDetailPackageAsync()
-    {
-        if (!DetailDrawer.IsOpen
-            || !DetailDrawer.ShowUpdateAction
-            || string.IsNullOrWhiteSpace(DetailDrawer.WingetId))
-        {
-            return;
-        }
-
-        string wingetId = DetailDrawer.WingetId;
-        SoftwareCatalogEntry? curated = _catalog.FindCatalogEntry(wingetId);
-        var op = new TemplateSoftwareOperationRequest(
-            WingetId: wingetId,
-            DisplayName: DetailDrawer.DisplayName,
-            Kind: TemplateSoftwareOperationKind.Upgrade,
-            IconKey: curated?.IconKey,
-            Category: curated?.Category);
-        await SubmitOrAppendOperationsAsync([op]);
-    }
-
-    [RelayCommand]
-    private async Task UninstallDetailPackageAsync()
-    {
-        if (!DetailDrawer.IsOpen
-            || !DetailDrawer.ShowUninstallAction
-            || string.IsNullOrWhiteSpace(DetailDrawer.WingetId))
-        {
-            return;
-        }
-
-        string wingetId = DetailDrawer.WingetId;
-        TemplateSoftwareEntry? installed = FindInstalledEntry(wingetId);
-        var op = new TemplateSoftwareOperationRequest(
-            WingetId: wingetId,
-            DisplayName: DetailDrawer.DisplayName,
-            Kind: TemplateSoftwareOperationKind.Uninstall,
-            IconKey: installed?.IconKey);
-        await SubmitOrAppendOperationsAsync([op]);
-    }
-
-    [RelayCommand]
-    private void OpenExternalUrl(string? rawUrl)
-    {
-        string? safeUrl = StoreDetailDrawerViewModel.FilterSafeHttpUrl(rawUrl);
-        if (safeUrl is null)
-        {
-            return;
-        }
-
-        try
-        {
-            Process.Start(new ProcessStartInfo(safeUrl) { UseShellExecute = true });
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
-        {
-            AppDiagnostics.Debug("SoftwareStore", $"Failed to launch browser URL '{safeUrl}': {ex.Message}");
-        }
-    }
-
-    [RelayCommand]
-    private void ClearSearch()
-    {
-        SearchQuery = string.Empty;
-    }
-
-    [RelayCommand]
-    private void ToggleStoreCardSelection(StoreAppCardViewModel? card)
-    {
-        if (card is null || !card.CanSelect)
-        {
-            return;
-        }
-
-        card.IsSelected = !card.IsSelected;
-    }
-
-    [RelayCommand]
-    private async Task UpdateCuratedAppAsync(StoreAppCardViewModel? card)
-    {
-        if (card is null || !card.ShowUpdateAction)
-        {
-            return;
-        }
-
-        var op = new TemplateSoftwareOperationRequest(
-            WingetId: card.WingetId,
-            DisplayName: card.DisplayName,
-            Kind: TemplateSoftwareOperationKind.Upgrade,
-            IconKey: card.IconKey,
-            Category: card.Category);
-        await SubmitOrAppendOperationsAsync([op]);
-    }
-
-    [RelayCommand]
-    private void ClearSelection()
-    {
-        _selectedPendingOps.Clear();
-        for (int i = 0; i < _allCuratedCards.Count; i++)
-        {
-            if (_allCuratedCards[i].IsSelected)
-            {
-                _allCuratedCards[i].IsSelected = false;
-            }
-        }
-
-        for (int i = 0; i < CommunityResults.Count; i++)
-        {
-            CommunityResults[i].IsSelected = false;
-        }
-
-        RebuildSelectedPreviewIcons();
-        NotifySelectionProperties();
-        NotifyDirectWingetIdProperties();
-        OnPropertyChanged(nameof(ShowStoreEmptyState));
-        SyncDetailDrawerState();
-    }
-
-    [RelayCommand]
-    private void ToggleCommunityPackage(CommunityPackageItemViewModel? item)
-    {
-        if (item is null || !item.CanToggle)
-        {
-            return;
-        }
-
-        if (item.IsSelected)
-        {
-            item.IsSelected = false;
-            _selectedPendingOps.Remove(item.WingetId);
-        }
-        else
-        {
-            item.IsSelected = true;
-            _selectedPendingOps[item.WingetId] = new TemplateSoftwareOperationRequest(
-                WingetId: item.WingetId,
-                DisplayName: item.DisplayName,
-                Kind: TemplateSoftwareOperationKind.Install);
-        }
-
-        RebuildSelectedPreviewIcons();
-        NotifySelectionProperties();
-        NotifyDirectWingetIdProperties();
-        SyncDetailDrawerState();
-    }
-
-    [RelayCommand]
-    private void ToggleDirectWingetId()
-    {
-        if (!CanDirectInstallWingetId || !WingetIdValidator.TryNormalize(SearchQuery, out string normalized))
-        {
-            return;
-        }
-
-        bool nowSelected;
-        if (_selectedPendingOps.Remove(normalized))
-        {
-            nowSelected = false;
-        }
-        else
-        {
-            _selectedPendingOps[normalized] = new TemplateSoftwareOperationRequest(
-                WingetId: normalized,
-                DisplayName: normalized,
-                Kind: TemplateSoftwareOperationKind.Install);
-            nowSelected = true;
-        }
-
-        for (int i = 0; i < CommunityResults.Count; i++)
-        {
-            if (string.Equals(CommunityResults[i].WingetId, normalized, StringComparison.OrdinalIgnoreCase))
-            {
-                CommunityResults[i].IsSelected = nowSelected;
-            }
-        }
-
-        RebuildSelectedPreviewIcons();
-        NotifySelectionProperties();
-        NotifyDirectWingetIdProperties();
-        OnPropertyChanged(nameof(ShowStoreEmptyState));
     }
 
     [RelayCommand]
     private async Task InstallSelectedAsync()
     {
-        if (_selectedPendingOps.Count == 0 || IsReadOnlyTemplate || IsSubmittingJob)
+        if (!Store.HasSelection || IsReadOnlyTemplate || IsSubmittingJob)
         {
             return;
         }
 
-        List<TemplateSoftwareOperationRequest> ops = [.. _selectedPendingOps.Values];
-        await SubmitOrAppendOperationsAsync(ops);
+        await SubmitOrAppendOperationsAsync(
+            [.. Store.SelectedPackages.Select(static package => package.ToOperation(TemplateSoftwareOperationKind.Install))]);
     }
 
     [RelayCommand]
@@ -1761,10 +968,9 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
                 }
             }
 
-            SyncCatalogUpdateMarkers();
+            Store.SetAvailableUpdates(_availableUpdatesByWingetId);
             HasCheckedAllUpToDate = updatesFound == 0;
             NotifyInventoryProperties();
-            SyncDetailDrawerState();
         }
         catch (OperationCanceledException)
         {
@@ -1838,19 +1044,35 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     }
 
     [RelayCommand]
-    private async Task UninstallAppAsync(InventoryAppItemViewModel? item)
+    private void UninstallApp(InventoryAppItemViewModel? item)
     {
-        if (item is null || !item.CanUninstall || string.IsNullOrWhiteSpace(item.WingetId))
+        if (item is { CanUninstall: true })
         {
-            return;
+            ShowUninstallDialog(item.DisplayName);
         }
+    }
 
-        var op = new TemplateSoftwareOperationRequest(
-            WingetId: item.WingetId,
-            DisplayName: item.DisplayName,
-            Kind: TemplateSoftwareOperationKind.Uninstall,
-            IconKey: item.Entry.IconKey);
-        await SubmitOrAppendOperationsAsync([op]);
+    /// <summary>
+    /// Sends the user to the template's Windows desktop. Many uninstallers ask questions even when they are told to
+    /// run silently, so Sandvisor cannot run them in the background.
+    /// </summary>
+    private void ShowUninstallDialog(string displayName)
+    {
+        bool isPortable = _template?.SoftwareInventory?.Any(entry => entry.Source == TemplateSoftwareSource.Shortcut
+            && string.Equals(entry.DisplayName, displayName, StringComparison.OrdinalIgnoreCase)) == true;
+        _showDialog(new ModalDialogViewModel(
+            kind: ModalDialogKind.Confirm,
+            title: Loc.FormatApp("SoftwareStore.UninstallTitleFormat", displayName),
+            message: string.Empty,
+            primaryLabel: Loc.Instance.LibraryTemplateOpenDesktopButton,
+            close: _closeDialog,
+            cancelLabel: Loc.Instance.CommonCancel,
+            onPrimaryAsync: OpenEditorDesktopAsync,
+            steps:
+            [
+                isPortable ? Loc.Instance.SoftwareStoreUninstallStepDelete : Loc.Instance.SoftwareStoreUninstallStepRemove,
+                Loc.Instance.SoftwareStoreUninstallStepLock,
+            ]));
     }
 
     [RelayCommand]
@@ -1989,7 +1211,6 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     {
         Mode = TemplateSoftwareModalMode.Store;
         NotifyAllComputedProperties();
-        SyncDetailDrawerState();
     }
 
     [RelayCommand]
@@ -2073,15 +1294,6 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         _closeModal();
     }
 
-    partial void OnSearchQueryChanged(string value)
-    {
-        ApplyStoreFilters();
-        TriggerDebouncedCommunitySearch(value);
-        OnPropertyChanged(nameof(CanDirectInstallWingetId));
-        OnPropertyChanged(nameof(DirectWingetIdText));
-        OnPropertyChanged(nameof(ShowStoreEmptyState));
-    }
-
     private async Task SubmitOrAppendOperationsAsync(List<TemplateSoftwareOperationRequest> operations)
     {
         if (_template is null || IsReadOnlyTemplate || operations.Count == 0 || IsSubmittingJob)
@@ -2117,7 +1329,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
                     return;
                 }
 
-                ClearSelection();
+                Store.ClearSelection();
                 if (appendResp.TemplateSoftwareJob is not null)
                 {
                     ApplyJobState(appendResp.TemplateSoftwareJob, switchToQueueIfRunning: true);
@@ -2209,7 +1421,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
                 return;
             }
 
-            ClearSelection();
+            Store.ClearSelection();
             ShowAirGappedRestartConfirm = false;
             if (response.TemplateSoftwareJob is not null)
             {
@@ -2297,10 +1509,9 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
             }
         }
 
-        SyncCatalogUpdateMarkers();
+        Store.SetAvailableUpdates(_availableUpdatesByWingetId);
         HasCheckedAllUpToDate = false;
         NotifyInventoryProperties();
-        SyncDetailDrawerState();
     }
 
     private void ApplyJobState(TemplateSoftwareJobState job, bool switchToQueueIfRunning)
@@ -2312,6 +1523,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         }
 
         IsJobActiveForCurrentTemplate = job.IsRunning;
+        _isUpdateOnlyJob = job.IsUpdateOnly;
 
         QueuePrepStatusText = job.Phase switch
         {
@@ -2389,7 +1601,14 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         OnPropertyChanged(nameof(HasFailedSummaryItems));
         OnPropertyChanged(nameof(RetryFailedButtonText));
 
-        RefreshQueuedMarkersOnCatalogCards(job);
+        Store.SetQueuedPackages(job.IsRunning
+            ? job.Items
+                .Where(static item => item.Status is TemplateSoftwareJobItemStatus.Queued
+                    or TemplateSoftwareJobItemStatus.Downloading
+                    or TemplateSoftwareJobItemStatus.Installing)
+                .Select(static item => item.WingetId)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : []);
 
         if (job.IsRunning)
         {
@@ -2429,7 +1648,6 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         }
 
         NotifyAllComputedProperties();
-        SyncDetailDrawerState();
     }
 
     internal static string FormatFinishedSummary(int succeeded, int alreadyUpToDate, int failed, bool autoSealed)
@@ -2460,380 +1678,6 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         }
 
         return counts;
-    }
-
-    private void RebuildCatalogCards()
-    {
-        SoftwareCatalogManifest manifest = _catalog.CurrentManifest;
-        var previousSelections = new HashSet<string>(_selectedPendingOps.Keys, StringComparer.OrdinalIgnoreCase);
-        _allCuratedCards.Clear();
-        for (int i = 0; i < manifest.Entries.Count; i++)
-        {
-            SoftwareCatalogEntry entry = manifest.Entries[i];
-            var card = new StoreAppCardViewModel(entry, OnCuratedCardSelectionToggled)
-            {
-                IsReadOnly = IsReadOnlyTemplate,
-            };
-            ResolveCuratedCardIcon(card);
-            if (previousSelections.Contains(entry.WingetId))
-            {
-                card.IsSelected = true;
-            }
-
-            _allCuratedCards.Add(card);
-        }
-
-        RefreshInstalledMarkersOnCatalogCards();
-        SyncCatalogUpdateMarkers();
-        RefreshQueuedMarkersFromQueueItems();
-        UpdateCategoryCounts();
-        ApplyStoreFilters();
-        RebuildSelectedPreviewIcons();
-        SyncDetailDrawerState();
-    }
-
-    private void UpdateCategoryCounts()
-    {
-        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < _allCuratedCards.Count; i++)
-        {
-            string cat = _allCuratedCards[i].Category;
-            counts[cat] = counts.TryGetValue(cat, out int existing) ? existing + 1 : 1;
-        }
-
-        for (int i = 0; i < CategoryTabs.Count; i++)
-        {
-            StoreCategoryTabItem tab = CategoryTabs[i];
-            tab.ItemCount = string.Equals(tab.CategoryId, CuratedSoftwareCatalogDefaults.CategoryIds.All, StringComparison.OrdinalIgnoreCase)
-                ? _allCuratedCards.Count
-                : (counts.TryGetValue(tab.CategoryId, out int c) ? c : 0);
-        }
-    }
-
-    private string GetSelectedCategoryId()
-    {
-        for (int i = 0; i < CategoryTabs.Count; i++)
-        {
-            if (CategoryTabs[i].IsSelected)
-            {
-                return CategoryTabs[i].CategoryId;
-            }
-        }
-
-        return CuratedSoftwareCatalogDefaults.CategoryIds.All;
-    }
-
-    private void SyncCatalogUpdateMarkers()
-    {
-        for (int i = 0; i < _allCuratedCards.Count; i++)
-        {
-            StoreAppCardViewModel card = _allCuratedCards[i];
-            if (card.IsInstalled
-                && _availableUpdatesByWingetId.TryGetValue(card.WingetId, out string? latest)
-                && WingetVersionComparer.IsUpdateAvailable(card.InstalledVersion, latest))
-            {
-                card.AvailableUpdateVersion = latest;
-            }
-            else
-            {
-                card.AvailableUpdateVersion = null;
-            }
-        }
-    }
-
-    private void RefreshQueuedMarkersFromQueueItems()
-    {
-        if (!IsJobActiveForCurrentTemplate || QueueItems.Count == 0)
-        {
-            ClearQueuedMarkersOnCatalogCards();
-            return;
-        }
-
-        var activeIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < QueueItems.Count; i++)
-        {
-            SoftwareQueueItemViewModel item = QueueItems[i];
-            if (item.IsQueued || item.IsActive)
-            {
-                activeIds.Add(item.WingetId);
-            }
-        }
-
-        ApplyQueuedMarkers(activeIds);
-    }
-
-    private void RefreshInstalledMarkersOnCatalogCards()
-    {
-        for (int i = 0; i < _allCuratedCards.Count; i++)
-        {
-            StoreAppCardViewModel card = _allCuratedCards[i];
-            card.IsReadOnly = IsReadOnlyTemplate;
-            TemplateSoftwareEntry? installed = FindInstalledEntry(card.WingetId);
-            card.IsInstalled = installed is not null;
-            card.InstalledVersion = installed?.Version;
-            ResolveCuratedCardIcon(card, installed);
-            if (card.IsInstalled && card.IsSelected)
-            {
-                card.IsSelected = false;
-                _selectedPendingOps.Remove(card.WingetId);
-            }
-        }
-    }
-
-    private void RefreshInstalledMarkersOnCommunityAndPendingOps()
-    {
-        bool pendingChanged = false;
-        for (int i = 0; i < CommunityResults.Count; i++)
-        {
-            CommunityPackageItemViewModel item = CommunityResults[i];
-            bool installed = IsAlreadyInstalled(item.WingetId);
-            item.IsInstalled = installed;
-            IImage? pkgIcon = ResolveCommunityPackageIcon(item.WingetId, out bool lightPlate);
-            item.IconBitmap = pkgIcon;
-            item.NeedsLightBackdrop = lightPlate;
-            if (installed && item.IsSelected)
-            {
-                item.IsSelected = false;
-                if (_selectedPendingOps.Remove(item.WingetId))
-                {
-                    pendingChanged = true;
-                }
-            }
-        }
-
-        List<string>? toPrune = null;
-        foreach (string id in _selectedPendingOps.Keys)
-        {
-            if (IsAlreadyInstalled(id))
-            {
-                toPrune ??= [];
-                toPrune.Add(id);
-            }
-        }
-
-        if (toPrune is not null)
-        {
-            for (int i = 0; i < toPrune.Count; i++)
-            {
-                _selectedPendingOps.Remove(toPrune[i]);
-            }
-
-            pendingChanged = true;
-        }
-
-        if (pendingChanged)
-        {
-            RebuildSelectedPreviewIcons();
-        }
-    }
-
-    private void RefreshQueuedMarkersOnCatalogCards(TemplateSoftwareJobState job)
-    {
-        var activeIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (job.IsRunning)
-        {
-            for (int i = 0; i < job.Items.Count; i++)
-            {
-                if (job.Items[i].Status is TemplateSoftwareJobItemStatus.Queued
-                    or TemplateSoftwareJobItemStatus.Downloading
-                    or TemplateSoftwareJobItemStatus.Installing)
-                {
-                    activeIds.Add(job.Items[i].WingetId);
-                }
-            }
-        }
-
-        ApplyQueuedMarkers(activeIds);
-    }
-
-    private void ApplyQueuedMarkers(HashSet<string> activeIds)
-    {
-        bool pendingChanged = false;
-        for (int i = 0; i < _allCuratedCards.Count; i++)
-        {
-            StoreAppCardViewModel card = _allCuratedCards[i];
-            bool isQueued = activeIds.Contains(card.WingetId);
-            card.IsQueuedInActiveJob = isQueued;
-            if (isQueued && card.IsSelected)
-            {
-                card.IsSelected = false;
-                if (_selectedPendingOps.Remove(card.WingetId))
-                {
-                    pendingChanged = true;
-                }
-            }
-        }
-
-        if (activeIds.Count > 0)
-        {
-            for (int i = 0; i < CommunityResults.Count; i++)
-            {
-                CommunityPackageItemViewModel item = CommunityResults[i];
-                if (activeIds.Contains(item.WingetId) && item.IsSelected)
-                {
-                    item.IsSelected = false;
-                    if (_selectedPendingOps.Remove(item.WingetId))
-                    {
-                        pendingChanged = true;
-                    }
-                }
-            }
-
-            foreach (string activeId in activeIds)
-            {
-                if (_selectedPendingOps.Remove(activeId))
-                {
-                    pendingChanged = true;
-                }
-            }
-        }
-
-        if (pendingChanged)
-        {
-            RebuildSelectedPreviewIcons();
-            NotifySelectionProperties();
-            NotifyDirectWingetIdProperties();
-        }
-    }
-
-    private void ClearQueuedMarkersOnCatalogCards()
-    {
-        for (int i = 0; i < _allCuratedCards.Count; i++)
-        {
-            _allCuratedCards[i].IsQueuedInActiveJob = false;
-        }
-    }
-
-    private void ApplyStoreFilters()
-    {
-        string activeCategory = CuratedSoftwareCatalogDefaults.CategoryIds.All;
-        for (int i = 0; i < CategoryTabs.Count; i++)
-        {
-            if (CategoryTabs[i].IsSelected)
-            {
-                activeCategory = CategoryTabs[i].CategoryId;
-                break;
-            }
-        }
-
-        string query = SearchQuery.Trim();
-        bool filterByCategory = !string.Equals(activeCategory, CuratedSoftwareCatalogDefaults.CategoryIds.All, StringComparison.OrdinalIgnoreCase);
-        FilteredCuratedApps.Clear();
-        for (int i = 0; i < _allCuratedCards.Count; i++)
-        {
-            StoreAppCardViewModel card = _allCuratedCards[i];
-            if (filterByCategory && string.IsNullOrEmpty(query)
-                && !string.Equals(card.Category, activeCategory, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            if (!string.IsNullOrEmpty(query))
-            {
-                bool matches = card.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)
-                    || card.WingetId.Contains(query, StringComparison.OrdinalIgnoreCase)
-                    || card.Publisher.Contains(query, StringComparison.OrdinalIgnoreCase)
-                    || card.Summary.Contains(query, StringComparison.OrdinalIgnoreCase);
-                if (!matches && card.Entry.SearchKeywords is { Count: > 0 } kws)
-                {
-                    for (int k = 0; k < kws.Count; k++)
-                    {
-                        if (kws[k].Contains(query, StringComparison.OrdinalIgnoreCase))
-                        {
-                            matches = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (!matches)
-                {
-                    continue;
-                }
-            }
-
-            FilteredCuratedApps.Add(card);
-        }
-
-        OnPropertyChanged(nameof(ShowStoreEmptyState));
-        OnPropertyChanged(nameof(CanDirectInstallWingetId));
-        RebuildStoreFeedRows();
-    }
-
-    private void RebuildStoreFeedRows()
-    {
-        StoreFeedRows.Clear();
-        bool singleColumn = IsCompactColumns;
-        if (singleColumn)
-        {
-            for (int i = 0; i < FilteredCuratedApps.Count; i++)
-            {
-                StoreFeedRows.Add(new StoreAppPairRow(FilteredCuratedApps[i], right: null, isSingleColumn: true));
-            }
-        }
-        else
-        {
-            for (int i = 0; i < FilteredCuratedApps.Count; i += 2)
-            {
-                StoreAppCardViewModel left = FilteredCuratedApps[i];
-                StoreAppCardViewModel? right = i + 1 < FilteredCuratedApps.Count ? FilteredCuratedApps[i + 1] : null;
-                StoreFeedRows.Add(new StoreAppPairRow(left, right, isSingleColumn: false));
-            }
-        }
-
-        if (CanDirectInstallWingetId)
-        {
-            StoreFeedRows.Add(new StoreDirectWingetRow(this));
-        }
-
-        if (ShowCommunitySection)
-        {
-            StoreFeedRows.Add(new StoreCommunityHeaderRow(this));
-            for (int i = 0; i < CommunityResults.Count; i++)
-            {
-                StoreFeedRows.Add(new StoreCommunityPackageRow(CommunityResults[i]));
-            }
-        }
-
-        _lastBuiltDockSpacer = ShowSelectionDock;
-        if (_lastBuiltDockSpacer && StoreFeedRows.Count > 0)
-        {
-            StoreFeedRows.Add(new StoreDockSpacerRow());
-        }
-    }
-
-    private void SyncStoreDockSpacerRow()
-    {
-        bool wantSpacer = ShowSelectionDock && StoreFeedRows.Count > 0;
-        bool hasTrailingSpacer = StoreFeedRows.Count > 0 && StoreFeedRows[^1] is StoreDockSpacerRow;
-        if (wantSpacer && !hasTrailingSpacer)
-        {
-            StoreFeedRows.Add(new StoreDockSpacerRow());
-        }
-        else if (!wantSpacer && hasTrailingSpacer)
-        {
-            StoreFeedRows.RemoveAt(StoreFeedRows.Count - 1);
-        }
-
-        _lastBuiltDockSpacer = ShowSelectionDock;
-    }
-
-    private void SyncDirectWingetFeedRow()
-    {
-        bool hasDirectRow = false;
-        for (int i = 0; i < StoreFeedRows.Count; i++)
-        {
-            if (StoreFeedRows[i] is StoreDirectWingetRow)
-            {
-                hasDirectRow = true;
-                break;
-            }
-        }
-
-        if (hasDirectRow != CanDirectInstallWingetId)
-        {
-            RebuildStoreFeedRows();
-        }
     }
 
     private void RebuildInventoryLists()
@@ -2917,167 +1761,6 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         NotifyInventoryProperties();
     }
 
-    private void RebuildSelectedPreviewIcons()
-    {
-        SelectedPreviewIcons.Clear();
-        int count = 0;
-        foreach (TemplateSoftwareOperationRequest op in _selectedPendingOps.Values)
-        {
-            if (count >= MaxDockPreviewIcons)
-            {
-                break;
-            }
-
-            (IImage? bmp, bool needsLight) = ResolveSelectedOpIcon(op);
-            SelectedPreviewIcons.Add(new SelectedAppPreviewItem(op.WingetId, op.DisplayName, bmp, needsLight));
-            count++;
-        }
-    }
-
-    private (IImage? IconBitmap, bool NeedsLightBackdrop) ResolveSelectedOpIcon(TemplateSoftwareOperationRequest op)
-    {
-        StoreAppCardViewModel? card = FindCuratedCard(op.WingetId);
-        if (card is not null)
-        {
-            return (card.IconBitmap, card.NeedsLightBackdrop);
-        }
-
-        IImage? communityIcon = ResolveCommunityPackageIcon(op.WingetId, out bool lightPlate);
-        return (communityIcon, lightPlate);
-    }
-
-    private void TriggerDebouncedCommunitySearch(string rawQuery)
-    {
-        CancelCommunitySearch();
-        string trimmed = rawQuery.Trim();
-        if (trimmed.Length < 2)
-        {
-            bool hadResults = CommunityResults.Count > 0;
-            _suppressCommunityFeedRebuild = true;
-            try
-            {
-                CommunityResults.Clear();
-            }
-            finally
-            {
-                _suppressCommunityFeedRebuild = false;
-            }
-
-            IsSearchingCommunity = false;
-            if (hadResults)
-            {
-                NotifyCommunityCollectionChanged();
-            }
-            else
-            {
-                OnPropertyChanged(nameof(HasCommunityResults));
-                OnPropertyChanged(nameof(ShowCommunitySection));
-                OnPropertyChanged(nameof(ShowStoreEmptyState));
-            }
-
-            return;
-        }
-
-        var cts = new CancellationTokenSource();
-        _communitySearchCts = cts;
-        _ = RunDebouncedCommunitySearchAsync(trimmed, cts.Token);
-    }
-
-    private async Task RunDebouncedCommunitySearchAsync(string query, CancellationToken token)
-    {
-        long skeletonToken = 0;
-        bool completed = false;
-        try
-        {
-            await Task.Delay(250, token).ConfigureAwait(true);
-            IsSearchingCommunity = true;
-            if (CommunityResults.Count == 0)
-            {
-                skeletonToken = _communitySkeletonGate.BeginLoad();
-            }
-
-            IReadOnlyList<WingetCommunityPackage> results = await _catalog
-                .SearchCommunityPackagesAsync(query, maxResults: 20, token)
-                .ConfigureAwait(true);
-            if (token.IsCancellationRequested)
-            {
-                return;
-            }
-
-            var curatedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < _allCuratedCards.Count; i++)
-            {
-                curatedIds.Add(_allCuratedCards[i].WingetId);
-            }
-
-            _suppressCommunityFeedRebuild = true;
-            try
-            {
-                CommunityResults.Clear();
-                for (int i = 0; i < results.Count; i++)
-                {
-                    WingetCommunityPackage pkg = results[i];
-                    if (curatedIds.Contains(pkg.WingetId))
-                    {
-                        continue;
-                    }
-
-                    IImage? pkgIcon = ResolveCommunityPackageIcon(pkg.WingetId, out bool pkgLightPlate);
-                    CommunityResults.Add(new CommunityPackageItemViewModel(pkg)
-                    {
-                        IconBitmap = pkgIcon,
-                        NeedsLightBackdrop = pkgLightPlate,
-                        IsInstalled = IsAlreadyInstalled(pkg.WingetId),
-                        IsSelected = _selectedPendingOps.ContainsKey(pkg.WingetId),
-                        IsReadOnly = IsReadOnlyTemplate,
-                    });
-                }
-            }
-            finally
-            {
-                _suppressCommunityFeedRebuild = false;
-            }
-
-            completed = true;
-            NotifyCommunityCollectionChanged();
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            AppDiagnostics.Debug("SoftwareStore", $"Community search skipped: {ex.Message}");
-        }
-        finally
-        {
-            if (skeletonToken > 0)
-            {
-                _communitySkeletonGate.EndLoad(skeletonToken, allowMinHold: completed && !token.IsCancellationRequested);
-            }
-
-            if (!token.IsCancellationRequested)
-            {
-                IsSearchingCommunity = false;
-                OnPropertyChanged(nameof(HasCommunityResults));
-                OnPropertyChanged(nameof(ShowCommunitySection));
-                OnPropertyChanged(nameof(ShowCommunitySearchSkeleton));
-                OnPropertyChanged(nameof(ShowStoreEmptyState));
-            }
-        }
-    }
-
-    private void CancelCommunitySearch()
-    {
-        CancellationTokenSource? cts = Interlocked.Exchange(ref _communitySearchCts, null);
-        if (cts is not null)
-        {
-            cts.Cancel();
-            cts.Dispose();
-        }
-
-        _communitySkeletonGate.Reset();
-    }
-
     private void CancelUpdateCheck()
     {
         CancellationTokenSource? cts = Interlocked.Exchange(ref _updateCheckCts, null);
@@ -3088,67 +1771,22 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         }
     }
 
-    private void OnCatalogUpdated()
+    private void OnStoreSelectionChanged() => OnPropertyChanged(nameof(StorePrimaryActionText));
+
+    protected override void OnPropertyChanged(System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        base.OnPropertyChanged(e);
+        if (e.PropertyName == nameof(CanOpenEditorDesktop))
+        {
+            Store.CanOpenDesktop = CanOpenEditorDesktop;
+        }
+    }
+
+    private void OnIconsUpdated()
     {
         if (_disposed)
         {
             return;
-        }
-
-        RebuildCatalogCards();
-        NotifyAllComputedProperties();
-        SyncDetailDrawerState();
-    }
-
-    private void OnCuratedCardSelectionToggled(StoreAppCardViewModel card)
-    {
-        if (card.IsSelected)
-        {
-            _selectedPendingOps[card.WingetId] = new TemplateSoftwareOperationRequest(
-                WingetId: card.WingetId,
-                DisplayName: card.DisplayName,
-                Kind: TemplateSoftwareOperationKind.Install,
-                IconKey: card.IconKey,
-                Category: card.Category);
-        }
-        else
-        {
-            _selectedPendingOps.Remove(card.WingetId);
-        }
-
-        RebuildSelectedPreviewIcons();
-        NotifySelectionProperties();
-        SyncDetailDrawerState();
-    }
-
-    private void OnCatalogOrIconsUpdated()
-    {
-        if (_disposed)
-        {
-            return;
-        }
-
-        for (int i = 0; i < _allCuratedCards.Count; i++)
-        {
-            ResolveCuratedCardIcon(_allCuratedCards[i]);
-        }
-
-        for (int i = 0; i < CommunityResults.Count; i++)
-        {
-            CommunityPackageItemViewModel item = CommunityResults[i];
-            item.IconBitmap = ResolveCommunityPackageIcon(item.WingetId, out bool lightPlate);
-            item.NeedsLightBackdrop = lightPlate;
-        }
-
-        for (int i = 0; i < SelectedPreviewIcons.Count; i++)
-        {
-            SelectedAppPreviewItem preview = SelectedPreviewIcons[i];
-            if (_selectedPendingOps.TryGetValue(preview.WingetId, out TemplateSoftwareOperationRequest? op))
-            {
-                (IImage? bmp, bool lightPlate) = ResolveSelectedOpIcon(op);
-                preview.IconBitmap = bmp;
-                preview.NeedsLightBackdrop = lightPlate;
-            }
         }
 
         if (_template is not null)
@@ -3172,59 +1810,6 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         {
             BindIconForQueueItem(QueueItems[i]);
         }
-
-        SyncDetailDrawerIcon();
-    }
-
-    private void ResolveCuratedCardIcon(StoreAppCardViewModel card, TemplateSoftwareEntry? installedEntry = null)
-    {
-        // Strict Tier 3 (memory-only SHA-256 verified store icon — zero disk I/O on UI thread)
-        // > Tier 1 (current template guest-extracted icon) fallback.
-        IImage? storeIcon = _catalog.TryGetLoadedStoreIcon(card.IconKey);
-        if (storeIcon is not null)
-        {
-            card.IconBitmap = storeIcon;
-            card.NeedsLightBackdrop = card.Entry.NeedsLightBackdrop;
-            return;
-        }
-
-        if (_template is not null)
-        {
-            TemplateSoftwareEntry? installed = installedEntry ?? FindInstalledEntry(card.WingetId);
-            if (installed is not null)
-            {
-                IImage? guestIcon = _catalog.TryGetTemplateEntryIcon(_template.Id, installed, out bool lightPlate);
-                if (guestIcon is not null)
-                {
-                    card.IconBitmap = guestIcon;
-                    card.NeedsLightBackdrop = lightPlate;
-                    return;
-                }
-            }
-        }
-
-        card.IconBitmap = null;
-        card.NeedsLightBackdrop = card.Entry.NeedsLightBackdrop;
-    }
-
-    private IImage? ResolveCommunityPackageIcon(string wingetId, out bool needsLightBackdrop)
-    {
-        needsLightBackdrop = false;
-        if (_template is not null)
-        {
-            TemplateSoftwareEntry? installed = FindInstalledEntry(wingetId);
-            if (installed is not null)
-            {
-                IImage? tier1Icon = _catalog.TryGetTemplateEntryIcon(_template.Id, installed, out bool tier1Light);
-                if (tier1Icon is not null)
-                {
-                    needsLightBackdrop = tier1Light;
-                    return tier1Icon;
-                }
-            }
-        }
-
-        return _catalog.TryGetLearnedCommunityIcon(wingetId, out needsLightBackdrop);
     }
 
     private void BindIconForQueueItem(SoftwareQueueItemViewModel vm)
@@ -3274,19 +1859,6 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         }
     }
 
-    private StoreAppCardViewModel? FindCuratedCard(string wingetId)
-    {
-        for (int i = 0; i < _allCuratedCards.Count; i++)
-        {
-            if (string.Equals(_allCuratedCards[i].WingetId, wingetId, StringComparison.OrdinalIgnoreCase))
-            {
-                return _allCuratedCards[i];
-            }
-        }
-
-        return null;
-    }
-
     private TemplateSoftwareEntry? FindInstalledEntry(string wingetId)
     {
         if (_template?.SoftwareInventory is null)
@@ -3307,13 +1879,16 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         return null;
     }
 
-    private bool IsAlreadyInstalled(string wingetId) => FindInstalledEntry(wingetId) is not null;
-
     private int CountUserInstalledApps() => CountUserInstalledApps(_template);
 
+    /// <summary>
+    /// Counts the sandboxes that use a template and tells whether it is being edited. The service lists running
+    /// editors only for administrators, so <paramref name="editingTemplateIds"/> covers everyone else.
+    /// </summary>
     internal static (int DependentSandboxCount, bool IsMaintenanceOpen) ResolveTemplateRuntimeUsage(
         SandvisorStateDocument state,
         IReadOnlyList<RunningSandboxInfo> runningSandboxes,
+        IReadOnlyList<string> editingTemplateIds,
         string templateId)
     {
         int dependentSandboxCount = 0;
@@ -3328,7 +1903,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
             }
         }
 
-        bool isMaintenanceOpen = false;
+        bool isMaintenanceOpen = editingTemplateIds.Contains(templateId, StringComparer.OrdinalIgnoreCase);
         string maintId = $"maint-{templateId}";
         for (int i = 0; i < runningSandboxes.Count; i++)
         {
@@ -3402,248 +1977,6 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         return count;
     }
 
-    private void NotifyDirectWingetIdProperties()
-    {
-        OnPropertyChanged(nameof(CanDirectInstallWingetId));
-        OnPropertyChanged(nameof(IsDirectWingetIdSelected));
-        OnPropertyChanged(nameof(ShowDirectWingetInstallAction));
-        OnPropertyChanged(nameof(ShowDirectWingetSelectedAction));
-    }
-
-    private void NotifySelectionProperties()
-    {
-        OnPropertyChanged(nameof(HasSelection));
-        OnPropertyChanged(nameof(ShowSelectionDock));
-        OnPropertyChanged(nameof(HasSelectedOverflow));
-        OnPropertyChanged(nameof(SelectedOverflowText));
-        OnPropertyChanged(nameof(SelectedAppsTooltip));
-        OnPropertyChanged(nameof(StorePrimaryActionText));
-
-        bool wantSpacer = ShowSelectionDock;
-        if (wantSpacer != _lastBuiltDockSpacer)
-        {
-            SyncStoreDockSpacerRow();
-        }
-    }
-
-    private void OpenDetailDrawerInternal(
-        string? wingetId,
-        string displayName,
-        string? publisher,
-        string? versionDisplay,
-        string? manifestVersion,
-        IImage? iconBitmap,
-        bool needsLightBackdrop,
-        SoftwareCatalogEntry? curatedEntry,
-        bool isManualApp,
-        bool isBuiltInApp)
-    {
-        CancelDetailFetch();
-        int detailGen = ++_detailGeneration;
-        bool willFetchManifest = !isManualApp
-            && !isBuiltInApp
-            && !string.IsNullOrWhiteSpace(wingetId)
-            && WingetIdValidator.IsValid(wingetId);
-
-        DetailDrawer.BeginOpen(
-            wingetId: wingetId,
-            displayName: displayName,
-            publisher: publisher,
-            versionDisplay: versionDisplay,
-            manifestVersion: manifestVersion,
-            iconBitmap: iconBitmap,
-            needsLightBackdrop: needsLightBackdrop,
-            curatedEntry: curatedEntry,
-            isManualApp: isManualApp,
-            isBuiltInApp: isBuiltInApp,
-            willFetchManifest: willFetchManifest);
-        OnPropertyChanged(nameof(IsDetailDrawerOpen));
-        SyncDetailDrawerState();
-        DetailDrawerOpened?.Invoke();
-
-        if (!willFetchManifest || string.IsNullOrWhiteSpace(wingetId))
-        {
-            return;
-        }
-
-        var cts = new CancellationTokenSource();
-        _detailFetchCts = cts;
-        _ = LoadDetailManifestAsync(wingetId, detailGen, cts.Token);
-    }
-
-    private async Task LoadDetailManifestAsync(string wingetId, int detailGen, CancellationToken token)
-    {
-        try
-        {
-            WingetPackageDetails? details = await _catalog
-                .GetPackageDetailsAsync(wingetId, SandvisorLocalizer.EffectiveLanguage, token)
-                .ConfigureAwait(true);
-
-            if (_disposed || token.IsCancellationRequested || detailGen != _detailGeneration || !DetailDrawer.IsOpen)
-            {
-                return;
-            }
-
-            if (details is null)
-            {
-                DetailDrawer.MarkLoadFailed();
-                return;
-            }
-
-            TemplateSoftwareEntry? installed = FindInstalledEntry(wingetId);
-            string? availableUpdate = _availableUpdatesByWingetId.TryGetValue(wingetId, out string? latest)
-                && WingetVersionComparer.IsUpdateAvailable(installed?.Version, latest)
-                ? latest
-                : null;
-            DetailDrawer.ApplyManifestDetails(details, installed?.Version, availableUpdate);
-            SyncDetailDrawerState();
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            AppDiagnostics.Debug("SoftwareStore", $"WinGet detail fetch failed for '{wingetId}': {ex.Message}");
-            if (!_disposed && detailGen == _detailGeneration && DetailDrawer.IsOpen)
-            {
-                DetailDrawer.MarkLoadFailed();
-            }
-        }
-    }
-
-    private void SyncDetailDrawerState()
-    {
-        if (!DetailDrawer.IsOpen)
-        {
-            return;
-        }
-
-        SyncDetailDrawerIcon();
-
-        if (DetailDrawer.IsBuiltInApp)
-        {
-            DetailDrawer.ShowInstallAction = false;
-            DetailDrawer.ShowSelectedAction = false;
-            DetailDrawer.ShowUpdateAction = false;
-            DetailDrawer.ShowInstalledCheck = true;
-            DetailDrawer.ShowQueuedSpinner = false;
-            DetailDrawer.ShowUninstallAction = false;
-            DetailDrawer.ShowManageInDesktopAction = false;
-            DetailDrawer.InstalledTooltip = Loc.Instance.SoftwareStoreDetailSourceBuiltIn;
-            return;
-        }
-
-        if (DetailDrawer.IsManualApp || string.IsNullOrWhiteSpace(DetailDrawer.WingetId))
-        {
-            DetailDrawer.ShowInstallAction = false;
-            DetailDrawer.ShowSelectedAction = false;
-            DetailDrawer.ShowUpdateAction = false;
-            DetailDrawer.ShowInstalledCheck = true;
-            DetailDrawer.ShowQueuedSpinner = false;
-            DetailDrawer.ShowUninstallAction = false;
-            DetailDrawer.ShowManageInDesktopAction = CanOpenEditorDesktop;
-            DetailDrawer.InstalledTooltip = Loc.Instance.SoftwareStoreDetailSourceManual;
-            return;
-        }
-
-        string wingetId = DetailDrawer.WingetId;
-        TemplateSoftwareEntry? installed = FindInstalledEntry(wingetId);
-        bool isInstalled = installed is not null;
-        bool isQueued = IsPackageQueuedInActiveJob(wingetId);
-        bool hasUpdate = isInstalled
-            && _availableUpdatesByWingetId.TryGetValue(wingetId, out string? latest)
-            && WingetVersionComparer.IsUpdateAvailable(installed?.Version, latest);
-        bool isSelected = _selectedPendingOps.ContainsKey(wingetId);
-        bool canSelect = !isInstalled && !IsReadOnlyTemplate && !isQueued;
-
-        if (isInstalled)
-        {
-            if (hasUpdate && _availableUpdatesByWingetId.TryGetValue(wingetId, out string? updateVer))
-            {
-                DetailDrawer.VersionDisplay = !string.IsNullOrWhiteSpace(installed?.Version)
-                    ? $"{installed.Version} → {updateVer}"
-                    : updateVer;
-            }
-            else if (!string.IsNullOrWhiteSpace(installed?.Version))
-            {
-                DetailDrawer.VersionDisplay = installed.Version;
-            }
-        }
-        else if (DetailDrawer.VersionDisplay?.Contains('→', StringComparison.Ordinal) == true)
-        {
-            SoftwareCatalogEntry? catalogEntry = _catalog.FindCatalogEntry(wingetId);
-            DetailDrawer.VersionDisplay = catalogEntry?.LatestVersion;
-        }
-
-        DetailDrawer.ShowQueuedSpinner = isQueued;
-        DetailDrawer.ShowUpdateAction = hasUpdate && !IsReadOnlyTemplate && !isQueued;
-        DetailDrawer.ShowInstalledCheck = isInstalled && !DetailDrawer.ShowUpdateAction && !isQueued;
-        DetailDrawer.ShowInstallAction = canSelect && !isSelected;
-        DetailDrawer.ShowSelectedAction = canSelect && isSelected;
-        DetailDrawer.ShowUninstallAction = isInstalled && !IsReadOnlyTemplate && !isQueued;
-        DetailDrawer.ShowManageInDesktopAction = false;
-        DetailDrawer.InstalledTooltip = !string.IsNullOrWhiteSpace(installed?.Version)
-            ? $"{Loc.Instance.SoftwareStoreInstalledBadge} {installed.Version}"
-            : Loc.Instance.SoftwareStoreInstalledBadge;
-        DetailDrawer.UpdateTooltip = hasUpdate
-            ? (!string.IsNullOrWhiteSpace(installed?.Version)
-                ? $"{installed.Version} → {_availableUpdatesByWingetId[wingetId]}"
-                : $"→ {_availableUpdatesByWingetId[wingetId]}")
-            : string.Empty;
-    }
-
-    private void SyncDetailDrawerIcon()
-    {
-        if (!DetailDrawer.IsOpen || string.IsNullOrWhiteSpace(DetailDrawer.WingetId))
-        {
-            return;
-        }
-
-        StoreAppCardViewModel? card = FindCuratedCard(DetailDrawer.WingetId);
-        if (card is not null && card.IconBitmap is not null)
-        {
-            DetailDrawer.IconBitmap = card.IconBitmap;
-            DetailDrawer.NeedsLightBackdrop = card.NeedsLightBackdrop;
-            return;
-        }
-
-        IImage? communityIcon = ResolveCommunityPackageIcon(DetailDrawer.WingetId, out bool lightPlate);
-        if (communityIcon is not null)
-        {
-            DetailDrawer.IconBitmap = communityIcon;
-            DetailDrawer.NeedsLightBackdrop = lightPlate;
-        }
-    }
-
-    private bool IsPackageQueuedInActiveJob(string wingetId)
-    {
-        if (!IsJobActiveForCurrentTemplate)
-        {
-            return false;
-        }
-
-        for (int i = 0; i < QueueItems.Count; i++)
-        {
-            if (string.Equals(QueueItems[i].WingetId, wingetId, StringComparison.OrdinalIgnoreCase)
-                && (QueueItems[i].IsQueued || QueueItems[i].IsActive))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private void CancelDetailFetch()
-    {
-        CancellationTokenSource? cts = Interlocked.Exchange(ref _detailFetchCts, null);
-        if (cts is not null)
-        {
-            cts.Cancel();
-            cts.Dispose();
-        }
-    }
-
     private void NotifyInventoryProperties()
     {
         OnPropertyChanged(nameof(InstalledUserAppCount));
@@ -3661,27 +1994,6 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         OnPropertyChanged(nameof(UpdateAllButtonText));
     }
 
-    private void NotifyCommunitySkeletonChanged()
-    {
-        OnPropertyChanged(nameof(ShowCommunitySearchSkeleton));
-        OnPropertyChanged(nameof(ShowCommunitySection));
-        OnPropertyChanged(nameof(ShowStoreEmptyState));
-        bool hasHeaderRow = false;
-        for (int i = 0; i < StoreFeedRows.Count; i++)
-        {
-            if (StoreFeedRows[i] is StoreCommunityHeaderRow)
-            {
-                hasHeaderRow = true;
-                break;
-            }
-        }
-
-        if (hasHeaderRow != ShowCommunitySection)
-        {
-            RebuildStoreFeedRows();
-        }
-    }
-
     private void NotifyInventorySkeletonChanged()
     {
         OnPropertyChanged(nameof(IsInventoryRefreshPending));
@@ -3690,30 +2002,21 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         OnPropertyChanged(nameof(ShowInventoryEmptyState));
     }
 
-    private void OnDetailDrawerPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
-    {
-        if (e.PropertyName == nameof(StoreDetailDrawerViewModel.IsOpen))
-        {
-            OnPropertyChanged(nameof(IsDetailDrawerOpen));
-        }
-    }
-
     private void NotifyAllComputedProperties()
     {
-        NotifySelectionProperties();
-        NotifyDirectWingetIdProperties();
         NotifyInventoryProperties();
         OnPropertyChanged(nameof(ReadOnlyCompactLabel));
         OnPropertyChanged(nameof(ReadOnlyBannerText));
         OnPropertyChanged(nameof(ShowReadOnlyIndicator));
         OnPropertyChanged(nameof(ShowAutoSealOption));
-        OnPropertyChanged(nameof(ShowStoreEmptyState));
         OnPropertyChanged(nameof(ShowAirGappedRestartBanner));
         OnPropertyChanged(nameof(ShowAirGappedTempInternetIndicator));
         OnPropertyChanged(nameof(ShowRdpActiveBanner));
         OnPropertyChanged(nameof(ShowToolbarRefreshInventoryButton));
         OnPropertyChanged(nameof(ShowFinalizeButtonInInventory));
+        OnPropertyChanged(nameof(StorePrimaryActionText));
         OnPropertyChanged(nameof(ShowReadOnlyFooter));
+        OnPropertyChanged(nameof(ShowStoreFooter));
         OnPropertyChanged(nameof(ShowModalFooter));
         OnPropertyChanged(nameof(CanRefreshInventoryFromVm));
         OnPropertyChanged(nameof(CanOpenEditorDesktop));

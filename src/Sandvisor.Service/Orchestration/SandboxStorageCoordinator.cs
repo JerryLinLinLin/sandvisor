@@ -786,8 +786,12 @@ internal sealed partial class SandboxStorageCoordinator
                     GuestVpnAdapterName: sourceTemplate.GuestVpnAdapterName,
                     GuestWinFspInstallDirectory: sourceTemplate.GuestWinFspInstallDirectory,
                     GuestComputerName: sourceTemplate.GuestComputerName,
-                    SoftwareInventory: sourceTemplate.SoftwareInventory is null ? null : [.. sourceTemplate.SoftwareInventory],
-                    SoftwareInventoryScannedAtUtc: sourceTemplate.SoftwareInventoryScannedAtUtc);
+                    SoftwareInventory: sourceTemplate.SoftwareInventory is null
+                        ? null
+                        : [.. sourceTemplate.SoftwareInventory.Select(static entry => entry with { IsNewlyFound = null })],
+                    SoftwareInventoryScannedAtUtc: sourceTemplate.SoftwareInventoryScannedAtUtc,
+                    SoftwareDiskSnapshot: sourceTemplate.SoftwareDiskSnapshot,
+                    NeedsSoftwareCheck: sourceTemplate.NeedsSoftwareCheck);
 
                 _templateIconStore?.CopyTemplateIcons(sourceTemplate.Id, clonedTemplateId);
                 await _configStore.UpsertTemplateAsync(clonedTemplate, cancellationToken).ConfigureAwait(false);

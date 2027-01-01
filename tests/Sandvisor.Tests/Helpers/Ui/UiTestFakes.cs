@@ -191,6 +191,8 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
 
     public bool? HasActiveTemplateMaintenance { get; set; }
 
+    public IReadOnlyList<string>? EditingTemplateIds { get; set; }
+
     public bool? HasRestartingTemplateMaintenance { get; set; }
 
     public bool HasOtherUsersResources { get; set; }
@@ -646,6 +648,8 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             ActiveLaunchPhase: ActiveLaunchPhase,
             HasAdminAccess: HasAdminAccess,
             HasActiveTemplateMaintenance: HasActiveTemplateMaintenance ?? _running.Any(static r => r.IsTemplateMaintenance),
+            EditingTemplateIds: EditingTemplateIds
+                ?? [.. _running.Where(static r => r.IsTemplateMaintenance).Select(static r => r.MaintenanceTemplateId!)],
             HasRestartingTemplateMaintenance: HasRestartingTemplateMaintenance ?? _running.Any(static r => r.IsTemplateMaintenance && r.State == SandboxInstanceState.Restarting),
             HasOtherUsersResources: HasOtherUsersResources,
             HasOtherUsersRunningSandboxes: HasOtherUsersRunningSandboxes,
@@ -3742,6 +3746,7 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             && _pendingAsyncTemplateRequest is not null)
         {
             created = AppendCreatedTemplate(_pendingAsyncTemplateRequest);
+            progress = progress with { TargetId = created.Id };
             _pendingAsyncTemplateRequest = null;
         }
 
@@ -3803,7 +3808,7 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
         DateTimeOffset now = DateTimeOffset.UtcNow;
         var cloned = new SoftwareTemplateRecord(
             Id: $"tpl-clone-{Guid.NewGuid().ToString("N")[..8]}",
-            Name: $"{source.Name} (Copy)",
+            Name: request.Name ?? $"{source.Name} (Copy)",
             Description: source.Description,
             BaseImageId: source.BaseImageId,
             VhdxPath: $@"C:\ProgramData\Sandvisor\templates\{source.Id}-clone.vhdx",

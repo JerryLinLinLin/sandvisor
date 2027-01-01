@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.Text;
 using System.Text.RegularExpressions;
+using Sandvisor.Core.Shell;
 
 namespace Sandvisor.Core.StaticAnalysis;
 
@@ -22,25 +23,6 @@ public static partial class NonPeStaticAnalyzer
     public const int MaxMagicScanBytes = 2 * 1024 * 1024;
     public const int MaxScriptRegexWindowBytes = 256 * 1024;
     public const int MaxLnkTrailingThresholdBytes = 4096;
-
-    private const uint ShellLinkHeaderSize = 0x0000004Cu;
-    private const uint LnkFlagHasTargetIdList = 0x00000001u;
-    private const uint LnkFlagHasLinkInfo = 0x00000002u;
-    private const uint LnkFlagHasName = 0x00000004u;
-    private const uint LnkFlagHasRelativePath = 0x00000008u;
-    private const uint LnkFlagHasWorkingDir = 0x00000010u;
-    private const uint LnkFlagHasArguments = 0x00000020u;
-    private const uint LnkFlagHasIconLocation = 0x00000040u;
-    private const uint LnkFlagIsUnicode = 0x00000080u;
-    private const uint LnkExtraEnvVarSignature = 0xA0000001u;
-    private const uint LnkExtraIconEnvSignature = 0xA0000007u;
-    private const int MaxLnkExtraBlocks = 64;
-
-    private static ReadOnlySpan<byte> ShellLinkClsid =>
-    [
-        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
-    ];
 
     private static ReadOnlySpan<byte> PdfMagic => "%PDF-"u8;
     private static ReadOnlySpan<byte> RtfMagic => "{\\rtf"u8;
@@ -189,11 +171,6 @@ public static partial class NonPeStaticAnalyzer
         @"TargetMode\s*=\s*[""']External[""']",
         RegexOptions.IgnoreCase | RegexOptions.NonBacktracking)]
     private static partial Regex OoxmlExternalTargetRegex();
-
-    internal static bool IsLnkMagic(ReadOnlySpan<byte> prefix) =>
-        prefix.Length >= 20
-        && BinaryPrimitives.ReadUInt32LittleEndian(prefix.Slice(0, 4)) == ShellLinkHeaderSize
-        && prefix.Slice(4, 16).SequenceEqual(ShellLinkClsid);
 
     internal static bool IsPdfMagic(ReadOnlySpan<byte> prefix) =>
         prefix.Length >= PdfMagic.Length && prefix[..PdfMagic.Length].SequenceEqual(PdfMagic);
@@ -362,149 +339,31 @@ public static partial class NonPeStaticAnalyzer
             long overlaySize = 0;
             double? overlayEntropy = null;
 
-            if (data.Length >= (int)ShellLinkHeaderSize && IsLnkMagic(data))
+            if (ShellLinkParser.TryParse(data, out ParsedShellLink link))
             {
-                uint linkFlags = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(0x14, 4));
-                uint showCommand = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(0x3C, 4));
-                bool isUnicode = (linkFlags & LnkFlagIsUnicode) != 0u;
-
                 // SW_HIDE (0), SW_SHOWMINIMIZED (2), SW_MINIMIZE (6), SW_SHOWMINNOACTIVE (7)
-                if (showCommand is 0u or 2u or 6u or 7u)
+                if (link.ShowCommand is 0u or 2u or 6u or 7u)
                 {
                     evidence.StructuralFlags |= StaticStructuralAnomalies.LnkHiddenWindow;
                 }
 
-                int pos = (int)ShellLinkHeaderSize;
+                // The target ID list is kept for LOLBin inspection, so phishing shortcuts that carry only an ID list
+                // (without LinkInfo or a relative path) cannot bypass masquerade detection.
+                ReadOnlySpan<byte> targetIdListSlice = link.TargetIdList;
+                int pos = link.EndPosition;
 
-                // Section 1: LinkTargetIDList (preserve slice for LOLBin inspection so TargetIDList-only
-                // phishing .lnk files without LinkInfo/RelativePath cannot bypass masquerade detection).
-                ReadOnlySpan<byte> targetIdListSlice = ReadOnlySpan<byte>.Empty;
-                if ((linkFlags & LnkFlagHasTargetIdList) != 0u && pos + 2 <= data.Length)
-                {
-                    ushort idListSize = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(pos, 2));
-                    pos += 2;
-                    if (pos + idListSize <= data.Length)
-                    {
-                        targetIdListSlice = data.Slice(pos, idListSize);
-                        pos += idListSize;
-                    }
-                    else
-                    {
-                        targetIdListSlice = data[pos..];
-                        pos = data.Length;
-                    }
-                }
-
-                // Section 2: LinkInfo
-                string? localBasePath = null;
-                if ((linkFlags & LnkFlagHasLinkInfo) != 0u && pos + 28 <= data.Length)
-                {
-                    uint linkInfoSize = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos, 4));
-                    uint linkInfoHeaderSize = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos + 4, 4));
-                    if (linkInfoSize >= 28u && pos + linkInfoSize <= (uint)data.Length)
-                    {
-                        ReadOnlySpan<byte> infoSlice = data.Slice(pos, (int)linkInfoSize);
-                        uint localBaseOffset = BinaryPrimitives.ReadUInt32LittleEndian(infoSlice.Slice(16, 4));
-                        if (linkInfoHeaderSize >= 0x24u && infoSlice.Length >= 36)
-                        {
-                            uint unicodeBaseOffset = BinaryPrimitives.ReadUInt32LittleEndian(infoSlice.Slice(28, 4));
-                            if (unicodeBaseOffset >= linkInfoHeaderSize && unicodeBaseOffset < linkInfoSize)
-                            {
-                                localBasePath = ReadNullTerminatedUtf16(infoSlice[(int)unicodeBaseOffset..]);
-                            }
-                        }
-
-                        if (string.IsNullOrEmpty(localBasePath)
-                            && localBaseOffset >= 28u
-                            && localBaseOffset < linkInfoSize)
-                        {
-                            localBasePath = ReadNullTerminatedAnsi(infoSlice[(int)localBaseOffset..]);
-                        }
-
-                        pos += (int)linkInfoSize;
-                    }
-                }
-
-                // Section 3: StringData (strict MS-SHLLINK order)
-                if ((linkFlags & LnkFlagHasName) != 0u)
-                {
-                    _ = TryReadLnkStringData(data, ref pos, isUnicode);
-                }
-
-                string? relativePath = (linkFlags & LnkFlagHasRelativePath) != 0u
-                    ? TryReadLnkStringData(data, ref pos, isUnicode)
-                    : null;
-                string? workingDir = (linkFlags & LnkFlagHasWorkingDir) != 0u
-                    ? TryReadLnkStringData(data, ref pos, isUnicode)
-                    : null;
-                string? arguments = (linkFlags & LnkFlagHasArguments) != 0u
-                    ? TryReadLnkStringData(data, ref pos, isUnicode)
-                    : null;
-                string? iconLocation = (linkFlags & LnkFlagHasIconLocation) != 0u
-                    ? TryReadLnkStringData(data, ref pos, isUnicode)
-                    : null;
-
-                // Section 4: ExtraData blocks (iterative, bounded)
-                const uint MaxBenignUnknownExtraBlockBytes = 4096u;
-                string? envTarget = null;
-                string? iconEnvTarget = null;
-                bool reachedTerminalBlock = false;
-                bool sawOversizedUnknownExtraBlock = false;
-                for (int b = 0; b < MaxLnkExtraBlocks && pos + 4 <= data.Length; b++)
-                {
-                    uint blockSize = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos, 4));
-                    if (blockSize < 4u)
-                    {
-                        pos += 4;
-                        reachedTerminalBlock = true;
-                        break;
-                    }
-
-                    if (blockSize < 8u || pos + blockSize > (uint)data.Length)
-                    {
-                        break;
-                    }
-
-                    uint signature = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos + 4, 4));
-                    ReadOnlySpan<byte> block = data.Slice(pos, (int)blockSize);
-                    if (signature == LnkExtraEnvVarSignature && block.Length >= 788)
-                    {
-                        envTarget = ReadNullTerminatedUtf16(block.Slice(268, 520));
-                        if (string.IsNullOrEmpty(envTarget))
-                        {
-                            envTarget = ReadNullTerminatedAnsi(block.Slice(8, 260));
-                        }
-                    }
-                    else if (signature == LnkExtraIconEnvSignature && block.Length >= 788)
-                    {
-                        iconEnvTarget = ReadNullTerminatedUtf16(block.Slice(268, 520));
-                        if (string.IsNullOrEmpty(iconEnvTarget))
-                        {
-                            iconEnvTarget = ReadNullTerminatedAnsi(block.Slice(8, 260));
-                        }
-                    }
-                    else if (blockSize > MaxBenignUnknownExtraBlockBytes
-                        && (signature & 0xFFFF0000u) != 0xA0000000u)
-                    {
-                        // Unknown oversized ExtraData block ignored by Windows Shell -> common payload smuggle vector.
-                        sawOversizedUnknownExtraBlock = true;
-                    }
-
-                    pos += (int)blockSize;
-                }
-
-                // Scan the full bounded LNK body past ShellLinkHeaderSize for smuggled PE headers
+                // Scan the full bounded LNK body past the fixed header for smuggled PE headers
                 // (even inside unknown ExtraData blocks or after >64 tiny blocks).
                 bool hasEmbeddedPeAnywhere = PeAndRuntimeStaticAnalyzer.ContainsEmbeddedPeHeader(
                     data,
-                    startOffset: (int)ShellLinkHeaderSize);
+                    startOffset: ShellLinkParser.HeaderSize);
                 if (hasEmbeddedPeAnywhere)
                 {
                     evidence.Facts |= StaticFactFlags.EmbeddedPeDetected;
                     evidence.StructuralFlags |= StaticStructuralAnomalies.LnkTrailingOverlay;
                 }
 
-                if (sawOversizedUnknownExtraBlock)
+                if (link.HasOversizedUnknownExtraBlock)
                 {
                     evidence.StructuralFlags |= StaticStructuralAnomalies.LnkTrailingOverlay;
                 }
@@ -514,7 +373,7 @@ public static partial class NonPeStaticAnalyzer
                 {
                     long remainingBytes = fileLength - pos;
                     ReadOnlySpan<byte> trailingInBuf = pos < data.Length ? data[pos..] : ReadOnlySpan<byte>.Empty;
-                    if (reachedTerminalBlock || remainingBytes > MaxLnkTrailingThresholdBytes)
+                    if (link.ReachedTerminalBlock || remainingBytes > MaxLnkTrailingThresholdBytes)
                     {
                         overlaySize = remainingBytes;
                         if (!trailingInBuf.IsEmpty)
@@ -537,19 +396,19 @@ public static partial class NonPeStaticAnalyzer
                 }
 
                 // Analyze target + arguments + icon masquerade.
-                string combinedTarget = string.Join(' ', new[] { localBasePath, relativePath, envTarget, workingDir }.Where(static s => !string.IsNullOrEmpty(s)));
-                string combinedIcon = string.Join(' ', new[] { iconLocation, iconEnvTarget }.Where(static s => !string.IsNullOrEmpty(s)));
-                string fullCommand = string.IsNullOrEmpty(arguments)
+                string combinedTarget = string.Join(' ', new[] { link.LocalBasePath, link.RelativePath, link.EnvironmentTarget, link.WorkingDirectory }.Where(static s => !string.IsNullOrEmpty(s)));
+                string combinedIcon = string.Join(' ', new[] { link.IconLocation, link.IconEnvironmentTarget }.Where(static s => !string.IsNullOrEmpty(s)));
+                string fullCommand = string.IsNullOrEmpty(link.Arguments)
                     ? combinedTarget
-                    : string.Concat(combinedTarget, " ", arguments);
+                    : string.Concat(combinedTarget, " ", link.Arguments);
 
-                if (ContainsHiddenWindowArg(arguments))
+                if (ContainsHiddenWindowArg(link.Arguments))
                 {
                     evidence.StructuralFlags |= StaticStructuralAnomalies.LnkHiddenWindow;
                 }
 
                 bool targetsLolBin = ContainsAnyOrdinalIgnoreCase(combinedTarget, s_lolBinTargets)
-                    || ContainsAnyOrdinalIgnoreCase(arguments, s_lolBinTargets)
+                    || ContainsAnyOrdinalIgnoreCase(link.Arguments, s_lolBinTargets)
                     || (!targetIdListSlice.IsEmpty && ContainsLolBinTokenInRawBytes(targetIdListSlice));
                 if (targetsLolBin)
                 {
@@ -1361,55 +1220,6 @@ public static partial class NonPeStaticAnalyzer
         }
 
         return StaticArtifactFormatKind.PowerShell;
-    }
-
-    private static string? TryReadLnkStringData(ReadOnlySpan<byte> data, ref int pos, bool isUnicode)
-    {
-        if (pos + 2 > data.Length)
-        {
-            return null;
-        }
-
-        ushort charCount = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(pos, 2));
-        pos += 2;
-        int byteLen = charCount * (isUnicode ? 2 : 1);
-        if (byteLen == 0)
-        {
-            return string.Empty;
-        }
-
-        if (pos + byteLen > data.Length)
-        {
-            pos = data.Length;
-            return null;
-        }
-
-        ReadOnlySpan<byte> slice = data.Slice(pos, byteLen);
-        pos += byteLen;
-        return isUnicode ? Encoding.Unicode.GetString(slice) : Encoding.ASCII.GetString(slice);
-    }
-
-    private static string ReadNullTerminatedAnsi(ReadOnlySpan<byte> slice)
-    {
-        int nul = slice.IndexOf((byte)0);
-        ReadOnlySpan<byte> span = nul >= 0 ? slice[..nul] : slice;
-        return span.IsEmpty ? string.Empty : Encoding.ASCII.GetString(span);
-    }
-
-    private static string ReadNullTerminatedUtf16(ReadOnlySpan<byte> slice)
-    {
-        int maxBytes = slice.Length & ~1;
-        int byteLen = maxBytes;
-        for (int i = 0; i < maxBytes; i += 2)
-        {
-            if (slice[i] == 0 && slice[i + 1] == 0)
-            {
-                byteLen = i;
-                break;
-            }
-        }
-
-        return byteLen == 0 ? string.Empty : Encoding.Unicode.GetString(slice[..byteLen]);
     }
 
     private static bool ContainsHiddenWindowArg(string? arguments)

@@ -109,6 +109,8 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     private readonly VhdxOfflineDiffer _vhdxOfflineDiffer;
 
+    private readonly TemplateDiskScan _templateDiskScan;
+
     private readonly WarmStandbyPool _warmStandbyPool;
 
     private readonly GuestControlClient _guestControlClient;
@@ -235,7 +237,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         Func<Guid, CancellationToken, Task<GuestActiveProcessProbeResult>>? typedProbeActiveProcessesAsync = null,
         Func<ActiveSandboxSession, CancellationToken, Task<bool>>? isHcsVmRunningAsync = null,
         GpuDriverCacheManager? gpuDriverCacheManager = null,
-        VhdxOfflineDiffer? vhdxOfflineDiffer = null)
+        VhdxOfflineDiffer? vhdxOfflineDiffer = null,
+        TemplateDiskScan? templateDiskScan = null)
     {
         _configStore = configStore;
         _hcsComputeManager = hcsComputeManager;
@@ -246,6 +249,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             vhdxManager,
             new LoggerDiagnosticSinkAdapter(logger));
         _vhdxOfflineDiffer = vhdxOfflineDiffer ?? new VhdxOfflineDiffer();
+        _templateDiskScan = templateDiskScan ?? TemplateSoftwareDiskScanner.ScanAsync;
         _warmStandbyPool = warmStandbyPool;
         _guestControlClient = guestControlClient;
         _logger = logger;
@@ -1256,6 +1260,17 @@ internal sealed partial class SandboxRuntimeCoordinator
 
         return results;
     }
+
+    /// <summary>
+    /// Templates whose editor VM is running. Callers without admin access cannot see these sessions themselves.
+    /// </summary>
+    public IReadOnlyList<string> GetEditingTemplateIds() =>
+    [
+        .. _runningSessions.Values
+            .Where(static session => session.IsTemplateMaintenance)
+            .Select(static session => session.MaintenanceTemplateId)
+            .OfType<string>(),
+    ];
 
     internal async Task<HcsPlan9Share> AddUserPlan9ShareWithCallerLockAsync(
         SafeHcsSystemHandle systemHandle,

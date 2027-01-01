@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Globalization;
 using System.Security;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -11,112 +10,18 @@ using Sandvisor.Core.Software;
 namespace Sandvisor.GuestAgent.Services;
 
 /// <summary>
-/// Manages WinGet readiness, elevated user-context package installation/upgrade/uninstall,
+/// Manages WinGet readiness, elevated user-context package installation/upgrade,
 /// and dual-source installed-software + native PE icon scanning inside the guest VM.
 /// </summary>
 internal sealed partial class GuestSoftwareManager
 {
     private const string DesktopAppInstallerFamilyName = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe";
-    private const string UninstallSubKeyPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+    private const string UninstallSubKeyPath = @"SOFTWARE\" + InstalledSoftwareFilter.UninstallSubKeyPath;
     private const string WinGetSettingsJson = "{\"$schema\":\"https://aka.ms/winget-settings.schema.json\",\"network\":{\"downloader\":\"wininet\"},\"telemetry\":{\"disable\":true}}";
     private const int MaxInventoryEntries = 256;
     private const int MaxIconExtractCount = 64;
     private const int SoftwareIconSize = 96;
     private const int MaxDiagnosticTailChars = 4096;
-
-    private static readonly string[] s_ignoredPublisherTokens =
-    [
-        "WinFsp",
-    ];
-
-    private static readonly string[] s_ignoredNamePrefixes =
-    [
-        "Microsoft Edge Update",
-        "Microsoft Edge WebView2",
-        "Google Update",
-        "Mozilla Maintenance Service",
-        "Microsoft Update Health Tools",
-        "Update for Windows",
-        "WinFsp",
-        "Microsoft .Net Native ",
-        "Microsoft Visual C++ 2015 UWP",
-        "Microsoft.UI.Xaml.",
-        "WindowsAppRuntime.",
-        "Microsoft.WindowsAppRuntime.",
-        "Microsoft.VCLibs.",
-    ];
-
-    private static readonly string[] s_ignoredExactDisplayNames =
-    [
-        "App Installer",
-    ];
-
-    private static readonly string[] s_ignoredWingetIds =
-    [
-        "WinFsp.WinFsp",
-        "Microsoft.AppInstaller",
-        "Microsoft.EdgeWebView2Runtime",
-        "Microsoft.Services.Store.Engagement",
-    ];
-
-    private static readonly string[] s_ignoredWingetIdPrefixes =
-    [
-        "Microsoft.VCLibs.",
-        "Microsoft.UI.Xaml.",
-        "Microsoft.WindowsAppRuntime.",
-        "Microsoft.DotNet.Native.",
-        "Microsoft.NET.Native.",
-        "Microsoft.DirectX.",
-    ];
-
-    // Windows 11 inbox preinstalled apps shown under the collapsible "Windows built-in apps"
-    // disclosure rather than the user-installed list (note Microsoft.WindowsTerminal is
-    // intentionally excluded here because it is a curated Store app users manage/update directly).
-    private static readonly string[] s_builtInWingetIds =
-    [
-        "Microsoft.Edge",
-        "Microsoft.Teams",
-        "Microsoft.Outlook",
-        "Microsoft.365Copilot",
-        "Microsoft.WindowsNotepad",
-        "Microsoft.Paint",
-        "Microsoft.WindowsCalculator",
-        "Microsoft.WindowsCamera",
-        "Microsoft.ScreenSketch",
-        "Microsoft.WindowsAlarms",
-        "Microsoft.WindowsSoundRecorder",
-        "Microsoft.WindowsFeedbackHub",
-        "Microsoft.GetHelp",
-        "Microsoft.Getstarted",
-        "Microsoft.YourPhone",
-        "Microsoft.Todos",
-        "Microsoft.BingNews",
-        "Microsoft.BingWeather",
-        "Microsoft.ZuneMusic",
-        "Microsoft.ZuneVideo",
-        "Microsoft.GamingApp",
-        "Microsoft.Clipchamp",
-        "Microsoft.Whiteboard",
-        "Microsoft.PowerAutomateDesktop",
-        "Microsoft.People",
-        "Microsoft.WindowsStore",
-        "Microsoft.QuickAssist",
-    ];
-
-    private static readonly string[] s_builtInWingetIdPrefixes =
-    [
-        "Microsoft.Xbox",
-    ];
-
-    private static readonly string[] s_builtInDisplayNames =
-    [
-        "Microsoft Edge",
-        "Windows Notepad",
-        "Paint",
-        "Microsoft Teams",
-        "Outlook for Windows",
-        "Microsoft 365 Copilot",
-    ];
 
     private readonly GuestCommandExecutor _commandExecutor;
     private readonly Func<bool> _isGuestServiceRuntime;
@@ -310,12 +215,7 @@ internal sealed partial class GuestSoftwareManager
                 DiagnosticTail: "winget.exe was not found in the guest user session.");
         }
 
-        string verb = request.Kind switch
-        {
-            TemplateSoftwareOperationKind.Upgrade => "upgrade",
-            TemplateSoftwareOperationKind.Uninstall => "uninstall",
-            _ => "install",
-        };
+        string verb = request.Kind == TemplateSoftwareOperationKind.Upgrade ? "upgrade" : "install";
 
         List<string> args =
         [
@@ -329,12 +229,8 @@ internal sealed partial class GuestSoftwareManager
             "--silent",
             "--disable-interactivity",
             "--accept-source-agreements",
+            "--accept-package-agreements",
         ];
-
-        if (request.Kind is TemplateSoftwareOperationKind.Install or TemplateSoftwareOperationKind.Upgrade)
-        {
-            args.Add("--accept-package-agreements");
-        }
 
         var sw = Stopwatch.StartNew();
         GuestCommandExecutor.BufferedExecResult exec = await _commandExecutor.RunBufferedAsync(
@@ -381,7 +277,7 @@ internal sealed partial class GuestSoftwareManager
             out bool requiresReboot);
 
         string? installedVersion = null;
-        if (succeeded && request.Kind != TemplateSoftwareOperationKind.Uninstall)
+        if (succeeded)
         {
             installedVersion = await TryQuerySingleWingetInstalledVersionAsync(
                 wingetExe,
@@ -508,18 +404,18 @@ internal sealed partial class GuestSoftwareManager
             profileRoot,
             request.ExcludedGuestPrefixes);
 
-        string normWanted = GuestAppLaunchResolver.NormalizeAppToken(request.DisplayName);
+        string normWanted = StartShortcutMatcher.NormalizeAppToken(request.DisplayName);
         string? wingetSeg = null;
         if (!string.IsNullOrWhiteSpace(request.WingetId))
         {
             int dot = request.WingetId.LastIndexOf('.');
-            wingetSeg = GuestAppLaunchResolver.NormalizeAppToken(dot >= 0 ? request.WingetId[(dot + 1)..] : request.WingetId);
+            wingetSeg = StartShortcutMatcher.NormalizeAppToken(dot >= 0 ? request.WingetId[(dot + 1)..] : request.WingetId);
         }
 
         for (int i = 0; i < rawRecords.Count; i++)
         {
             RawUninstallRecord rec = rawRecords[i];
-            string normRec = GuestAppLaunchResolver.NormalizeAppToken(rec.DisplayName);
+            string normRec = StartShortcutMatcher.NormalizeAppToken(rec.DisplayName);
             bool nameMatches = (!string.IsNullOrEmpty(normWanted)
                     && (string.Equals(normRec, normWanted, StringComparison.Ordinal)
                         || normRec.Contains(normWanted, StringComparison.Ordinal)
@@ -535,7 +431,7 @@ internal sealed partial class GuestSoftwareManager
             if (TryResolveIconSource(rec.DisplayIcon, rec.InstallLocation, profileRoot, out string? exePath, out _)
                 && !string.IsNullOrWhiteSpace(exePath)
                 && exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
-                && !GuestAppLaunchResolver.IsIgnoredExecutablePath(exePath)
+                && !StartShortcutMatcher.IsIgnoredExecutablePath(exePath)
                 && File.Exists(exePath))
             {
                 return new ResolveGuestAppLaunchResult(
@@ -599,7 +495,7 @@ internal sealed partial class GuestSoftwareManager
                 continue;
             }
 
-            bool isBuiltIn = IsBuiltInWindowsApp(rec.DisplayName, matchedWingetId);
+            bool isBuiltIn = InstalledSoftwareFilter.IsBuiltInWindowsApp(rec.DisplayName, matchedWingetId);
             if (isBuiltIn && !builtIns.Contains(rec.DisplayName, StringComparer.OrdinalIgnoreCase))
             {
                 builtIns.Add(rec.DisplayName);
@@ -665,7 +561,7 @@ internal sealed partial class GuestSoftwareManager
                 && TryResolveIconSource(rec.DisplayIcon, rec.InstallLocation, profileRoot, out string? fallbackExe, out _)
                 && !string.IsNullOrWhiteSpace(fallbackExe)
                 && fallbackExe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
-                && !GuestAppLaunchResolver.IsIgnoredExecutablePath(fallbackExe))
+                && !StartShortcutMatcher.IsIgnoredExecutablePath(fallbackExe))
             {
                 resolvedLaunchTarget = new GuestAppLaunchTarget(GuestAppLaunchKind.Executable, fallbackExe);
             }
@@ -712,7 +608,7 @@ internal sealed partial class GuestSoftwareManager
                 continue;
             }
 
-            bool isBuiltIn = IsBuiltInWindowsApp(kvp.Key, kvp.Value.WingetId);
+            bool isBuiltIn = InstalledSoftwareFilter.IsBuiltInWindowsApp(kvp.Key, kvp.Value.WingetId);
             if (isBuiltIn && !builtIns.Contains(kvp.Key, StringComparer.OrdinalIgnoreCase))
             {
                 builtIns.Add(kvp.Key);
@@ -762,27 +658,10 @@ internal sealed partial class GuestSoftwareManager
             return false;
         }
 
-        string expanded = ExpandGuestEnvironmentVariables(rawDisplayIcon.Trim(), profileRoot);
-        int lastComma = expanded.LastIndexOf(',');
-        string pathPart = expanded;
-        if (lastComma > 0)
-        {
-            string indexCandidate = expanded[(lastComma + 1)..].Trim().Trim('"');
-            if (int.TryParse(indexCandidate, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedIdx))
-            {
-                iconIndex = parsedIdx;
-                pathPart = expanded[..lastComma];
-            }
-        }
-
-        pathPart = pathPart.Trim().Trim('"');
-        if (string.IsNullOrWhiteSpace(pathPart))
-        {
-            return false;
-        }
-
-        resolvedPath = pathPart;
-        return true;
+        return InstalledSoftwareFilter.TryParseDisplayIcon(
+            ExpandGuestEnvironmentVariables(rawDisplayIcon.Trim(), profileRoot),
+            out resolvedPath,
+            out iconIndex);
     }
 
     internal static string ExpandGuestEnvironmentVariables(string input, string profileRoot)
@@ -921,122 +800,21 @@ internal sealed partial class GuestSoftwareManager
         }
     }
 
-    internal static bool IsIgnoredInfrastructurePackage(
+    private static bool IsIgnoredInfrastructurePackage(
         string displayName,
         string? wingetId,
         string? publisher,
         string? displayIcon,
         string? installLocation,
         string profileRoot,
-        IReadOnlyList<string>? excludedPrefixes)
-    {
-        if (!string.IsNullOrWhiteSpace(wingetId))
-        {
-            string trimmedId = wingetId.Trim();
-            for (int i = 0; i < s_ignoredWingetIds.Length; i++)
-            {
-                if (trimmedId.Equals(s_ignoredWingetIds[i], StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-
-            for (int i = 0; i < s_ignoredWingetIdPrefixes.Length; i++)
-            {
-                if (trimmedId.StartsWith(s_ignoredWingetIdPrefixes[i], StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-        }
-
-        for (int i = 0; i < s_ignoredExactDisplayNames.Length; i++)
-        {
-            if (displayName.Equals(s_ignoredExactDisplayNames[i], StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        for (int i = 0; i < s_ignoredNamePrefixes.Length; i++)
-        {
-            if (displayName.StartsWith(s_ignoredNamePrefixes[i], StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(publisher))
-        {
-            for (int i = 0; i < s_ignoredPublisherTokens.Length; i++)
-            {
-                if (publisher.Contains(s_ignoredPublisherTokens[i], StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-        }
-
-        if (excludedPrefixes is { Count: > 0 })
-        {
-            string expandedIcon = string.IsNullOrWhiteSpace(displayIcon)
-                ? string.Empty
-                : ExpandGuestEnvironmentVariables(displayIcon, profileRoot);
-            string expandedLoc = string.IsNullOrWhiteSpace(installLocation)
-                ? string.Empty
-                : ExpandGuestEnvironmentVariables(installLocation, profileRoot);
-
-            for (int i = 0; i < excludedPrefixes.Count; i++)
-            {
-                string prefix = excludedPrefixes[i];
-                if (string.IsNullOrWhiteSpace(prefix))
-                {
-                    continue;
-                }
-
-                if ((!string.IsNullOrEmpty(expandedIcon) && expandedIcon.Contains(prefix, StringComparison.OrdinalIgnoreCase))
-                    || (!string.IsNullOrEmpty(expandedLoc) && expandedLoc.Contains(prefix, StringComparison.OrdinalIgnoreCase)))
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
-
-    internal static bool IsBuiltInWindowsApp(string displayName, string? wingetId)
-    {
-        if (!string.IsNullOrWhiteSpace(wingetId))
-        {
-            string trimmedId = wingetId.Trim();
-            for (int i = 0; i < s_builtInWingetIds.Length; i++)
-            {
-                if (trimmedId.Equals(s_builtInWingetIds[i], StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-
-            for (int i = 0; i < s_builtInWingetIdPrefixes.Length; i++)
-            {
-                if (trimmedId.StartsWith(s_builtInWingetIdPrefixes[i], StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-        }
-
-        for (int i = 0; i < s_builtInDisplayNames.Length; i++)
-        {
-            if (displayName.Equals(s_builtInDisplayNames[i], StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+        IReadOnlyList<string>? excludedPrefixes) =>
+        InstalledSoftwareFilter.IsIgnoredInfrastructurePackage(
+            displayName,
+            wingetId,
+            publisher,
+            string.IsNullOrWhiteSpace(displayIcon) ? null : ExpandGuestEnvironmentVariables(displayIcon, profileRoot),
+            string.IsNullOrWhiteSpace(installLocation) ? null : ExpandGuestEnvironmentVariables(installLocation, profileRoot),
+            excludedPrefixes);
 
     private static bool TryResolveIconSource(
         string? rawDisplayIcon,
