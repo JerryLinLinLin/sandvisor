@@ -20,7 +20,6 @@ public sealed partial class InspectorView : UserControl
     private readonly record struct PrimaryTabEntry(
         InspectorTab Tab,
         Button Button,
-        IconKind Icon,
         Func<string> LabelSelector);
 
     private readonly EntranceTransitionRunner _stageTransitionRunner = new();
@@ -40,16 +39,16 @@ public sealed partial class InspectorView : UserControl
         InitializeComponent();
         _primaryTabEntries =
         [
-            new(InspectorTab.Signals, TabSignalsButton, IconKind.Shield, () => Loc.Instance.InspectorEventsSubSignals),
-            new(InspectorTab.Analysis, TabAnalysisButton, IconKind.Activity, () => Loc.Instance.InspectorTabAnalysis),
-            new(InspectorTab.Report, TabReportButton, IconKind.FileText, () => Loc.Instance.InspectorTabReport),
-            new(InspectorTab.Graph, TabGraphButton, IconKind.Network, () => Loc.Instance.InspectorTabGraph),
-            new(InspectorTab.Artifacts, TabArtifactsButton, IconKind.Package, () => Loc.Instance.InspectorTabArtifacts),
-            new(InspectorTab.ProcessTree, TabProcessTreeButton, IconKind.Cpu, () => Loc.Instance.InspectorEventsSubProcess),
-            new(InspectorTab.Files, TabFilesButton, IconKind.Folder, () => Loc.Instance.InspectorEventsSubFiles),
-            new(InspectorTab.Registry, TabRegistryButton, IconKind.Layers, () => Loc.Instance.InspectorEventsSubRegistry),
-            new(InspectorTab.Network, TabNetworkButton, IconKind.Globe, () => Loc.Instance.InspectorEventsSubNetwork),
-            new(InspectorTab.Api, TabApiButton, IconKind.Code, () => Loc.Instance.InspectorEventsSubApi),
+            new(InspectorTab.Signals, TabSignalsButton, () => Loc.Instance.InspectorEventsSubSignals),
+            new(InspectorTab.Analysis, TabAnalysisButton, () => Loc.Instance.InspectorTabAnalysis),
+            new(InspectorTab.Report, TabReportButton, () => Loc.Instance.InspectorTabReport),
+            new(InspectorTab.Graph, TabGraphButton, () => Loc.Instance.InspectorTabGraph),
+            new(InspectorTab.Artifacts, TabArtifactsButton, () => Loc.Instance.InspectorTabArtifacts),
+            new(InspectorTab.ProcessTree, TabProcessTreeButton, () => Loc.Instance.InspectorEventsSubProcess),
+            new(InspectorTab.Files, TabFilesButton, () => Loc.Instance.InspectorEventsSubFiles),
+            new(InspectorTab.Registry, TabRegistryButton, () => Loc.Instance.InspectorEventsSubRegistry),
+            new(InspectorTab.Network, TabNetworkButton, () => Loc.Instance.InspectorEventsSubNetwork),
+            new(InspectorTab.Api, TabApiButton, () => Loc.Instance.InspectorEventsSubApi),
         ];
 
         DataContextChanged += OnDataContextChanged;
@@ -551,7 +550,7 @@ public sealed partial class InspectorView : UserControl
             return;
         }
 
-        const double TabSpacing = 13.0;
+        const double TabSpacing = 22.0;
         const double DividerWidth = 3.0; // 1px divider + 2px horizontal margin
         const double OverflowButtonMarginAndSlack = 10.0; // 8px left margin + 2px layout slack
         const int GroupDividerBeforeIndex = 5; // Separates Behavior Detections/Analysis/Report/Graph/Artifacts from ProcessTree..API
@@ -684,7 +683,7 @@ public sealed partial class InspectorView : UserControl
             bool isActive = vm.SelectedTab == entry.Tab;
             int badge = entry.Tab == InspectorTab.Signals ? vm.DetectionBadgeCount : 0;
             bool isBadgeWarn = entry.Tab == InspectorTab.Signals && vm.IsDetectionBadgeWarn;
-            var overflowItem = new InspectorOverflowTabItem(entry.Tab, entry.Icon, entry.LabelSelector, isActive, badge, isBadgeWarn);
+            var overflowItem = new InspectorOverflowTabItem(entry.Tab, entry.LabelSelector, isActive, badge, isBadgeWarn);
             vm.OverflowTabs.Add(overflowItem);
             if (isActive)
             {
