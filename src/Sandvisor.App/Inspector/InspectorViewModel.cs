@@ -68,6 +68,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     private bool _suppressTabSwitchQuery;
     private bool _preserveHighlightOnTabChange;
     private bool _processExplicitSort;
+    private bool _isEndingWithoutScan;
     private bool _disposed;
     private int _inFlightLocateQueries;
 
@@ -556,6 +557,24 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     public partial bool IsEndAnalysisConfirmOpen { get; set; }
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsEndAnalysisStopOnlySelected))]
+    [NotifyPropertyChangedFor(nameof(IsEndAnalysisScanSelected))]
+    private partial bool PrefersEndAnalysisStopOnly { get; set; }
+
+    /// <summary>The service always scans and preserves a sandbox under forensic hold, so skipping the scan is not a real choice there.</summary>
+    public bool CanEndAnalysisWithoutScan => !IsForensicHoldActive;
+
+    public bool IsEndAnalysisStopOnlySelected => PrefersEndAnalysisStopOnly && CanEndAnalysisWithoutScan;
+
+    public bool IsEndAnalysisScanSelected => !IsEndAnalysisStopOnlySelected;
+
+    public string EndAnalysisStopOnlyDescription => !CanEndAnalysisWithoutScan
+        ? Loc.Instance.InspectorEndAnalysisStopOnlyHoldDesc
+        : SelectedSandbox?.LifecycleMode == LifecycleMode.Ephemeral
+            ? Loc.Instance.InspectorEndAnalysisStopOnlyEphemeralDesc
+            : Loc.Instance.InspectorEndAnalysisStopOnlyPersistentDesc;
+
     public bool ShowEndAnalysisAction => HasSelectedSandbox
         && IsSelectedRunning
         && !IsSelectedArchived
@@ -571,7 +590,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     public bool ShowPrimaryActionBusy => IsEndingAnalysis || IsScanningOffline;
 
     public string PrimaryActionBusyLabel => IsEndingAnalysis
-        ? Loc.Instance.InspectorEndingAnalysis
+        ? _isEndingWithoutScan
+            ? Loc.Instance.SandboxesStatusStopping
+            : Loc.Instance.InspectorEndingAnalysis
         : Loc.Instance.InspectorOfflineScanning;
 
     public bool ShowOfflineScanAction => !ShowEndAnalysisAction && !ShowPrimaryActionBusy;
@@ -3812,7 +3833,20 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
+        PrefersEndAnalysisStopOnly = false;
         IsEndAnalysisConfirmOpen = true;
+    }
+
+    [RelayCommand]
+    private void SelectEndAnalysisScan()
+    {
+        PrefersEndAnalysisStopOnly = false;
+    }
+
+    [RelayCommand]
+    private void SelectEndAnalysisStopOnly()
+    {
+        PrefersEndAnalysisStopOnly = true;
     }
 
     [RelayCommand]
@@ -3832,12 +3866,15 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
         string sandboxId = SelectedSandbox.SandboxId;
         string sandboxName = SelectedSandbox.Name;
+        bool stopOnly = IsEndAnalysisStopOnlySelected;
+        string command = stopOnly ? IpcCommands.StopSandbox : IpcCommands.EndSandboxAnalysis;
+        _isEndingWithoutScan = stopOnly;
         IsEndingAnalysis = true;
         try
         {
-            AppDiagnostics.Debug("Inspector", $"Ending analysis (stop + offline disk forensics) for sandbox='{sandboxId}'.");
+            AppDiagnostics.Debug("Inspector", $"Ending analysis ({command}) for sandbox='{sandboxId}'.");
             IpcResponse response = await _backend.SendAsync(
-                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.EndSandboxAnalysis, SandboxId: sandboxId));
+                new IpcRequest(Guid.NewGuid().ToString("N"), command, SandboxId: sandboxId));
 
             if (SelectedSandbox is InspectorSandboxOption activeOption
                 && string.Equals(activeOption.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
@@ -3869,20 +3906,20 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
-                    AppDiagnostics.Warning("Inspector", $"Host state refresh after EndSandboxAnalysis failed: {ex.Message}");
+                    AppDiagnostics.Warning("Inspector", $"Host state refresh after {command} failed: {ex.Message}");
                 }
             }
 
             if (!response.Success)
             {
-                AppDiagnostics.Warning("Inspector", $"EndSandboxAnalysis failed for '{sandboxId}': {response.ErrorMessage}");
+                AppDiagnostics.Warning("Inspector", $"{command} failed for '{sandboxId}': {response.ErrorMessage}");
                 _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
 
             _showToast(
                 Loc.Instance.InspectorEndAnalysisButton,
-                Loc.FormatApp("Inspector.EndAnalysisCompletedToast", sandboxName),
+                Loc.FormatApp(stopOnly ? "Sandboxes.StoppedStatus" : "Inspector.EndAnalysisCompletedToast", sandboxName),
                 false);
         }
         finally
@@ -6051,6 +6088,10 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(ShowEndAnalysisAction));
         OnPropertyChanged(nameof(CanExecuteEndAnalysis));
         OnPropertyChanged(nameof(EndAnalysisTooltip));
+        OnPropertyChanged(nameof(CanEndAnalysisWithoutScan));
+        OnPropertyChanged(nameof(IsEndAnalysisStopOnlySelected));
+        OnPropertyChanged(nameof(IsEndAnalysisScanSelected));
+        OnPropertyChanged(nameof(EndAnalysisStopOnlyDescription));
         OnPropertyChanged(nameof(ShowPrimaryActionBusy));
         OnPropertyChanged(nameof(PrimaryActionBusyLabel));
         OnPropertyChanged(nameof(ShowOfflineScanAction));
