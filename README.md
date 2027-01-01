@@ -89,25 +89,42 @@
 
 ## Comparison
 
-| Feature | Sandvisor | Windows Sandbox | Sandboxie-Plus | Full VM (Hyper-V / VMware) |
+### Running apps safely
+
+| Feature | Sandvisor | Windows Sandbox | Sandboxie-Plus | Virtual machines (VMware / VirtualBox / Hyper-V) |
 | :--- | :---: | :---: | :---: | :---: |
-| Hardware-level isolation & security | ✅ | ✅ | ❌ | ✅ |
-| Full Windows OS & kernel-mode drivers | ✅ | ⚠️[^1] | ❌ | ✅ |
-| Works on Windows 11 Home | ✅ | ❌ | ✅ | ⚠️[^2] |
-| Launches in seconds | ✅ | ⚠️[^3] | ✅ | ❌ |
-| Auto-clean ephemeral & persistent modes | ✅ | ⚠️[^4] | ✅ | ⚠️[^5] |
-| One-click right-click & drag-and-drop launch | ✅ | ❌ | ✅ | ❌ |
-| Native desktop windows with isolation borders | ✅ | ❌ | ✅ | ⚠️[^6] |
-| Isolated GPU acceleration & multi-GPU selection | ✅ | ⚠️[^7] | ❌ | ⚠️[^8] |
-| Real-time behavior monitoring, threat detection & safety score | ✅ | ❌ | ❌ | ❌ |
-| Post-shutdown disk change review & safe artifact extraction | ✅ | ❌ | ⚠️[^9] | ❌ |
-| Offline / Internet-only / Bridge / Custom networks | ✅ | ⚠️[^10] | ⚠️[^11] | ✅ |
-| Host VPN adapter routing & automatic kill switch | ✅ | ❌ | ⚠️[^12] | ❌ |
-| Per-sandbox shared folders, clipboard & live controls | ✅ | ⚠️[^13] | ⚠️[^14] | ⚠️[^15] |
-| Reusable software templates & shared base OS | ✅ | ❌ | ❌ | ⚠️[^16] |
-| Built-in Software Store & one-click template app updates | ✅ | ❌ | ❌ | ❌ |
-| Disk snapshots & hibernation saved states | ✅ | ❌ | ❌ | ✅ |
-| Scriptable CLI, headless runs & AI GUI automation | ✅ | ❌ | ⚠️[^17] | ⚠️[^18] |
+| Hardware-level isolation | ✅ | ✅ | ❌ | ✅ |
+| Complete Windows 11 with kernel driver support | ✅ | ⚠️[^wsb-system] | ❌ | ✅ |
+| Works on Windows 11 Home | ✅ | ❌ | ✅ | ⚠️[^vm-home] |
+| Drop or right-click a file to open it in seconds | ✅ | ⚠️[^wsb-open] | ✅ | ⚠️[^vm-open] |
+| Auto-clean and persistent modes | ✅ | ⚠️[^wsb-keep] | ✅ | ⚠️[^vm-keep] |
+| App windows on your own desktop | ✅ | ❌ | ✅ | ⚠️[^vm-windows] |
+| Several sandboxes at the same time | ✅ | ❌ | ✅ | ✅ |
+| Live behavior monitoring with a relationship graph | ✅ | ❌ | ⚠️[^sbie-monitor] | ❌ |
+| Threat detection, safety score, and analysis report | ✅ | ❌ | ❌ | ❌ |
+| Disk change review after shutdown | ✅ | ❌ | ⚠️[^sbie-disk] | ❌ |
+| Internet-only mode that protects your local network | ✅ | ❌ | ⚠️[^sbie-network] | ⚠️[^vm-network] |
+| VPN choice per sandbox with automatic cut-off | ✅ | ❌ | ⚠️[^sbie-network] | ⚠️[^vm-network] |
+| Isolated GPU acceleration with a choice of GPU | ✅ | ⚠️[^wsb-gpu] | ⚠️[^sbie-gpu] | ⚠️[^vm-gpu] |
+| Software templates with a built-in store | ✅ | ❌ | ⚠️[^sbie-template] | ⚠️[^vm-template] |
+| Snapshots and hibernation | ✅ | ❌ | ⚠️[^sbie-snapshot] | ✅ |
+| Command line and AI agent control | ✅ | ⚠️[^wsb-cli] | ⚠️[^sbie-cli] | ⚠️[^vm-cli] |
+| Free and open source, also for business use | ✅ | ⚠️[^wsb-free] | ⚠️[^sbie-free] | ⚠️[^vm-free] |
+
+### Checking suspicious files
+
+| Feature | Sandvisor | ANY.RUN (online service) | CAPE Sandbox (own server) |
+| :--- | :---: | :---: | :---: |
+| Private files without a paid plan | ✅ | ❌[^anyrun] | ✅ |
+| Windows 11 without a paid plan | ✅ | ❌[^anyrun] | ✅ |
+| No session time limit | ✅ | ❌[^anyrun] | ⚠️[^cape] |
+| No server to set up | ✅ | ✅ | ❌[^cape] |
+| Live threat detection and safety score | ✅ | ✅ | ⚠️[^cape] |
+| App windows on your own desktop | ✅ | ❌ | ❌ |
+| Keep the sandbox and continue later | ✅ | ❌[^anyrun] | ❌[^cape] |
+| Free and open source, also for business use | ✅ | ❌[^anyrun] | ✅ |
+
+Compared in December 2026, based on the documentation of each product.
 
 ## System Requirements
 
@@ -177,21 +194,28 @@ Copyright © 2026 Hai Lin. Sandvisor is licensed under the [Apache License 2.0](
 
 [![Star History Chart](https://api.star-history.com/svg?repos=JerryLinLinLin/sandvisor&type=Date)](https://star-history.com/#JerryLinLinLin/sandvisor&Date)
 
-[^1]: Windows Sandbox runs a stripped-down Windows image missing Microsoft Store and optional system components, and discards all installed drivers and OS changes once closed.
-[^2]: Hyper-V requires Windows 11 Pro or higher, while third-party hypervisors such as VMware run on Home.
-[^3]: Windows Sandbox starts fresh each time, typically taking 5 to 15 seconds.
-[^4]: Windows Sandbox only supports disposable sessions and discards all changes on close, with no persistent workspace mode.
-[^5]: Full VMs keep state persistently by default; disposable auto-clean runs require creating and restoring snapshots manually.
-[^6]: Full VMs open in a separate desktop window by default; individual app windows require extra guest tools and manual setup, without color-coded isolation borders.
-[^7]: Windows Sandbox provides only a single default virtual graphics switch, without per-sandbox toggles or multi-GPU selection.
-[^8]: Full VMs typically rely on emulated 3D graphics by default, while using your PC's dedicated GPU requires complex manual setup.
-[^9]: Sandboxie-Plus lets you browse its sandbox folder and recover user files, without full-system disk change verification.
-[^10]: Windows Sandbox only toggles networking on or off, without isolating your PC and local network while online.
-[^11]: Sandboxie-Plus filters connections with rules on your PC's existing network, without an isolated virtual network.
-[^12]: Sandboxie-Plus binds individual apps to a network adapter, which can be bypassed and lacks a system-wide disconnect kill switch.
-[^13]: Windows Sandbox runs a single disposable session with basic clipboard on/off only (no one-way mode); runtime toggles (Windows 11 24H2+) cover only folder sharing and basic devices, with no live network, VPN, or monitoring controls.
-[^14]: Sandboxie-Plus controls folder and clipboard access through rules on your host OS, without full peripheral and environment isolation.
-[^15]: Full VMs support shared folders and clipboard, while changing network isolation, VPN routing, or device access typically requires manual reconfiguration or a restart.
-[^16]: Full VMs support reusable templates, though base OS images must be prepared and maintained manually.
-[^17]: Sandboxie-Plus provides basic command-line launch flags without headless VM execution, structured JSON output, or built-in GUI automation.
-[^18]: Full VMs expose VM lifecycle commands, while headless execution, file transfer, and GUI or AI automation require third-party guest tooling and manual setup.
+[^wsb-system]: Windows Sandbox leaves out the Microsoft Store and optional Windows features. Drivers you install are gone after you close it.
+[^vm-home]: Hyper-V needs Windows 11 Pro or higher. VMware and VirtualBox also run on Home.
+[^wsb-open]: Windows Sandbox starts within seconds. You then copy the file in and open it yourself, or write a configuration file first.
+[^vm-open]: With a virtual machine, you start it, copy the file in, and open it yourself.
+[^wsb-keep]: Windows Sandbox deletes everything when you close it. It has no persistent mode.
+[^vm-keep]: Virtual machines keep everything by default. For automatic cleanup, you set up snapshots or special disk modes yourself.
+[^vm-windows]: VirtualBox can show app windows on your desktop, but without colored frames. VMware removed this feature in version 17.6.
+[^sbie-monitor]: Sandboxie-Plus lists raw access records in its Trace Log for troubleshooting. It has no relationship graph.
+[^sbie-disk]: Sandboxie-Plus lets you browse and recover the changed files. It does not compare a complete Windows system.
+[^sbie-network]: Sandboxie-Plus filters connections on your PC's own network. Some programs can bypass the setting that binds them to a VPN adapter.
+[^vm-network]: For virtual machines, you set up the network, VPN, and firewall rules yourself.
+[^wsb-gpu]: Windows Sandbox can only turn graphics acceleration on or off.
+[^sbie-gpu]: In Sandboxie-Plus, programs run in your own Windows and use its GPU directly, without isolation.
+[^vm-gpu]: Virtual machines give apps a virtual graphics card, which can use your GPU for 3D. Giving an app the GPU itself needs manual setup or is not possible.
+[^sbie-template]: Sandboxie-Plus can reset a sandbox to a prepared snapshot, but it has no software store.
+[^vm-template]: For virtual machines, you prepare and update Windows and all apps yourself.
+[^sbie-snapshot]: Sandboxie-Plus can save the files of a sandbox, but not its running programs.
+[^wsb-cli]: The Windows Sandbox command line needs Windows 11 24H2 or later and cannot return the output of a program.
+[^sbie-cli]: The Sandboxie-Plus command line starts and stops programs. Its AI connection is made for troubleshooting.
+[^vm-cli]: Each virtual machine product has its own commands. AI agents need extra tools to operate apps.
+[^wsb-free]: Windows Sandbox is included in Windows 11 Pro and higher, but it is not open source.
+[^sbie-free]: Sandboxie-Plus requires a paid certificate for business use. Some features also need a certificate.
+[^vm-free]: VirtualBox is free and open source. VMware is free, but not open source. Hyper-V is part of Windows 11 Pro.
+[^anyrun]: In the free plan of ANY.RUN, every analysis is public, Windows 11 is not available, and a session lasts up to 60 seconds. Business use needs a paid plan, where a session lasts up to 11 or 20 minutes.
+[^cape]: You set up CAPE on a Linux server. Each analysis starts from the same snapshot and runs for a set time. The results appear afterwards.
