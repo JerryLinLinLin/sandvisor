@@ -291,6 +291,12 @@ public sealed partial class InspectorSandboxOption : ObservableObject
     [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial bool IsForensicHoldActive { get; set; }
 
+    /// <summary>
+    /// Whether the current run is under forensic hold. <see cref="IsForensicHoldActive"/> describes the saved record
+    /// instead, and stays set when a held sandbox is started again.
+    /// </summary>
+    public bool IsCurrentRunUnderForensicHold { get; set; }
+
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(EffectiveActivityUtc))]
     [NotifyPropertyChangedFor(nameof(LastActiveRelativeText))]

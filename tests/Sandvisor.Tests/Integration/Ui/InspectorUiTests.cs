@@ -7950,16 +7950,23 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Button stopOnlyTile = inspectorView.FindControl<Button>("EndAnalysisStopOnlyTile")!;
             CaptureIfRequested(window, screenshotDir, "end-analysis-button-zh-light.png");
 
-            // Forensic hold: the service scans and preserves regardless, so skipping the scan is not offered.
+            // A hold saved by an earlier run does not apply to this run, so stop-only stays available.
             backend.SetForensicHold(ReviewSandboxId, "High-risk activity detected.");
             await inspector.RefreshTelemetryActionCommand.ExecuteAsync(null);
+            Assert.True(inspector.IsForensicHoldActive);
             inspector.RequestEndAnalysisCommand.Execute(null);
             PumpUi(window);
+            ClickCenter(stopOnlyTile);
+            Assert.True(inspector.IsEndAnalysisStopOnlySelected);
+
+            // A hold that starts in this run while the dialog is open: the service scans regardless, so the choice falls back.
+            await SetCurrentRunHoldAsync(true);
             Assert.False(stopOnlyTile.IsEffectivelyEnabled);
             Assert.True(inspector.IsEndAnalysisScanSelected);
             CaptureIfRequested(window, screenshotDir, "end-analysis-modal-hold-zh-light.png");
             inspector.CancelEndAnalysisCommand.Execute(null);
             backend.SetForensicHold(ReviewSandboxId, null);
+            await SetCurrentRunHoldAsync(false);
             await inspector.RefreshTelemetryActionCommand.ExecuteAsync(null);
 
             // Persistent sandbox: stop-only keeps the disk, so offline forensics stays available afterwards.
@@ -8009,6 +8016,14 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             await WaitUntilAsync(() => inspector.IsSelectedArchived, window);
             Assert.False(inspector.CanRunOfflineScan);
             Assert.DoesNotContain(backend.SentRequests, static r => r.Command == IpcCommands.EndSandboxAnalysis);
+
+            async Task SetCurrentRunHoldAsync(bool isHeld)
+            {
+                backend.SetRunningSandboxes(CreateSeedRunning().Select(
+                    r => r.SandboxId == ReviewSandboxId ? r with { IsForensicHoldActive = isHeld } : r));
+                await viewModel.RefreshStateAsync();
+                PumpUi(window);
+            }
 
             async Task OpenRunningDetailAsync(string sandboxId)
             {

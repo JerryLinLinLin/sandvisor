@@ -3557,6 +3557,15 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
                 IsArchived = isEphemeral,
                 ArchivedAtUtc = isEphemeral ? DateTimeOffset.UtcNow : null,
             };
+            if (isEphemeral)
+            {
+                _state = _state with
+                {
+                    Sandboxes = _state.Sandboxes
+                        .Where(s => !string.Equals(s.Id, sandboxId, StringComparison.OrdinalIgnoreCase))
+                        .ToList(),
+                };
+            }
         }
 
         return new IpcResponse(request.RequestId, Success: true);

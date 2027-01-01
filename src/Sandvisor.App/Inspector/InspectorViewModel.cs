@@ -562,8 +562,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsEndAnalysisScanSelected))]
     private partial bool PrefersEndAnalysisStopOnly { get; set; }
 
-    /// <summary>The service always scans and preserves a sandbox under forensic hold, so skipping the scan is not a real choice there.</summary>
-    public bool CanEndAnalysisWithoutScan => !IsForensicHoldActive;
+    /// <summary>The service always scans a run under forensic hold when it ends, so skipping the scan is not a real choice there.</summary>
+    public bool CanEndAnalysisWithoutScan => SelectedSandbox?.IsCurrentRunUnderForensicHold != true;
 
     public bool IsEndAnalysisStopOnlySelected => PrefersEndAnalysisStopOnly && CanEndAnalysisWithoutScan;
 
@@ -1627,7 +1627,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             bool LaunchTargetIsDirectory,
             DateTimeOffset LastUsedAtUtc,
             bool IsMonitoringEnabled,
-            LifecycleMode LifecycleMode)> desired = [];
+            LifecycleMode LifecycleMode,
+            bool IsUnderForensicHold)> desired = [];
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < runningSandboxes.Count; i++)
@@ -1667,7 +1668,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 launchTargetIsDir,
                 lastUsed,
                 r.IsTelemetryEnabled,
-                r.LifecycleMode));
+                r.LifecycleMode,
+                r.IsForensicHoldActive));
         }
 
         for (int i = 0; i < state.Sandboxes.Count; i++)
@@ -1697,7 +1699,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 p.LaunchTargetIsDirectory == true,
                 p.LastUsedAtUtc,
                 isMonitoringEnabled,
-                p.LifecycleMode));
+                p.LifecycleMode,
+                false));
         }
 
         string? previousSelectedId = SelectedSandbox?.SandboxId;
@@ -1813,6 +1816,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     Sandboxes.Insert(i, item);
                     RequestLaunchIconForOption(item);
                 }
+
+                item.IsCurrentRunUnderForensicHold = entry.IsUnderForensicHold;
             }
 
             bool selectedSandboxRemoved = previousSelectedId is not null && !retainedIds.Contains(previousSelectedId);
