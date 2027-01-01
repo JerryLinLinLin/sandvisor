@@ -89,27 +89,26 @@
 
 ## 比較
 
-### アプリを安全に実行する
+### ネイティブウィンドウの操作感と仮想マシンの隔離
 
-| 機能 | Sandvisor | Windows Sandbox | Sandboxie-Plus | 仮想マシン（VMware / VirtualBox / Hyper-V） |
-| :--- | :---: | :---: | :---: | :---: |
-| ハードウェアレベルの隔離 | ✅ | ✅ | ❌ | ✅ |
-| カーネルドライバー対応の完全な Windows 11 | ✅ | ⚠️[^wsb-system] | ❌ | ✅ |
-| Windows 11 Home に対応 | ✅ | ❌ | ✅ | ⚠️[^vm-home] |
-| ファイルをドロップか右クリックして数秒で開く | ✅ | ⚠️[^wsb-open] | ✅ | ⚠️[^vm-open] |
-| 自動消去モードと永続モード | ✅ | ⚠️[^wsb-keep] | ✅ | ⚠️[^vm-keep] |
-| アプリウィンドウをデスクトップに表示 | ✅ | ❌ | ✅ | ⚠️[^vm-windows] |
-| 複数のサンドボックスを同時に実行 | ✅ | ❌ | ✅ | ✅ |
-| リアルタイム動作監視と関係図 | ✅ | ❌ | ⚠️[^sbie-monitor] | ❌ |
-| 脅威検出・安全スコア・分析レポート | ✅ | ❌ | ❌ | ❌ |
-| 終了後のディスク変更確認 | ✅ | ❌ | ⚠️[^sbie-disk] | ❌ |
-| LAN を守るインターネットのみモード | ✅ | ❌ | ⚠️[^sbie-network] | ⚠️[^vm-network] |
-| サンドボックスごとの VPN 選択と自動遮断 | ✅ | ❌ | ⚠️[^sbie-network] | ⚠️[^vm-network] |
-| 隔離された GPU アクセラレーションと GPU 選択 | ✅ | ⚠️[^wsb-gpu] | ⚠️[^sbie-gpu] | ⚠️[^vm-gpu] |
-| ソフトウェアテンプレートと内蔵ストア | ✅ | ❌ | ⚠️[^sbie-template] | ⚠️[^vm-template] |
-| スナップショットと休止状態 | ✅ | ❌ | ⚠️[^sbie-snapshot] | ✅ |
-| コマンドラインと AI エージェントによる操作 | ✅ | ⚠️[^wsb-cli] | ⚠️[^sbie-cli] | ⚠️[^vm-cli] |
-| 無料のオープンソース、商用利用可 | ✅ | ⚠️[^wsb-free] | ⚠️[^sbie-free] | ⚠️[^vm-free] |
+| 機能 | Sandvisor | Windows Sandbox | Sandboxie-Plus | App Sandbox | 仮想マシン（VMware / VirtualBox / Hyper&#8209;V） |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| デスクトップに開くネイティブウィンドウ | ✅ | ❌ | ✅ | ❌ | ⚠️[^vm-windows] |
+| ハードウェアレベルの隔離 | ✅ | ✅ | ❌ | ✅ | ✅ |
+| 一時サンドボックスが数秒で起動 | ✅ | ✅ | ✅ | ⚠️[^app-start] | ⚠️[^vm-start] |
+| 同じアプリを別々のアカウントで同時に実行 | ✅ | ❌[^wsb-one] | ✅ | ✅ | ✅ |
+| ドロップか右クリックでファイルを開く | ✅ | ⚠️[^wsb-open] | ✅ | ⚠️[^vm-open] | ⚠️[^vm-open] |
+| 一時サンドボックスと永続サンドボックス | ✅ | ⚠️[^wsb-keep] | ✅ | ⚠️[^vm-keep] | ⚠️[^vm-keep] |
+| Windows 11 Home に対応 | ✅ | ❌ | ✅ | ✅ | ⚠️[^vm-home] |
+| カーネルドライバー対応の完全な Windows 11 | ✅ | ⚠️[^wsb-system] | ❌ | ✅ | ✅ |
+| 隔離された GPU アクセラレーションと GPU 選択 | ✅ | ⚠️[^wsb-gpu] | ⚠️[^sbie-gpu] | ✅ | ⚠️[^vm-gpu] |
+| ソフトウェアテンプレートと内蔵ストア | ✅ | ❌ | ⚠️[^sbie-template] | ⚠️[^vm-template] | ⚠️[^vm-template] |
+| スナップショットと休止状態 | ✅ | ❌ | ⚠️[^sbie-snapshot] | ⚠️[^app-start] | ✅ |
+| コマンドラインと AI エージェントによる操作 | ✅ | ⚠️[^wsb-cli] | ⚠️[^sbie-cli] | ✅ | ⚠️[^vm-cli] |
+| LAN を守るインターネットのみモード | ✅ | ❌ | ⚠️[^sbie-network] | ⚠️[^vm-network] | ⚠️[^vm-network] |
+| サンドボックスごとの VPN 選択と自動遮断 | ✅ | ❌ | ⚠️[^sbie-network] | ⚠️[^vm-network] | ⚠️[^vm-network] |
+| 動作監視と安全スコア | ✅ | ❌ | ⚠️[^sbie-monitor] | ❌ | ❌ |
+| 無料のオープンソース、商用利用可 | ✅ | ⚠️[^wsb-free] | ⚠️[^sbie-free] | ✅ | ⚠️[^vm-free] |
 
 ### 不審なファイルを調べる
 
@@ -194,26 +193,28 @@ Copyright © 2026 Hai Lin. Sandvisor は [Apache License 2.0](LICENSE) の下で
 
 [![Star History Chart](https://api.star-history.com/svg?repos=JerryLinLinLin/sandvisor&type=Date)](https://star-history.com/#JerryLinLinLin/sandvisor&Date)
 
-[^wsb-system]: Windows Sandbox には Microsoft Store と Windows のオプション機能がありません。インストールしたドライバーも終了時に消えます。
-[^vm-home]: Hyper-V には Windows 11 Pro 以上が必要です。VMware と VirtualBox は Home でも動作します。
-[^wsb-open]: Windows Sandbox は数秒で起動します。その後、自分でファイルをコピーして開くか、事前に構成ファイルを書く必要があります。
-[^vm-open]: 仮想マシンでは、自分で起動し、ファイルをコピーして開く必要があります。
-[^wsb-keep]: Windows Sandbox を閉じると、すべての内容が削除されます。永続モードはありません。
-[^vm-keep]: 仮想マシンは既定ですべての内容を保持します。自動で消去するには、スナップショットや特別なディスクモードを自分で設定します。
 [^vm-windows]: VirtualBox はアプリウィンドウをデスクトップに表示できますが、色付きの枠はありません。VMware はバージョン 17.6 でこの機能を廃止しました。
-[^sbie-monitor]: Sandboxie-Plus のトレースログは問題調査用の生のアクセス記録です。関係図はありません。
-[^sbie-disk]: Sandboxie-Plus では変更されたファイルの閲覧と取り出しはできます。Windows システム全体の比較はできません。
-[^sbie-network]: Sandboxie-Plus はローカル PC のネットワーク上で通信を制限します。VPN アダプターへの関連付けは、一部のプログラムに回避されることがあります。
-[^vm-network]: 仮想マシンでは、ネットワーク、VPN、ファイアウォールの規則を自分で設定します。
+[^app-start]: [App Sandbox](https://github.com/jamesstringer90/appsandbox) にはスナップショットがありますが、休止状態はありません。毎回 Windows デスクトップ全体を起動します。
+[^vm-start]: 仮想マシンは、保存した状態から再開する場合を除き、Windows 全体を起動します。
+[^wsb-one]: Windows Sandbox で同時に実行できるサンドボックスは 1 つだけです。
+[^wsb-open]: Windows Sandbox では、自分でファイルをコピーして開くか、事前に構成ファイルを書く必要があります。
+[^vm-open]: App Sandbox などの仮想マシンでは、自分でファイルをコピーして開く必要があります。
+[^wsb-keep]: Windows Sandbox を閉じると、すべての内容が削除されます。永続モードはありません。
+[^vm-keep]: App Sandbox などの仮想マシンは既定ですべての内容を保持します。元の状態に戻すには、スナップショットなどを自分で設定します。
+[^vm-home]: Hyper-V には Windows 11 Pro 以上が必要です。VMware と VirtualBox は Home でも動作します。
+[^wsb-system]: Windows Sandbox には Microsoft Store と Windows のオプション機能がありません。インストールしたドライバーも終了時に消えます。
 [^wsb-gpu]: Windows Sandbox のグラフィックスアクセラレーションはオンとオフの切り替えのみです。
 [^sbie-gpu]: Sandboxie-Plus のプログラムはローカル PC の Windows 上で動作し、GPU を隔離なしで直接使います。
 [^vm-gpu]: 仮想マシンはアプリに仮想グラフィックスカードを提供し、3D 描画にローカル PC の GPU を利用できます。アプリに GPU を直接使わせるには手動設定が必要か、対応していません。
 [^sbie-template]: Sandboxie-Plus はサンドボックスを準備済みのスナップショットに戻せますが、ソフトウェアストアはありません。
-[^vm-template]: 仮想マシンでは、Windows とすべてのアプリを自分で準備し、更新する必要があります。
+[^vm-template]: App Sandbox のテンプレートに含まれるのは Windows だけです。ほかの仮想マシンでは、テンプレートのアプリを自分でインストールし、更新します。いずれにもソフトウェアストアはありません。
 [^sbie-snapshot]: Sandboxie-Plus はサンドボックス内のファイルを保存できますが、実行中のプログラムは保存できません。
 [^wsb-cli]: Windows Sandbox のコマンドラインには Windows 11 24H2 以降が必要です。プログラムの出力は取得できません。
 [^sbie-cli]: Sandboxie-Plus のコマンドラインはプログラムの起動と停止に使います。AI 接続は問題調査用の機能です。
 [^vm-cli]: 仮想マシンのコマンドは製品ごとに異なります。AI エージェントがアプリを操作するには追加のツールが必要です。
+[^sbie-network]: Sandboxie-Plus はローカル PC のネットワーク上で通信を制限します。VPN アダプターへの関連付けは、一部のプログラムに回避されることがあります。
+[^vm-network]: App Sandbox などの仮想マシンでは、ネットワーク、VPN、ファイアウォールの規則を自分で設定します。
+[^sbie-monitor]: Sandboxie-Plus のトレースログは問題調査用の生のアクセス記録です。安全スコアはありません。
 [^wsb-free]: Windows Sandbox は Windows 11 Pro 以上に含まれますが、オープンソースではありません。
 [^sbie-free]: Sandboxie-Plus の商用利用には有料の証明書が必要です。一部の機能にも証明書が必要です。
 [^vm-free]: VirtualBox は無料のオープンソースです。VMware は無料ですが、オープンソースではありません。Hyper-V は Windows 11 Pro に含まれます。

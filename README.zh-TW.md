@@ -89,27 +89,26 @@
 
 ## 方案比較
 
-### 安全執行軟體
+### 原生視窗體驗，虛擬化隔離
 
-| 功能特性 | Sandvisor | Windows Sandbox | Sandboxie-Plus | 虛擬機（VMware / VirtualBox / Hyper-V） |
-| :--- | :---: | :---: | :---: | :---: |
-| 硬體級隔離 | ✅ | ✅ | ❌ | ✅ |
-| 完整 Windows 11，支援核心驅動程式 | ✅ | ⚠️[^wsb-system] | ❌ | ✅ |
-| 支援 Windows 11 家用版 | ✅ | ❌ | ✅ | ⚠️[^vm-home] |
-| 拖曳或右鍵檔案，數秒開啟 | ✅ | ⚠️[^wsb-open] | ✅ | ⚠️[^vm-open] |
-| 自動清除與保留資料雙模式 | ✅ | ⚠️[^wsb-keep] | ✅ | ⚠️[^vm-keep] |
-| 應用程式視窗直接顯示在本機桌面 | ✅ | ❌ | ✅ | ⚠️[^vm-windows] |
-| 同時執行多個沙盒 | ✅ | ❌ | ✅ | ✅ |
-| 即時行為監視與關聯圖 | ✅ | ❌ | ⚠️[^sbie-monitor] | ❌ |
-| 威脅偵測、安全評分與分析報告 | ✅ | ❌ | ❌ | ❌ |
-| 關機後複查磁碟變更 | ✅ | ❌ | ⚠️[^sbie-disk] | ❌ |
-| 僅外網模式，保護本機區域網路 | ✅ | ❌ | ⚠️[^sbie-network] | ⚠️[^vm-network] |
-| 每個沙盒自選 VPN，中斷即斷網 | ✅ | ❌ | ⚠️[^sbie-network] | ⚠️[^vm-network] |
-| 隔離的顯示卡加速，可選顯示卡 | ✅ | ⚠️[^wsb-gpu] | ⚠️[^sbie-gpu] | ⚠️[^vm-gpu] |
-| 軟體範本與內建軟體商店 | ✅ | ❌ | ⚠️[^sbie-template] | ⚠️[^vm-template] |
-| 快照與休眠 | ✅ | ❌ | ⚠️[^sbie-snapshot] | ✅ |
-| 命令列與 AI Agent 操作 | ✅ | ⚠️[^wsb-cli] | ⚠️[^sbie-cli] | ⚠️[^vm-cli] |
-| 免費開源，可商用 | ✅ | ⚠️[^wsb-free] | ⚠️[^sbie-free] | ⚠️[^vm-free] |
+| 功能特性 | Sandvisor | Windows Sandbox | Sandboxie-Plus | App Sandbox | 虛擬機（VMware / VirtualBox / Hyper&#8209;V） |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 應用程式以原生視窗顯示在本機桌面 | ✅ | ❌ | ✅ | ❌ | ⚠️[^vm-windows] |
+| 硬體級隔離 | ✅ | ✅ | ❌ | ✅ | ✅ |
+| 臨時沙盒數秒啟動 | ✅ | ✅ | ✅ | ⚠️[^app-start] | ⚠️[^vm-start] |
+| 應用程式多開，每份使用獨立帳號 | ✅ | ❌[^wsb-one] | ✅ | ✅ | ✅ |
+| 拖曳或右鍵即可開啟檔案 | ✅ | ⚠️[^wsb-open] | ✅ | ⚠️[^vm-open] | ⚠️[^vm-open] |
+| 可選自動清除或保留資料 | ✅ | ⚠️[^wsb-keep] | ✅ | ⚠️[^vm-keep] | ⚠️[^vm-keep] |
+| 支援 Windows 11 家用版 | ✅ | ❌ | ✅ | ✅ | ⚠️[^vm-home] |
+| 完整 Windows 11，支援核心驅動程式 | ✅ | ⚠️[^wsb-system] | ❌ | ✅ | ✅ |
+| 隔離的顯示卡加速，可選顯示卡 | ✅ | ⚠️[^wsb-gpu] | ⚠️[^sbie-gpu] | ✅ | ⚠️[^vm-gpu] |
+| 軟體範本與內建軟體商店 | ✅ | ❌ | ⚠️[^sbie-template] | ⚠️[^vm-template] | ⚠️[^vm-template] |
+| 快照與休眠 | ✅ | ❌ | ⚠️[^sbie-snapshot] | ⚠️[^app-start] | ✅ |
+| 命令列與 AI Agent 操作 | ✅ | ⚠️[^wsb-cli] | ⚠️[^sbie-cli] | ✅ | ⚠️[^vm-cli] |
+| 僅外網模式，保護本機區域網路 | ✅ | ❌ | ⚠️[^sbie-network] | ⚠️[^vm-network] | ⚠️[^vm-network] |
+| 每個沙盒自選 VPN，中斷即斷網 | ✅ | ❌ | ⚠️[^sbie-network] | ⚠️[^vm-network] | ⚠️[^vm-network] |
+| 行為監視與安全評分 | ✅ | ❌ | ⚠️[^sbie-monitor] | ❌ | ❌ |
+| 免費開源，可商用 | ✅ | ⚠️[^wsb-free] | ⚠️[^sbie-free] | ✅ | ⚠️[^vm-free] |
 
 ### 檢查可疑檔案
 
@@ -194,26 +193,28 @@ Copyright © 2026 Hai Lin。Sandvisor 依據 [Apache License 2.0](LICENSE) 授�
 
 [![Star History Chart](https://api.star-history.com/svg?repos=JerryLinLinLin/sandvisor&type=Date)](https://star-history.com/#JerryLinLinLin/sandvisor&Date)
 
-[^wsb-system]: Windows Sandbox 不含 Microsoft Store 與 Windows 選用功能。關閉後，已安裝的驅動程式也會一併刪除。
-[^vm-home]: Hyper-V 需要 Windows 11 專業版或更高版本。VMware 與 VirtualBox 也能在家用版上執行。
-[^wsb-open]: Windows Sandbox 能在數秒內啟動。之後需要自行複製檔案並開啟，或事先寫好設定檔。
-[^vm-open]: 使用虛擬機時，需要自行啟動、複製檔案並開啟。
-[^wsb-keep]: Windows Sandbox 關閉後，所有內容都會刪除，沒有保留資料的模式。
-[^vm-keep]: 虛擬機預設保留所有內容。若要自動清除，需要自行設定快照或特殊的磁碟模式。
 [^vm-windows]: VirtualBox 可將應用程式視窗顯示在本機桌面，但沒有彩色邊框。VMware 已在 17.6 版移除這項功能。
-[^sbie-monitor]: Sandboxie-Plus 的追蹤記錄會列出原始存取記錄，用於排解問題，沒有關聯圖。
-[^sbie-disk]: Sandboxie-Plus 可以瀏覽變更過的檔案並取回，但不會比較整個 Windows 系統。
-[^sbie-network]: Sandboxie-Plus 在本機現有網路上過濾連線。部分程式可以繞過繫結 VPN 網路卡的設定。
-[^vm-network]: 虛擬機的網路、VPN 與防火牆規則都需要自行設定。
+[^app-start]: [App Sandbox](https://github.com/jamesstringer90/appsandbox) 有快照，但沒有休眠，每次都要完整啟動 Windows 桌面。
+[^vm-start]: 虛擬機需要完整啟動 Windows，除非還原先前儲存的狀態。
+[^wsb-one]: Windows Sandbox 同一時間只能執行一個沙盒。
+[^wsb-open]: 使用 Windows Sandbox 時，需要自行複製檔案並開啟，或事先寫好設定檔。
+[^vm-open]: 使用 App Sandbox 與其他虛擬機時，需要自行複製檔案並開啟。
+[^wsb-keep]: Windows Sandbox 關閉後，所有內容都會刪除，沒有保留資料的模式。
+[^vm-keep]: App Sandbox 與其他虛擬機預設保留所有內容。若要回到乾淨狀態，需要自行設定快照或類似選項。
+[^vm-home]: Hyper-V 需要 Windows 11 專業版或更高版本。VMware 與 VirtualBox 也能在家用版上執行。
+[^wsb-system]: Windows Sandbox 不含 Microsoft Store 與 Windows 選用功能。關閉後，已安裝的驅動程式也會一併刪除。
 [^wsb-gpu]: Windows Sandbox 的顯示卡加速只能開啟或關閉。
 [^sbie-gpu]: Sandboxie-Plus 中的程式在本機 Windows 上執行，直接使用本機顯示卡，沒有隔離。
 [^vm-gpu]: 虛擬機為應用程式提供虛擬顯示卡，它可以借用本機顯示卡處理 3D 畫面。若要讓應用程式直接使用本機顯示卡，需要手動設定，或者無法實現。
 [^sbie-template]: Sandboxie-Plus 可以將沙盒還原到準備好的快照，但沒有軟體商店。
-[^vm-template]: 使用虛擬機時，需要自行準備並更新 Windows 與所有應用程式。
+[^vm-template]: App Sandbox 的範本只包含 Windows。其他虛擬機需要自行在範本中安裝並更新應用程式。它們都沒有軟體商店。
 [^sbie-snapshot]: Sandboxie-Plus 可以儲存沙盒中的檔案，但無法儲存執行中的程式。
 [^wsb-cli]: Windows Sandbox 的命令列需要 Windows 11 24H2 或更高版本，而且無法傳回程式的輸出內容。
 [^sbie-cli]: Sandboxie-Plus 的命令列用於啟動與停止程式，AI 連線功能用於排解問題。
 [^vm-cli]: 每款虛擬機的命令各不相同。AI Agent 需要額外工具才能操作應用程式。
+[^sbie-network]: Sandboxie-Plus 在本機現有網路上過濾連線。部分程式可以繞過繫結 VPN 網路卡的設定。
+[^vm-network]: App Sandbox 與其他虛擬機的網路、VPN 與防火牆規則都需要自行設定。
+[^sbie-monitor]: Sandboxie-Plus 的追蹤記錄會列出原始存取記錄，用於排解問題，沒有安全評分。
 [^wsb-free]: Windows Sandbox 包含在 Windows 11 專業版及更高版本中，但不開源。
 [^sbie-free]: Sandboxie-Plus 用於商業用途時，需要購買憑證。部分功能也需要憑證。
 [^vm-free]: VirtualBox 免費開源。VMware 免費但不開源。Hyper-V 包含在 Windows 11 專業版中。
