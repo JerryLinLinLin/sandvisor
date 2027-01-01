@@ -1465,9 +1465,12 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string InspectorEndingAnalysis => GetApp("Inspector.EndingAnalysis");
     public string InspectorEndAnalysisModalTitle => GetApp("Inspector.EndAnalysisModalTitle");
     public string InspectorEndAnalysisModalLead => GetApp("Inspector.EndAnalysisModalLead");
-    public string InspectorEndAnalysisModalStepStop => GetApp("Inspector.EndAnalysisModalStepStop");
-    public string InspectorEndAnalysisModalStepForensics => GetApp("Inspector.EndAnalysisModalStepForensics");
-    public string InspectorEndAnalysisConfirmButton => GetApp("Inspector.EndAnalysisConfirmButton");
+    public string InspectorEndAnalysisScanTitle => GetApp("Inspector.EndAnalysisScanTitle");
+    public string InspectorEndAnalysisScanDesc => GetApp("Inspector.EndAnalysisScanDesc");
+    public string InspectorEndAnalysisStopOnlyTitle => GetApp("Inspector.EndAnalysisStopOnlyTitle");
+    public string InspectorEndAnalysisStopOnlyPersistentDesc => GetApp("Inspector.EndAnalysisStopOnlyPersistentDesc");
+    public string InspectorEndAnalysisStopOnlyEphemeralDesc => GetApp("Inspector.EndAnalysisStopOnlyEphemeralDesc");
+    public string InspectorEndAnalysisStopOnlyHoldDesc => GetApp("Inspector.EndAnalysisStopOnlyHoldDesc");
     public string InspectorDetailSignatureLabel => GetApp("Inspector.DetailSignatureLabel");
     public string InspectorDetailRuntimeLabel => GetApp("Inspector.DetailRuntimeLabel");
     public string InspectorDetailStaticFormatLabel => GetApp("Inspector.DetailStaticFormatLabel");

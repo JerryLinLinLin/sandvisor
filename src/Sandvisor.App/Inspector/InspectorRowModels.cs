@@ -291,6 +291,12 @@ public sealed partial class InspectorSandboxOption : ObservableObject
     [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial bool IsForensicHoldActive { get; set; }
 
+    /// <summary>
+    /// Whether the current run is under forensic hold. <see cref="IsForensicHoldActive"/> describes the saved record
+    /// instead, and stays set when a held sandbox is started again.
+    /// </summary>
+    public bool IsCurrentRunUnderForensicHold { get; set; }
+
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(EffectiveActivityUtc))]
     [NotifyPropertyChangedFor(nameof(LastActiveRelativeText))]
@@ -2482,14 +2488,12 @@ public sealed partial class InspectorOverflowTabItem : ObservableObject
 
     public InspectorOverflowTabItem(
         InspectorTab tab,
-        IconKind icon,
         Func<string> labelSelector,
         bool isActive,
         int badgeCount = 0,
         bool isBadgeWarn = false)
     {
         Tab = tab;
-        Icon = icon;
         _labelSelector = labelSelector;
         IsActive = isActive;
         BadgeCount = badgeCount;
@@ -2497,8 +2501,6 @@ public sealed partial class InspectorOverflowTabItem : ObservableObject
     }
 
     public InspectorTab Tab { get; }
-
-    public IconKind Icon { get; }
 
     public string Label => _labelSelector();
 

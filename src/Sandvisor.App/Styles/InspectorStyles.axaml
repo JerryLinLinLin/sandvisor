@@ -708,7 +708,7 @@
     <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
   </Style>
 
-  <!-- Option B: Flattened Icon+Label Top Tabs, Smart Narrow Overflow & Contextual End Analysis -->
+  <!-- Option B: Flattened Text-Only Top Tabs, Smart Narrow Overflow & Contextual End Analysis -->
   <Style Selector="Button.InspectorNavTab">
     <Setter Property="Padding" Value="0,9,0,9" />
     <Setter Property="CornerRadius" Value="0" />
@@ -720,16 +720,13 @@
     <Setter Property="FontWeight" Value="Medium" />
     <Setter Property="Cursor" Value="Hand" />
   </Style>
-  <Style Selector="Button.InspectorNavTab controls|SvgIcon">
-    <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+  <Style Selector="Button.InspectorNavTab TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
   </Style>
   <Style Selector="Button.InspectorNavTab:pointerover">
     <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
   </Style>
   <Style Selector="Button.InspectorNavTab:pointerover TextBlock">
-    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
-  </Style>
-  <Style Selector="Button.InspectorNavTab:pointerover controls|SvgIcon">
     <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
   </Style>
   <Style Selector="Button.InspectorNavTab.Active">
@@ -740,9 +737,6 @@
   <Style Selector="Button.InspectorNavTab.Active TextBlock">
     <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
     <Setter Property="FontWeight" Value="SemiBold" />
-  </Style>
-  <Style Selector="Button.InspectorNavTab.Active controls|SvgIcon">
-    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
   </Style>
 
   <Style Selector="Border.TabCountBadge">
@@ -788,9 +782,15 @@
     <Setter Property="FontWeight" Value="Medium" />
     <Setter Property="Cursor" Value="Hand" />
   </Style>
+  <Style Selector="Button.TabOverflowBtn TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+  </Style>
   <Style Selector="Button.TabOverflowBtn:pointerover">
     <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
     <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.TabOverflowBtn:pointerover TextBlock">
     <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
   </Style>
   <Style Selector="Button.TabOverflowBtn.Active">
@@ -836,9 +836,6 @@
   <Style Selector="Button.TabOverflowItem.Active Border.TabCountBadge.Warn TextBlock">
     <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
   </Style>
-  <Style Selector="Button.TabOverflowItem.Active controls|SvgIcon">
-    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
-  </Style>
 
   <Style Selector="Button.BtnEndAnalysis">
     <Setter Property="Height" Value="29" />
@@ -849,12 +846,12 @@
     <Setter Property="BorderThickness" Value="1" />
     <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
     <Setter Property="FontSize" Value="12.5" />
-    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="FontWeight" Value="Medium" />
     <Setter Property="Cursor" Value="Hand" />
   </Style>
   <Style Selector="Button.BtnEndAnalysis TextBlock">
     <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
-    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="FontWeight" Value="Medium" />
   </Style>
   <Style Selector="Button.BtnEndAnalysis controls|SvgIcon">
     <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
