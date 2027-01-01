@@ -1898,6 +1898,7 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
                     new TemplateSoftwareEntry(
                         "Driver Helper",
                         Publisher: "Contoso",
+                        Source: TemplateSoftwareSource.Shortcut,
                         LaunchTarget: new GuestAppLaunchTarget(GuestAppLaunchKind.Executable, @"C:\Program Files\Contoso\helper.exe"),
                         IsNewlyFound: true),
                 ],
@@ -1972,6 +1973,15 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             viewModel.OpenTemplateSoftwareModal(templateId, preferInventoryTab: true);
             PumpUi(window);
             TemplateSoftwareModalViewModel softwareModal = viewModel.TemplateSoftwareModal;
+
+            // A portable app is not in the Windows list of installed apps, so its files have to be deleted.
+            softwareModal.UninstallAppCommand.Execute(
+                softwareModal.FilteredInventoryApps.Single(static app => app.DisplayName == "Driver Helper"));
+            PumpUi(window);
+            Assert.Equal("在打开的 Windows 桌面里，删除它的文件和快捷方式", viewModel.ActiveDialog!.Steps[0].Text);
+            CaptureIfRequested(window, screenshotDir, "uninstall_dialog_portable_light.png");
+            viewModel.ActiveDialog.ExecuteCancelCommand.Execute(null);
+            PumpUi(window);
             softwareModal.UninstallAppCommand.Execute(
                 softwareModal.FilteredInventoryApps.Single(static app => app.DisplayName == "Google Chrome"));
             PumpUi(window);

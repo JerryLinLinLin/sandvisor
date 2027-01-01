@@ -372,6 +372,25 @@ public sealed class TemplateDiskSoftwareIntegrationTests : ServiceOrchestratorTe
             markNewlyFound: true);
         Assert.Equal("Contoso.Chat", Assert.Single(removed.Inventory).WingetId);
 
+        // One Python was uninstalled and the other one updated. The names do not show which is which, so both apps stay.
+        // When the other one was not updated, it is clear which app has to go.
+        TemplateSoftwareEntry[] pythons = [new("Python 3.11.5 (64-bit)"), new("Python 3.12.1 (64-bit)")];
+        SandboxAppEntry[] savedPythons =
+        [
+            .. pythons.Select(static python => new SandboxAppEntry(
+                python.DisplayName,
+                "S-1-5-21-1-2-3-1001",
+                python.DisplayName,
+                "tpl",
+                GuestAppLaunchTargetValidator.ResolveCanonicalAppKey(null, python.DisplayName))),
+        ];
+        Assert.Equal(
+            savedPythons,
+            TemplateSoftwareMerger.RemoveUninstalledApps(savedPythons, "tpl", pythons, [new("Python 3.12.7 (64-bit)")])!);
+        Assert.Same(
+            savedPythons[1],
+            Assert.Single(TemplateSoftwareMerger.RemoveUninstalledApps(savedPythons, "tpl", pythons, [pythons[1]])!));
+
         // WinGet can list the same software under another ID than before. That is not an uninstall.
         SandboxAppEntry savedNode = new("app-node", "S-1-5-21-1-2-3-1001", "Node.js", "tpl", "OpenJS.NodeJS.LTS", "OpenJS.NodeJS.LTS");
         TemplateSoftwareEntry[] relisted = [new("Contoso Chat", "Contoso.Chat"), new("Node.js", "OpenJS.NodeJS")];
