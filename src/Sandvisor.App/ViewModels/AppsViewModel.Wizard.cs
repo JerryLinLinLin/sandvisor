@@ -1,6 +1,6 @@
 using System.Collections.ObjectModel;
+using Avalonia.Media;
 using Avalonia.Media.Imaging;
-using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Sandvisor.App.Localization;
@@ -9,7 +9,6 @@ using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Software;
-using Sandvisor.UI.Controls;
 
 namespace Sandvisor.App.ViewModels;
 
@@ -35,106 +34,6 @@ public sealed record WizardTemplateOption(
 }
 
 public sealed record WizardBaseImageOption(string BaseImageId, string Name);
-
-public sealed record WizardStorePairRow(
-    AddAppStoreCardViewModel Left,
-    AddAppStoreCardViewModel? Right)
-{
-    public bool HasRight => Right is not null;
-}
-
-public sealed partial class WizardCategoryOption : ObservableObject
-{
-    public WizardCategoryOption(string categoryKey, string displayName, IconKind iconKind, bool isSelected = false)
-    {
-        CategoryKey = categoryKey;
-        DisplayName = displayName;
-        IconKind = iconKind;
-        IsSelected = isSelected;
-    }
-
-    public string CategoryKey { get; }
-
-    public string DisplayName { get; }
-
-    public IconKind IconKind { get; }
-
-    [ObservableProperty]
-    public partial bool IsSelected { get; set; }
-}
-
-public sealed partial class AddAppStoreCardViewModel : ObservableObject
-{
-    public AddAppStoreCardViewModel(
-        string wingetId,
-        string displayName,
-        string category,
-        string summary,
-        string? iconKey,
-        bool needsLightBackdrop,
-        bool isAlreadyInstalled,
-        bool isQueuedInActiveJob,
-        bool isSelected)
-    {
-        WingetId = wingetId;
-        DisplayName = displayName;
-        Category = category;
-        Summary = summary;
-        IconKey = iconKey;
-        NeedsLightBackdrop = needsLightBackdrop;
-        IsAlreadyInstalled = isAlreadyInstalled;
-        IsQueuedInActiveJob = isQueuedInActiveJob;
-        IsSelected = isSelected;
-    }
-
-    public string WingetId { get; }
-
-    public string DisplayName { get; }
-
-    public string Category { get; }
-
-    public string Summary { get; }
-
-    public string? IconKey { get; }
-
-    public bool NeedsLightBackdrop { get; }
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ShowStatusTag))]
-    [NotifyPropertyChangedFor(nameof(StatusTagText))]
-    public partial bool IsAlreadyInstalled { get; set; }
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ShowStatusTag))]
-    [NotifyPropertyChangedFor(nameof(StatusTagText))]
-    public partial bool IsQueuedInActiveJob { get; set; }
-
-    public bool ShowStatusTag => IsAlreadyInstalled || IsQueuedInActiveJob;
-
-    public string StatusTagText => IsQueuedInActiveJob
-        ? Loc.Instance.AppsWizardQueuedTag
-        : Loc.Instance.AppsWizardInstalledTag;
-
-    [ObservableProperty]
-    public partial bool IsSelected { get; set; }
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasIcon))]
-    [NotifyPropertyChangedFor(nameof(HasNoIcon))]
-    [NotifyPropertyChangedFor(nameof(ShowLightIconPlate))]
-    [NotifyPropertyChangedFor(nameof(ShowBareIcon))]
-    public partial Bitmap? IconBitmap { get; set; }
-
-    public bool HasIcon => IconBitmap is not null;
-
-    public bool HasNoIcon => IconBitmap is null;
-
-    public bool ShowLightIconPlate => HasIcon && NeedsLightBackdrop;
-
-    public bool ShowBareIcon => HasIcon && !NeedsLightBackdrop;
-
-    public void RefreshLocalizedText() => OnPropertyChanged(nameof(StatusTagText));
-}
 
 public sealed partial class WizardInstallStepItem : ObservableObject
 {
@@ -165,7 +64,7 @@ public sealed partial class WizardInstallStepItem : ObservableObject
 public sealed partial class AppsViewModel
 {
     private sealed record PendingWizardAppRegistration(
-        SoftwareCatalogEntry Entry,
+        StorePackage Package,
         string TemplateName,
         AppLaunchModePreference LaunchMode,
         NetworkProfileConfig? Network,
@@ -178,16 +77,10 @@ public sealed partial class AppsViewModel
     private CancellationTokenSource? _wizardInstallCts;
     private bool _wizardActiveTemplateBuild;
     private string? _wizardActiveSoftwareJobTemplateId;
-    private readonly HashSet<string> _wizardSelectedWingetIds = new(StringComparer.OrdinalIgnoreCase);
-    private readonly List<AddAppStoreCardViewModel> _wizardStoreCards = [];
     private readonly Dictionary<string, List<PendingWizardAppRegistration>> _pendingAppRegistrations = new(StringComparer.OrdinalIgnoreCase);
     private NetworkProfileConfig? _wizardCustomNetwork;
     private string? _wizardCompletedFirstAppId;
     private string? _wizardCompletedFirstAppName;
-    private string? _lastBuiltWizardLanguage;
-    private string? _lastBuiltWizardCategory;
-    private string? _lastBuiltWizardSearch;
-    private int _lastBuiltManifestCount = -1;
     private bool _step2PinnedTargetCaptured;
     private bool _step2PinnedCreateNewTemplate;
     private string? _step2PinnedTemplateId;
@@ -204,11 +97,7 @@ public sealed partial class AppsViewModel
 
     public ObservableCollection<WizardBaseImageOption> WizardBaseImageOptions { get; } = [];
 
-    public ObservableCollection<WizardCategoryOption> WizardCategories { get; } = [];
-
-    public ObservableCollection<WizardStorePairRow> WizardStoreRows { get; } = [];
-
-    public IReadOnlyList<AddAppStoreCardViewModel> WizardStoreCards => _wizardStoreCards;
+    public SoftwareStoreViewModel WizardStore { get; }
 
     public ObservableCollection<WizardInstallStepItem> WizardProgressSteps { get; } = [];
 
@@ -270,36 +159,20 @@ public sealed partial class AppsViewModel
     [NotifyPropertyChangedFor(nameof(CanWizardAdvanceFromStep1))]
     public partial WizardBaseImageOption? WizardSelectedBaseImage { get; set; }
 
-    [ObservableProperty]
-    public partial string WizardSelectedCategoryKey { get; set; } = "all";
-
-    [ObservableProperty]
-    public partial string WizardStoreSearch { get; set; } = string.Empty;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanWizardAdvanceFromStep1))]
-    [NotifyPropertyChangedFor(nameof(WizardSelectedCountText))]
-    [NotifyPropertyChangedFor(nameof(ShowWizardAppendToActiveHint))]
-    [NotifyPropertyChangedFor(nameof(WizardStep1FooterHint))]
-    [NotifyPropertyChangedFor(nameof(WizardStep2PrimaryLabel))]
-    public partial int WizardSelectedCount { get; set; }
-
-    public bool CanWizardAdvanceFromStep1 => WizardSelectedCount > 0
+    public bool CanWizardAdvanceFromStep1 => WizardStore.HasSelection
         && (WizardCreateNewTemplate
             ? (!string.IsNullOrWhiteSpace(WizardNewTemplateName) && WizardSelectedBaseImage is not null)
             : WizardSelectedTemplate is not null);
 
-    public string WizardSelectedCountText => Loc.FormatApp("Apps.WizardSelectedCountFormat", WizardSelectedCount);
-
     public bool ShowWizardAppendToActiveHint => !WizardCreateNewTemplate
         && WizardSelectedTemplate is { IsInstallingAppendable: true }
-        && !AreAllWizardSelectionsAlreadyInstalled();
+        && !AreAllWizardSelectionsInstalled();
 
-    public string WizardStep1FooterHint => AreAllWizardSelectionsAlreadyInstalled()
+    public string WizardStep1FooterHint => AreAllWizardSelectionsInstalled()
         ? Loc.Instance.AppsWizardAlreadyInstalledFooter
         : Loc.Instance.AppsWizardWillInstallFooter;
 
-    public string WizardStep2PrimaryLabel => AreAllWizardSelectionsAlreadyInstalled()
+    public string WizardStep2PrimaryLabel => AreAllWizardSelectionsInstalled()
         ? Loc.Instance.AppsWizardAddButton
         : Loc.Instance.AppsWizardInstallButton;
 
@@ -351,7 +224,7 @@ public sealed partial class AppsViewModel
     [NotifyPropertyChangedFor(nameof(HasWizardPreviewIcon))]
     [NotifyPropertyChangedFor(nameof(ShowWizardPreviewLightPlate))]
     [NotifyPropertyChangedFor(nameof(ShowWizardPreviewBareIcon))]
-    public partial Bitmap? WizardPreviewAppIcon { get; set; }
+    public partial IImage? WizardPreviewAppIcon { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowWizardPreviewLightPlate))]
@@ -384,6 +257,15 @@ public sealed partial class AppsViewModel
     [NotifyPropertyChangedFor(nameof(IsWizardInstallRunning))]
     public partial string? WizardInstallError { get; set; }
 
+    /// <summary>
+    /// Gets or sets the line that names installed packages with nothing to show on the Apps page.
+    /// </summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasWizardCompletedNote))]
+    public partial string? WizardCompletedNote { get; set; }
+
+    public bool HasWizardCompletedNote => !string.IsNullOrWhiteSpace(WizardCompletedNote);
+
     public bool HasWizardInstallError => !string.IsNullOrWhiteSpace(WizardInstallError);
 
     public bool IsWizardInstallRunning => IsWizardInstallInFlight && WizardStep == 3 && !IsWizardInstallCompleted && !HasWizardInstallError;
@@ -400,17 +282,14 @@ public sealed partial class AppsViewModel
     [ObservableProperty]
     public partial string BackgroundAppInstallLabel { get; set; } = string.Empty;
 
-    private void InitializeWizardState()
-    {
-        RebuildWizardCategories();
-    }
-
     private void DisposeWizard()
     {
         _wizardInstallCts?.Cancel();
         _wizardInstallCts?.Dispose();
         _wizardInstallCts = null;
         _pendingAppRegistrations.Clear();
+        WizardStore.SelectionChanged -= NotifyWizardSelectionChanged;
+        WizardStore.Dispose();
     }
 
     private static bool IsJobPhaseAppendable(TemplateSoftwareJobState? job) =>
@@ -418,51 +297,6 @@ public sealed partial class AppsViewModel
         && job.Phase is TemplateSoftwareJobPhase.PreparingVm
             or TemplateSoftwareJobPhase.PreparingWinGet
             or TemplateSoftwareJobPhase.RunningQueue;
-
-    private void RebuildWizardCategories()
-    {
-        WizardCategories.Clear();
-        (string Key, string LabelKey, IconKind Icon)[] standard =
-        [
-            (CuratedSoftwareCatalogDefaults.CategoryIds.All, "SoftwareStore.CatAll", IconKind.LayoutGrid),
-            (CuratedSoftwareCatalogDefaults.CategoryIds.Browser, "SoftwareStore.CatBrowsers", IconKind.Globe),
-            (CuratedSoftwareCatalogDefaults.CategoryIds.Dev, "SoftwareStore.CatDev", IconKind.Code),
-            (CuratedSoftwareCatalogDefaults.CategoryIds.Ai, "SoftwareStore.CatAi", IconKind.Sparkles),
-            (CuratedSoftwareCatalogDefaults.CategoryIds.Office, "SoftwareStore.CatOffice", IconKind.FileText),
-            (CuratedSoftwareCatalogDefaults.CategoryIds.Messaging, "SoftwareStore.CatCommunication", IconKind.MessageSquare),
-            (CuratedSoftwareCatalogDefaults.CategoryIds.Security, "SoftwareStore.CatSecurity", IconKind.Shield),
-            (CuratedSoftwareCatalogDefaults.CategoryIds.Media, "SoftwareStore.CatMedia", IconKind.Film),
-            (CuratedSoftwareCatalogDefaults.CategoryIds.Creative, "SoftwareStore.CatCreative", IconKind.Palette),
-            (CuratedSoftwareCatalogDefaults.CategoryIds.Network, "SoftwareStore.CatNetwork", IconKind.Cloud),
-            (CuratedSoftwareCatalogDefaults.CategoryIds.Util, "SoftwareStore.CatUtilities", IconKind.Wrench),
-        ];
-
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < standard.Length; i++)
-        {
-            (string key, string labelKey, IconKind icon) = standard[i];
-            seen.Add(key);
-            WizardCategories.Add(new WizardCategoryOption(
-                key,
-                Loc.HasAppKey(labelKey) ? Loc.GetApp(labelKey) : key,
-                icon,
-                string.Equals(WizardSelectedCategoryKey, key, StringComparison.OrdinalIgnoreCase)));
-        }
-
-        SoftwareCatalogManifest manifest = _catalog.CurrentManifest;
-        for (int i = 0; i < manifest.Entries.Count; i++)
-        {
-            string cat = manifest.Entries[i].Category;
-            if (!string.IsNullOrWhiteSpace(cat) && seen.Add(cat))
-            {
-                WizardCategories.Add(new WizardCategoryOption(
-                    cat,
-                    cat,
-                    IconKind.Package,
-                    string.Equals(WizardSelectedCategoryKey, cat, StringComparison.OrdinalIgnoreCase)));
-            }
-        }
-    }
 
     private void RefreshWizardTemplatesFromState(SandvisorStateDocument state, bool forceRefresh = false)
     {
@@ -577,7 +411,7 @@ public sealed partial class AppsViewModel
             && !TemplateBlockingDialog.IsOpen)
         {
             WizardCreateNewTemplate = true;
-            RefreshWizardInstalledFlagsInPlace();
+            RefreshWizardStoreTarget();
         }
 
         string? prevBaseId = WizardSelectedBaseImage?.BaseImageId;
@@ -616,6 +450,76 @@ public sealed partial class AppsViewModel
                     b => string.Equals(b.BaseImageId, prevBaseId, StringComparison.OrdinalIgnoreCase))
                 ?? WizardBaseImageOptions.FirstOrDefault();
         }
+
+        if (IsAddAppWizardOpen && WizardStep == 1)
+        {
+            RefreshWizardStoreTarget();
+        }
+    }
+
+    private SoftwareTemplateRecord? FindTemplate(string? templateId) => _lastState?.Templates.FirstOrDefault(
+        template => string.Equals(template.Id, templateId, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Marks the apps that the chosen template already has, or is about to get from a running install.
+    /// </summary>
+    private void RefreshWizardStoreTarget()
+    {
+        SoftwareTemplateRecord? template = WizardCreateNewTemplate ? null : FindTemplate(WizardSelectedTemplate?.TemplateId);
+        WizardStore.SetTarget(template, isReadOnly: false);
+        WizardStore.SetQueuedPackages(CollectQueuedPackageIds(template?.Id));
+        WizardStore.CanOpenDesktop = CanStartManualInstall();
+        NotifyWizardSelectionChanged();
+    }
+
+    private HashSet<string> CollectQueuedPackageIds(string? templateId)
+    {
+        var queuedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (_activeTemplateSoftwareJob is { IsRunning: true } job
+            && string.Equals(job.TemplateId, templateId, StringComparison.OrdinalIgnoreCase))
+        {
+            for (int i = 0; i < job.Items.Count; i++)
+            {
+                TemplateSoftwareJobItemState item = job.Items[i];
+                if (item.Kind == TemplateSoftwareOperationKind.Install
+                    && item.Status is not TemplateSoftwareJobItemStatus.Failed and not TemplateSoftwareJobItemStatus.Canceled)
+                {
+                    queuedIds.Add(item.WingetId);
+                }
+            }
+        }
+
+        return queuedIds;
+    }
+
+    private void NotifyWizardSelectionChanged()
+    {
+        OnPropertyChanged(nameof(CanWizardAdvanceFromStep1));
+        OnPropertyChanged(nameof(ShowWizardAppendToActiveHint));
+        OnPropertyChanged(nameof(WizardStep1FooterHint));
+        OnPropertyChanged(nameof(WizardStep2PrimaryLabel));
+    }
+
+    private void RefreshWizardPreviewIcon()
+    {
+        SelectedAppPreviewItem? first = WizardStore.SelectedPreviewIcons.FirstOrDefault();
+        WizardPreviewAppIcon = first?.IconBitmap;
+        WizardPreviewNeedsLightBackdrop = first?.NeedsLightBackdrop == true;
+    }
+
+    private bool AreAllWizardSelectionsInstalled()
+    {
+        return !WizardCreateNewTemplate
+            && WizardSelectedTemplate is { IsInstallingAppendable: false }
+            && AreAllInstalledOnSealedTemplate(WizardSelectedTemplate.TemplateId, WizardStore.SelectedPackages);
+    }
+
+    private bool AreAllInstalledOnSealedTemplate(string templateId, IReadOnlyList<StorePackage> packages)
+    {
+        return packages.Count > 0
+            && FindTemplate(templateId) is { IsSealedReadOnly: true, SoftwareInventory: { } inventory }
+            && packages.All(package => inventory.Any(
+                entry => string.Equals(entry.WingetId, package.WingetId, StringComparison.OrdinalIgnoreCase)));
     }
 
     [RelayCommand]
@@ -635,72 +539,32 @@ public sealed partial class AppsViewModel
             RefreshWizardTemplatesFromState(_lastState, forceRefresh: true);
         }
 
-        if (WizardCategories.Count == 0)
-        {
-            RebuildWizardCategories();
-        }
-
         WizardStep = 1;
         _step2PinnedTargetCaptured = false;
         _step2PinnedCloneTemplate = false;
         _step2PinnedCloneName = string.Empty;
         TemplateBlockingDialog.Close();
-        _wizardSelectedWingetIds.Clear();
-        WizardSelectedCount = 0;
-        WizardStoreSearch = string.Empty;
-        WizardSelectedCategoryKey = "all";
-        for (int i = 0; i < WizardCategories.Count; i++)
-        {
-            WizardCategories[i].IsSelected = string.Equals(
-                WizardCategories[i].CategoryKey,
-                "all",
-                StringComparison.OrdinalIgnoreCase);
-        }
-
         WizardCreateNewTemplate = WizardTemplateOptions.Count == 0;
         WizardNewTemplateName = string.Empty;
+        ResetLaunchSetup();
+
+        WizardStore.Open(template: null, isReadOnly: false);
+        RefreshWizardStoreTarget();
+        IsAddAppWizardOpen = true;
+    }
+
+    /// <summary>
+    /// Resets the settings for new apps. The wizard and the window for newly found apps share them and are never open
+    /// at the same time.
+    /// </summary>
+    private void ResetLaunchSetup()
+    {
         WizardDefaultLaunchMode = AppLaunchModePreference.Ephemeral;
         WizardNetworkMode = _lastState?.Settings.DefaultNetworkMode ?? NetworkIsolationMode.InternetOnly;
         _wizardCustomNetwork = null;
         WizardBehaviorMonitoring = false; // Always OFF by default for Apps
         WizardCreateDesktopShortcut = true;
         WizardCreateStartMenuShortcut = true;
-
-        // Reuse already-built virtualized rows when opening with default ("all", "") filter to eliminate open jank.
-        bool canReuseRows = WizardStoreRows.Count > 0
-            && string.Equals(_lastBuiltWizardCategory, "all", StringComparison.OrdinalIgnoreCase)
-            && string.IsNullOrEmpty(_lastBuiltWizardSearch)
-            && string.Equals(_lastBuiltWizardLanguage, SandvisorLocalizer.EffectiveLanguage, StringComparison.OrdinalIgnoreCase)
-            && _lastBuiltManifestCount == _catalog.CurrentManifest.Entries.Count;
-
-        if (canReuseRows)
-        {
-            for (int i = 0; i < _wizardStoreCards.Count; i++)
-            {
-                _wizardStoreCards[i].IsSelected = false;
-            }
-
-            RefreshWizardInstalledFlagsInPlace();
-        }
-        else
-        {
-            RebuildWizardStoreCards();
-        }
-
-        IsAddAppWizardOpen = true;
-
-        // Kick off catalog & icon background fetch AFTER opening the modal so entrance animation stays 60fps.
-        _ = _catalog.RefreshCatalogAsync();
-        if (Avalonia.Application.Current is null)
-        {
-            _catalog.EnsureAllStoreIconsDownloaded(CuratedSoftwareCatalogDefaults.CategoryIds.All);
-        }
-        else
-        {
-            Dispatcher.UIThread.Post(
-                () => _catalog.EnsureAllStoreIconsDownloaded(CuratedSoftwareCatalogDefaults.CategoryIds.All),
-                DispatcherPriority.Background);
-        }
     }
 
     [RelayCommand]
@@ -798,7 +662,7 @@ public sealed partial class AppsViewModel
         if (WizardTemplateOptions.Count > 0 && WizardCreateNewTemplate)
         {
             WizardCreateNewTemplate = false;
-            RefreshWizardInstalledFlagsInPlace();
+            RefreshWizardStoreTarget();
         }
     }
 
@@ -808,84 +672,24 @@ public sealed partial class AppsViewModel
         if (!WizardCreateNewTemplate)
         {
             WizardCreateNewTemplate = true;
-            RefreshWizardInstalledFlagsInPlace();
+            RefreshWizardStoreTarget();
         }
     }
 
-    [RelayCommand]
-    private void SelectWizardCategory(WizardCategoryOption? option)
+    partial void OnWizardSelectedTemplateChanged(WizardTemplateOption? value) => RefreshWizardStoreTarget();
+
+    partial void OnWizardSelectedBaseImageChanged(WizardBaseImageOption? value) =>
+        WizardStore.CanOpenDesktop = CanStartManualInstall();
+
+    partial void OnIsAddAppWizardOpenChanged(bool value)
     {
-        if (option is null)
+        if (!value)
         {
-            return;
-        }
-
-        if (string.Equals(WizardSelectedCategoryKey, option.CategoryKey, StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        WizardSelectedCategoryKey = option.CategoryKey;
-        for (int i = 0; i < WizardCategories.Count; i++)
-        {
-            WizardCategories[i].IsSelected = string.Equals(
-                WizardCategories[i].CategoryKey,
-                WizardSelectedCategoryKey,
-                StringComparison.OrdinalIgnoreCase);
-        }
-
-        RebuildWizardStoreCards();
-        if (Avalonia.Application.Current is null)
-        {
-            _catalog.EnsureAllStoreIconsDownloaded(WizardSelectedCategoryKey);
-        }
-        else
-        {
-            string selectedCat = WizardSelectedCategoryKey;
-            Dispatcher.UIThread.Post(
-                () => _catalog.EnsureAllStoreIconsDownloaded(selectedCat),
-                DispatcherPriority.Background);
+            WizardStore.Close();
         }
     }
 
-    [RelayCommand]
-    private void ToggleWizardStoreCard(AddAppStoreCardViewModel? card)
-    {
-        if (card is null)
-        {
-            return;
-        }
-
-        if (_wizardSelectedWingetIds.Contains(card.WingetId))
-        {
-            _wizardSelectedWingetIds.Remove(card.WingetId);
-            card.IsSelected = false;
-        }
-        else
-        {
-            _wizardSelectedWingetIds.Add(card.WingetId);
-            card.IsSelected = true;
-        }
-
-        WizardSelectedCount = _wizardSelectedWingetIds.Count;
-        OnPropertyChanged(nameof(ShowWizardAppendToActiveHint));
-    }
-
-    partial void OnWizardStoreSearchChanged(string value)
-    {
-        if (IsAddAppWizardOpen || _wizardStoreCards.Count > 0)
-        {
-            RebuildWizardStoreCards();
-        }
-    }
-
-    partial void OnWizardSelectedTemplateChanged(WizardTemplateOption? value)
-    {
-        if (_wizardStoreCards.Count > 0)
-        {
-            RefreshWizardInstalledFlagsInPlace();
-        }
-    }
+    partial void OnWizardStepChanged(int value) => WizardStore.CloseDetail();
 
     partial void OnWizardNewTemplateNameChanged(string value) => OnPropertyChanged(nameof(CanWizardAdvanceFromStep1));
 
@@ -902,7 +706,7 @@ public sealed partial class AppsViewModel
             return;
         }
 
-        List<SoftwareCatalogEntry> picked = GetPickedCatalogEntries();
+        IReadOnlyList<StorePackage> picked = WizardStore.SelectedPackages;
         if (picked.Count == 0)
         {
             return;
@@ -917,7 +721,7 @@ public sealed partial class AppsViewModel
         bool requiresTemplateModification = !createNewTpl
             && !sourceWasAppendable
             && !string.IsNullOrWhiteSpace(sourceTemplateId)
-            && !AreAllPickedAlreadyInstalledOnSealedTemplate(sourceTemplateId, picked);
+            && !AreAllInstalledOnSealedTemplate(sourceTemplateId, picked);
 
         if (requiresTemplateModification && _lastState is not null)
         {
@@ -961,7 +765,7 @@ public sealed partial class AppsViewModel
     }
 
     private void AdvanceToWizardStep2(
-        List<SoftwareCatalogEntry> picked,
+        IReadOnlyList<StorePackage> picked,
         bool cloneTemplate,
         string? cloneTemplateName,
         bool? explicitCreateNewTemplate = null,
@@ -988,8 +792,7 @@ public sealed partial class AppsViewModel
 
         if (picked.Count > 0)
         {
-            WizardPreviewAppIcon = _catalog.TryGetLoadedStoreIcon(picked[0].IconKey);
-            WizardPreviewNeedsLightBackdrop = picked[0].NeedsLightBackdrop;
+            RefreshWizardPreviewIcon();
             WizardSelectedSummaryText = string.Join(", ", picked.Select(static p => p.DisplayName));
         }
 
@@ -998,11 +801,11 @@ public sealed partial class AppsViewModel
         WizardStep = 2;
     }
 
-    private static string BuildDefaultCloneTemplateName(string sourceTemplateName, List<SoftwareCatalogEntry> picked)
+    private static string BuildDefaultCloneTemplateName(string sourceTemplateName, IReadOnlyList<StorePackage> picked)
     {
         string suffix = picked.Count > 0 ? picked[0].DisplayName : string.Empty;
         string candidate = string.IsNullOrWhiteSpace(suffix)
-            ? sourceTemplateName
+            ? SandvisorLocalizer.Format("Templates.CloneNameFormat", sourceTemplateName)
             : $"{sourceTemplateName} ({suffix})";
         return candidate.Length > ResourceNameValidator.MaxLength
             ? candidate[..ResourceNameValidator.MaxLength].TrimEnd()
@@ -1035,7 +838,7 @@ public sealed partial class AppsViewModel
         if (WizardTemplateOptions.Count == 0 && !WizardCreateNewTemplate)
         {
             WizardCreateNewTemplate = true;
-            RefreshWizardInstalledFlagsInPlace();
+            RefreshWizardStoreTarget();
         }
     }
 
@@ -1081,7 +884,7 @@ public sealed partial class AppsViewModel
             return;
         }
 
-        List<SoftwareCatalogEntry> picked = GetPickedCatalogEntries();
+        IReadOnlyList<StorePackage> picked = WizardStore.SelectedPackages;
         if (picked.Count == 0)
         {
             return;
@@ -1113,7 +916,7 @@ public sealed partial class AppsViewModel
         bool alreadyInstalled = !createNewTpl
             && !sourceWasAppendable
             && !string.IsNullOrWhiteSpace(sourceTemplateId)
-            && AreAllPickedAlreadyInstalledOnSealedTemplate(sourceTemplateId, picked);
+            && AreAllInstalledOnSealedTemplate(sourceTemplateId, picked);
         bool appendToActive = !createNewTpl
             && !alreadyInstalled
             && sourceWasAppendable
@@ -1344,6 +1147,7 @@ public sealed partial class AppsViewModel
         // Standard path: New install / clone / new template.
         _step2PinnedTargetCaptured = false;
         WizardInstallError = null;
+        WizardCompletedNote = null;
         IsWizardInstallCompleted = false;
         IsWizardInstallInFlight = true;
         WizardStep = 3;
@@ -1397,16 +1201,7 @@ public sealed partial class AppsViewModel
                     throw new InvalidOperationException(Loc.Instance.CommonError);
                 }
 
-                IpcResponse createResp = await _backend.SendAsync(
-                    new IpcRequest(
-                        Guid.NewGuid().ToString("N"),
-                        IpcCommands.CreateTemplate,
-                        CreateTemplate: new CreateTemplateRequest(
-                            Name: newTemplateName,
-                            Description: string.Empty,
-                            BaseImageId: selectedBaseImageId)),
-                    ct);
-
+                IpcResponse createResp = await SendCreateTemplateAsync(newTemplateName, selectedBaseImageId, ct);
                 if (!createResp.Success)
                 {
                     throw new InvalidOperationException(createResp.ErrorMessage ?? Loc.Instance.CommonError);
@@ -1424,13 +1219,7 @@ public sealed partial class AppsViewModel
             }
             else if (needsClone && !string.IsNullOrWhiteSpace(resolvedTemplateId))
             {
-                IpcResponse cloneResp = await _backend.SendAsync(
-                    new IpcRequest(
-                        Guid.NewGuid().ToString("N"),
-                        IpcCommands.CloneTemplate,
-                        TemplateId: resolvedTemplateId,
-                        Name: effectiveCloneName),
-                    ct);
+                IpcResponse cloneResp = await SendCloneTemplateAsync(resolvedTemplateId, effectiveCloneName, ct);
                 if (!cloneResp.Success || cloneResp.Template is null)
                 {
                     throw new InvalidOperationException(cloneResp.ErrorMessage ?? Loc.Instance.CommonError);
@@ -1544,9 +1333,11 @@ public sealed partial class AppsViewModel
                 IsWizardInstallCompleted = true;
             }
 
-            if ((!IsAddAppWizardOpen || WizardStep != 3) && !string.IsNullOrWhiteSpace(_wizardCompletedFirstAppName))
+            if (!IsAddAppWizardOpen || WizardStep != 3)
             {
-                _ui.ShowInfoToast(Loc.Instance.AppsWizardProgressDoneTitle, _wizardCompletedFirstAppName);
+                _ui.ShowInfoToast(
+                    Loc.Instance.AppsWizardProgressDoneTitle,
+                    _wizardCompletedFirstAppName ?? WizardCompletedNote ?? string.Empty);
             }
         }
         catch (OperationCanceledException)
@@ -1607,6 +1398,7 @@ public sealed partial class AppsViewModel
     private async Task MonitorExistingSoftwareJobAsync(string templateId)
     {
         WizardInstallError = null;
+        WizardCompletedNote = null;
         IsWizardInstallCompleted = false;
         IsWizardInstallInFlight = true;
         WizardStep = 3;
@@ -1647,9 +1439,11 @@ public sealed partial class AppsViewModel
                 IsWizardInstallCompleted = true;
             }
 
-            if ((!IsAddAppWizardOpen || WizardStep != 3) && !string.IsNullOrWhiteSpace(_wizardCompletedFirstAppName))
+            if (!IsAddAppWizardOpen || WizardStep != 3)
             {
-                _ui.ShowInfoToast(Loc.Instance.AppsWizardProgressDoneTitle, _wizardCompletedFirstAppName);
+                _ui.ShowInfoToast(
+                    Loc.Instance.AppsWizardProgressDoneTitle,
+                    _wizardCompletedFirstAppName ?? WizardCompletedNote ?? string.Empty);
             }
         }
         catch (OperationCanceledException)
@@ -1703,25 +1497,39 @@ public sealed partial class AppsViewModel
         List<PendingWizardAppRegistration> registrations,
         CancellationToken ct)
     {
+        _wizardCompletedFirstAppId = null;
+        _wizardCompletedFirstAppName = null;
+        List<string> namesWithoutTile = [];
         for (int i = 0; i < registrations.Count; i++)
         {
             PendingWizardAppRegistration reg = registrations[i];
-            SoftwareCatalogEntry p = reg.Entry;
+            StorePackage p = reg.Package;
             string appKey = GuestAppLaunchTargetValidator.ResolveCanonicalAppKey(p.WingetId, p.DisplayName);
 
             SandboxAppEntry? existingUserApp = _lastState?.Apps?.FirstOrDefault(
                 a => string.Equals(a.TemplateId, targetTemplateId, StringComparison.OrdinalIgnoreCase)
                     && string.Equals(a.AppKey, appKey, StringComparison.OrdinalIgnoreCase));
 
-            TemplateSoftwareEntry? invMatch = _lastState is not null
-                && _lastState.Templates.FirstOrDefault(t => string.Equals(t.Id, targetTemplateId, StringComparison.OrdinalIgnoreCase)) is { } tplRec
+            TemplateSoftwareEntry? invMatch = FindTemplate(targetTemplateId) is { } tplRec
                 ? FindInventoryMatch(tplRec, p.WingetId, appKey, p.DisplayName)
                 : null;
+
+            // A package picked by its typed ID has no name of its own until it is installed.
+            string displayName = invMatch is not null && string.Equals(p.DisplayName, p.WingetId, StringComparison.OrdinalIgnoreCase)
+                ? invMatch.DisplayName
+                : p.DisplayName;
+
+            if (existingUserApp is null && invMatch is not null && !ShouldExposeInAppsLauncher(invMatch))
+            {
+                // A command-line tool has nothing to open from the Apps page.
+                namesWithoutTile.Add(displayName);
+                continue;
+            }
 
             var appEntry = new SandboxAppEntry(
                 Id: existingUserApp?.Id ?? string.Empty,
                 OwnerSid: string.Empty,
-                DisplayName: p.DisplayName,
+                DisplayName: displayName,
                 TemplateId: targetTemplateId,
                 AppKey: appKey,
                 WingetId: p.WingetId,
@@ -1743,28 +1551,73 @@ public sealed partial class AppsViewModel
 
             string persistedAppId = saveResp.AppEntry.Id;
 
-            if (reg.CreateDesktopShortcut || reg.CreateStartMenuShortcut)
-            {
-                Bitmap? iconBmp = _catalog.TryGetLoadedStoreIcon(p.IconKey) ?? _catalog.TryGetStoreIcon(p.IconKey);
-                _ = _shortcutService.ApplyShortcuts(
-                    persistedAppId,
-                    p.DisplayName,
-                    iconBmp,
-                    reg.CreateDesktopShortcut,
-                    reg.CreateStartMenuShortcut);
-            }
+            await CreateAppShortcutsAsync(
+                saveResp.AppEntry,
+                invMatch,
+                p.IconKey,
+                reg.CreateDesktopShortcut,
+                reg.CreateStartMenuShortcut,
+                ct);
 
-            if (i == 0)
+            if (_wizardCompletedFirstAppId is null)
             {
                 _wizardCompletedFirstAppId = persistedAppId;
-                _wizardCompletedFirstAppName = p.DisplayName;
+                _wizardCompletedFirstAppName = displayName;
             }
         }
+
+        WizardCompletedNote = namesWithoutTile.Count == 0
+            ? null
+            : Loc.FormatApp("Apps.WizardNoTileFormat", string.Join(", ", namesWithoutTile));
+        OnPropertyChanged(nameof(ShowWizardLaunchNowButton));
+        OnPropertyChanged(nameof(WizardLaunchNowLabel));
+    }
+
+    private async Task CreateAppShortcutsAsync(
+        SandboxAppEntry app,
+        TemplateSoftwareEntry? inventoryEntry,
+        string? storeIconKey,
+        bool createDesktopShortcut,
+        bool createStartMenuShortcut,
+        CancellationToken ct)
+    {
+        if (!createDesktopShortcut && !createStartMenuShortcut)
+        {
+            return;
+        }
+
+        Bitmap? icon = _catalog.TryGetStoreIcon(storeIconKey)
+            ?? await WaitForTemplateIconAsync(app.TemplateId, inventoryEntry, ct);
+        _ = _shortcutService.ApplyShortcuts(app.Id, app.DisplayName, icon, createDesktopShortcut, createStartMenuShortcut);
+    }
+
+    /// <summary>
+    /// Icons of software from outside the curated catalog come from the template and can arrive a moment after the
+    /// install ends. A shortcut keeps the icon it is created with, so it is worth the short wait.
+    /// </summary>
+    private async Task<Bitmap?> WaitForTemplateIconAsync(string templateId, TemplateSoftwareEntry? entry, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(entry?.IconKey))
+        {
+            return null;
+        }
+
+        for (int attempt = 0; attempt < 10; attempt++)
+        {
+            if (_catalog.TryGetTemplateEntryIcon(templateId, entry, out _) is { } icon)
+            {
+                return icon;
+            }
+
+            await Task.Delay(200, ct);
+        }
+
+        return null;
     }
 
     private List<TemplateSoftwareOperationRequest> BuildMissingInstallOperations(
         string targetTemplateId,
-        List<SoftwareCatalogEntry> picked,
+        IReadOnlyList<StorePackage> picked,
         bool includeQueuedActiveJob,
         string? fallbackSourceTemplateId = null)
     {
@@ -1787,36 +1640,18 @@ public sealed partial class AppsViewModel
             }
         }
 
-        if (includeQueuedActiveJob
-            && _activeTemplateSoftwareJob is { IsRunning: true, Items.Count: > 0 } job
-            && string.Equals(job.TemplateId, targetTemplateId, StringComparison.OrdinalIgnoreCase))
+        if (includeQueuedActiveJob)
         {
-            for (int j = 0; j < job.Items.Count; j++)
-            {
-                TemplateSoftwareJobItemState item = job.Items[j];
-                if (item.Kind == TemplateSoftwareOperationKind.Install
-                    && item.Status is not TemplateSoftwareJobItemStatus.Failed and not TemplateSoftwareJobItemStatus.Canceled)
-                {
-                    existingWingetIds.Add(item.WingetId);
-                }
-            }
+            existingWingetIds.UnionWith(CollectQueuedPackageIds(targetTemplateId));
         }
 
         List<TemplateSoftwareOperationRequest> ops = [];
         for (int i = 0; i < picked.Count; i++)
         {
-            SoftwareCatalogEntry p = picked[i];
-            if (existingWingetIds.Contains(p.WingetId))
+            if (!existingWingetIds.Contains(picked[i].WingetId))
             {
-                continue;
+                ops.Add(picked[i].ToOperation(TemplateSoftwareOperationKind.Install));
             }
-
-            ops.Add(new TemplateSoftwareOperationRequest(
-                WingetId: p.WingetId,
-                DisplayName: p.DisplayName,
-                Kind: TemplateSoftwareOperationKind.Install,
-                IconKey: p.IconKey,
-                Category: p.Category));
         }
 
         return ops;
@@ -1824,7 +1659,7 @@ public sealed partial class AppsViewModel
 
     private void RegisterPendingAppConfigs(
         string bucketKey,
-        List<SoftwareCatalogEntry> picked,
+        IReadOnlyList<StorePackage> picked,
         string templateName,
         AppLaunchModePreference launchMode,
         NetworkProfileConfig? network,
@@ -1840,11 +1675,11 @@ public sealed partial class AppsViewModel
 
         for (int i = 0; i < picked.Count; i++)
         {
-            SoftwareCatalogEntry entry = picked[i];
+            StorePackage package = picked[i];
             int existingIdx = bucket.FindIndex(
-                r => string.Equals(r.Entry.WingetId, entry.WingetId, StringComparison.OrdinalIgnoreCase));
+                r => string.Equals(r.Package.WingetId, package.WingetId, StringComparison.OrdinalIgnoreCase));
             var reg = new PendingWizardAppRegistration(
-                entry,
+                package,
                 templateName,
                 launchMode,
                 network,
@@ -1878,7 +1713,7 @@ public sealed partial class AppsViewModel
 
         for (int i = 0; i < source.Count; i++)
         {
-            int idx = dest.FindIndex(r => string.Equals(r.Entry.WingetId, source[i].Entry.WingetId, StringComparison.OrdinalIgnoreCase));
+            int idx = dest.FindIndex(r => string.Equals(r.Package.WingetId, source[i].Package.WingetId, StringComparison.OrdinalIgnoreCase));
             if (idx >= 0)
             {
                 dest[idx] = source[i];
@@ -1913,7 +1748,7 @@ public sealed partial class AppsViewModel
         {
             for (int i = 0; i < list.Count; i++)
             {
-                names.Add(list[i].Entry.DisplayName);
+                names.Add(list[i].Package.DisplayName);
             }
         }
 
@@ -1992,12 +1827,12 @@ public sealed partial class AppsViewModel
             {
                 PendingWizardAppRegistration reg = regs[i];
                 if (!string.IsNullOrEmpty(bucketTemplateId)
-                    && seenInstallingWingetKeys.Contains($"{bucketTemplateId}|{reg.Entry.WingetId}"))
+                    && seenInstallingWingetKeys.Contains($"{bucketTemplateId}|{reg.Package.WingetId}"))
                 {
                     continue;
                 }
 
-                string appKey = GuestAppLaunchTargetValidator.ResolveCanonicalAppKey(reg.Entry.WingetId, reg.Entry.DisplayName);
+                string appKey = GuestAppLaunchTargetValidator.ResolveCanonicalAppKey(reg.Package.WingetId, reg.Package.DisplayName);
                 if (!string.IsNullOrEmpty(bucketTemplateId)
                     && emittedCompositeKeys.Contains(BuildTemplateAppCompositeKey(bucketTemplateId, appKey)))
                 {
@@ -2012,13 +1847,13 @@ public sealed partial class AppsViewModel
 
                 desired.Add((
                     tileId,
-                    reg.Entry.DisplayName,
+                    reg.Package.DisplayName,
                     bucketTemplateId,
                     reg.TemplateName,
                     appKey,
-                    reg.Entry.WingetId,
-                    reg.Entry.IconKey,
-                    reg.Entry.NeedsLightBackdrop,
+                    reg.Package.WingetId,
+                    reg.Package.IconKey,
+                    reg.Package.NeedsLightBackdrop,
                     null,
                     false,
                     reg.LaunchMode,
@@ -2140,10 +1975,6 @@ public sealed partial class AppsViewModel
                     if (phaseChanged)
                     {
                         RefreshWizardTemplatesFromState(_lastState);
-                        if (IsAddAppWizardOpen && WizardStep == 1)
-                        {
-                            RefreshWizardInstalledFlagsInPlace();
-                        }
                     }
                 }
 
@@ -2192,159 +2023,12 @@ public sealed partial class AppsViewModel
         }
     }
 
-    private (HashSet<string> Installed, HashSet<string> Queued) CollectSelectedTemplatePackageSets()
-    {
-        var installed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var queued = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (WizardCreateNewTemplate || WizardSelectedTemplate is null)
-        {
-            return (installed, queued);
-        }
-
-        string selectedTplId = WizardSelectedTemplate.TemplateId;
-        if (_lastState is not null)
-        {
-            SoftwareTemplateRecord? tpl = _lastState.Templates.FirstOrDefault(
-                t => string.Equals(t.Id, selectedTplId, StringComparison.OrdinalIgnoreCase));
-            if (tpl?.SoftwareInventory is { Count: > 0 } inv)
-            {
-                for (int i = 0; i < inv.Count; i++)
-                {
-                    if (!string.IsNullOrWhiteSpace(inv[i].WingetId))
-                    {
-                        installed.Add(inv[i].WingetId!);
-                    }
-                }
-            }
-        }
-
-        if (_activeTemplateSoftwareJob is { IsRunning: true, Items.Count: > 0 } job
-            && string.Equals(job.TemplateId, selectedTplId, StringComparison.OrdinalIgnoreCase))
-        {
-            for (int i = 0; i < job.Items.Count; i++)
-            {
-                TemplateSoftwareJobItemState item = job.Items[i];
-                if (item.Kind == TemplateSoftwareOperationKind.Install
-                    && item.Status is not TemplateSoftwareJobItemStatus.Failed and not TemplateSoftwareJobItemStatus.Canceled)
-                {
-                    queued.Add(item.WingetId);
-                }
-            }
-        }
-
-        return (installed, queued);
-    }
-
-    /// <summary>
-    /// O(N) in-place update when toggling Existing/New template or switching templates — zero ListBox visual-tree rebuild!
-    /// </summary>
-    private void RefreshWizardInstalledFlagsInPlace()
-    {
-        (HashSet<string> installed, HashSet<string> queued) = CollectSelectedTemplatePackageSets();
-        for (int i = 0; i < _wizardStoreCards.Count; i++)
-        {
-            AddAppStoreCardViewModel card = _wizardStoreCards[i];
-            card.IsAlreadyInstalled = installed.Contains(card.WingetId);
-            card.IsQueuedInActiveJob = queued.Contains(card.WingetId);
-        }
-
-        OnPropertyChanged(nameof(ShowWizardAppendToActiveHint));
-        OnPropertyChanged(nameof(WizardStep1FooterHint));
-        OnPropertyChanged(nameof(WizardStep2PrimaryLabel));
-    }
-
-    private void RebuildWizardStoreCards()
-    {
-        SoftwareCatalogManifest manifest = _catalog.CurrentManifest;
-        string lang = SandvisorLocalizer.EffectiveLanguage;
-        string q = WizardStoreSearch?.Trim() ?? string.Empty;
-        string cat = WizardSelectedCategoryKey;
-        (HashSet<string> installed, HashSet<string> queued) = CollectSelectedTemplatePackageSets();
-
-        _wizardStoreCards.Clear();
-        for (int i = 0; i < manifest.Entries.Count; i++)
-        {
-            SoftwareCatalogEntry e = manifest.Entries[i];
-            if (!string.Equals(cat, "all", StringComparison.OrdinalIgnoreCase)
-                && !string.Equals(e.Category, cat, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            string summary = e.Summary?.Resolve(lang) ?? string.Empty;
-            if (q.Length > 0
-                && !e.DisplayName.Contains(q, StringComparison.OrdinalIgnoreCase)
-                && !e.WingetId.Contains(q, StringComparison.OrdinalIgnoreCase)
-                && !summary.Contains(q, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            // Strictly O(1) in-memory bitmap lookup — zero synchronous disk I/O or PNG decoding on UI thread!
-            var card = new AddAppStoreCardViewModel(
-                e.WingetId,
-                e.DisplayName,
-                e.Category,
-                summary,
-                e.IconKey,
-                e.NeedsLightBackdrop,
-                installed.Contains(e.WingetId),
-                queued.Contains(e.WingetId),
-                _wizardSelectedWingetIds.Contains(e.WingetId))
-            {
-                IconBitmap = _catalog.TryGetLoadedStoreIcon(e.IconKey),
-            };
-            _wizardStoreCards.Add(card);
-        }
-
-        // Pack into 2-column virtualized pair rows for VirtualizingStackPanel (renders only ~8 visible rows instead of 250+ cards).
-        WizardStoreRows.Clear();
-        for (int i = 0; i < _wizardStoreCards.Count; i += 2)
-        {
-            AddAppStoreCardViewModel left = _wizardStoreCards[i];
-            AddAppStoreCardViewModel? right = i + 1 < _wizardStoreCards.Count ? _wizardStoreCards[i + 1] : null;
-            WizardStoreRows.Add(new WizardStorePairRow(left, right));
-        }
-
-        _lastBuiltWizardCategory = cat;
-        _lastBuiltWizardSearch = q;
-        _lastBuiltWizardLanguage = lang;
-        _lastBuiltManifestCount = manifest.Entries.Count;
-
-        OnPropertyChanged(nameof(ShowWizardAppendToActiveHint));
-        OnPropertyChanged(nameof(WizardStep1FooterHint));
-        OnPropertyChanged(nameof(WizardStep2PrimaryLabel));
-    }
-
-    private void RefreshWizardIcons()
-    {
-        for (int i = 0; i < _wizardStoreCards.Count; i++)
-        {
-            AddAppStoreCardViewModel card = _wizardStoreCards[i];
-            if (card.IconBitmap is null && !string.IsNullOrWhiteSpace(card.IconKey))
-            {
-                card.IconBitmap = _catalog.TryGetLoadedStoreIcon(card.IconKey);
-            }
-        }
-
-        List<SoftwareCatalogEntry> picked = GetPickedCatalogEntries();
-        if (picked.Count > 0 && WizardPreviewAppIcon is null)
-        {
-            WizardPreviewAppIcon = _catalog.TryGetLoadedStoreIcon(picked[0].IconKey);
-        }
-    }
-
     private void RefreshWizardLocalizedText()
     {
-        RebuildWizardCategories();
+        WizardStore.RefreshLocalizedText();
         if (_lastState is not null)
         {
             RefreshWizardTemplatesFromState(_lastState, forceRefresh: true);
-        }
-
-        if (WizardStoreRows.Count > 0)
-        {
-            RebuildWizardStoreCards();
         }
 
         for (int i = 0; i < WizardProgressSteps.Count; i++)
@@ -2354,98 +2038,10 @@ public sealed partial class AppsViewModel
 
         TemplateBlockingDialog.RefreshLocalizedText();
 
-        OnPropertyChanged(nameof(WizardSelectedCountText));
         OnPropertyChanged(nameof(WizardStep1FooterHint));
         OnPropertyChanged(nameof(WizardStep2PrimaryLabel));
         OnPropertyChanged(nameof(WizardStep2TargetSummaryText));
         OnPropertyChanged(nameof(WizardLaunchNowLabel));
         OnPropertyChanged(nameof(WizardExistingTemplateDisabledTooltip));
-    }
-
-    private List<SoftwareCatalogEntry> GetPickedCatalogEntries()
-    {
-        SoftwareCatalogManifest manifest = _catalog.CurrentManifest;
-        List<SoftwareCatalogEntry> picked = [];
-        for (int i = 0; i < manifest.Entries.Count; i++)
-        {
-            if (_wizardSelectedWingetIds.Contains(manifest.Entries[i].WingetId))
-            {
-                picked.Add(manifest.Entries[i]);
-            }
-        }
-
-        return picked;
-    }
-
-    private bool AreAllWizardSelectionsAlreadyInstalled()
-    {
-        if (WizardCreateNewTemplate
-            || WizardSelectedTemplate is null
-            || WizardSelectedTemplate.IsInstallingAppendable
-            || _wizardSelectedWingetIds.Count == 0
-            || _lastState is null)
-        {
-            return false;
-        }
-
-        SoftwareTemplateRecord? tpl = _lastState.Templates.FirstOrDefault(
-            t => string.Equals(t.Id, WizardSelectedTemplate.TemplateId, StringComparison.OrdinalIgnoreCase));
-        if (tpl is not { IsSealedReadOnly: true, SoftwareInventory.Count: > 0 })
-        {
-            return false;
-        }
-
-        var installed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < tpl.SoftwareInventory.Count; i++)
-        {
-            if (!string.IsNullOrWhiteSpace(tpl.SoftwareInventory[i].WingetId))
-            {
-                installed.Add(tpl.SoftwareInventory[i].WingetId!);
-            }
-        }
-
-        foreach (string id in _wizardSelectedWingetIds)
-        {
-            if (!installed.Contains(id))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private bool AreAllPickedAlreadyInstalledOnSealedTemplate(string templateId, List<SoftwareCatalogEntry> picked)
-    {
-        if (_lastState is null || picked.Count == 0)
-        {
-            return false;
-        }
-
-        SoftwareTemplateRecord? tpl = _lastState.Templates.FirstOrDefault(
-            t => string.Equals(t.Id, templateId, StringComparison.OrdinalIgnoreCase));
-        if (tpl is not { IsSealedReadOnly: true, SoftwareInventory.Count: > 0 })
-        {
-            return false;
-        }
-
-        var installed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < tpl.SoftwareInventory.Count; i++)
-        {
-            if (!string.IsNullOrWhiteSpace(tpl.SoftwareInventory[i].WingetId))
-            {
-                installed.Add(tpl.SoftwareInventory[i].WingetId!);
-            }
-        }
-
-        for (int i = 0; i < picked.Count; i++)
-        {
-            if (!installed.Contains(picked[i].WingetId))
-            {
-                return false;
-            }
-        }
-
-        return true;
     }
 }

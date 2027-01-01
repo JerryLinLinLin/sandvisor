@@ -1,0 +1,202 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.ManualInstallDialog"
+             x:DataType="vm:AppsViewModel">
+
+  <Border x:Name="ManualInstallCard"
+          Classes="ModalCard"
+          Focusable="True"
+          HorizontalAlignment="Stretch"
+          MaxWidth="460"
+          VerticalAlignment="Center"
+          CornerRadius="12"
+          Background="{DynamicResource MainBgBrush}"
+          BorderBrush="{DynamicResource PopBorderBrush}"
+          BorderThickness="1"
+          BoxShadow="0 16 40 -8 #380F172A"
+          ClipToBounds="True">
+    <Grid RowDefinitions="Auto,*,Auto">
+
+      <Border Grid.Row="0"
+              Padding="20,13,14,13"
+              CornerRadius="11,11,0,0"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10" VerticalAlignment="Center">
+          <TextBlock Grid.Column="0"
+                     Text="{Binding SoftwareStoreManualInstallAction, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="14.5"
+                     FontWeight="SemiBold"
+                     TextTrimming="CharacterEllipsis"
+                     VerticalAlignment="Center" />
+          <Button Grid.Column="1"
+                  Classes="IconBtn"
+                  VerticalAlignment="Center"
+                  Command="{Binding CloseManualInstallDialogCommand}"
+                  ToolTip.Tip="{Binding CommonClose, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Close" IconSize="15" />
+          </Button>
+        </Grid>
+      </Border>
+
+      <ScrollViewer Grid.Row="1"
+                    HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="20,16" Spacing="16">
+          <Border CornerRadius="8"
+                  Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  Padding="12,9">
+            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+              <controls:SvgIcon Grid.Column="0"
+                                Kind="Layers"
+                                IconSize="15"
+                                Foreground="{DynamicResource InkSecondaryBrush}"
+                                VerticalAlignment="Center" />
+              <StackPanel Grid.Column="1" Spacing="2">
+                <TextBlock x:Name="ManualTemplateNameText"
+                           Text="{Binding ManualTemplateName}"
+                           FontSize="13"
+                           FontWeight="SemiBold"
+                           TextTrimming="CharacterEllipsis" />
+                <TextBlock x:Name="ManualTargetText"
+                           Text="{Binding ManualTargetText}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextTrimming="CharacterEllipsis" />
+              </StackPanel>
+            </Grid>
+          </Border>
+
+          <StackPanel x:Name="ManualStepsPanel"
+                      Spacing="10"
+                      IsVisible="{Binding !IsManualPreparing}">
+            <Grid ColumnDefinitions="18,*">
+              <TextBlock Grid.Column="0"
+                         Text="1"
+                         FontSize="13"
+                         FontWeight="SemiBold"
+                         Foreground="{DynamicResource InkMutedBrush}" />
+              <StackPanel Grid.Column="1" Spacing="2">
+                <TextBlock Text="{Binding AppsManualStepRun, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="13"
+                           TextWrapping="Wrap" />
+                <TextBlock Text="{Binding AppsManualStepRunPortable, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextWrapping="Wrap" />
+              </StackPanel>
+            </Grid>
+            <Grid ColumnDefinitions="18,*">
+              <TextBlock Grid.Column="0"
+                         Text="2"
+                         FontSize="13"
+                         FontWeight="SemiBold"
+                         Foreground="{DynamicResource InkMutedBrush}" />
+              <TextBlock Grid.Column="1"
+                         Text="{Binding AppsManualStepLock, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="13"
+                         TextWrapping="Wrap" />
+            </Grid>
+            <Grid ColumnDefinitions="18,*">
+              <TextBlock Grid.Column="0"
+                         Text="3"
+                         FontSize="13"
+                         FontWeight="SemiBold"
+                         Foreground="{DynamicResource InkMutedBrush}" />
+              <TextBlock Grid.Column="1"
+                         Text="{Binding AppsManualStepPick, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="13"
+                         TextWrapping="Wrap" />
+            </Grid>
+          </StackPanel>
+
+          <StackPanel Spacing="6" IsVisible="{Binding ShowManualNotes}">
+            <Grid x:Name="ManualAppsPausedNote"
+                  ColumnDefinitions="Auto,*"
+                  ColumnSpacing="8"
+                  IsVisible="{Binding ShowManualAppsPausedNote}">
+              <controls:SvgIcon Grid.Column="0"
+                                Kind="Info"
+                                IconSize="13.5"
+                                Foreground="{DynamicResource InkSecondaryBrush}"
+                                VerticalAlignment="Top"
+                                Margin="0,2,0,0" />
+              <TextBlock Grid.Column="1"
+                         Text="{Binding AppsManualAppsPausedNote, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         TextWrapping="Wrap" />
+            </Grid>
+            <Grid x:Name="ManualSelectionNote"
+                  ColumnDefinitions="Auto,*"
+                  ColumnSpacing="8"
+                  IsVisible="{Binding HasManualSelectionNote}">
+              <controls:SvgIcon Grid.Column="0"
+                                Kind="Info"
+                                IconSize="13.5"
+                                Foreground="{DynamicResource InkSecondaryBrush}"
+                                VerticalAlignment="Top"
+                                Margin="0,2,0,0" />
+              <TextBlock Grid.Column="1"
+                         Text="{Binding ManualSelectionNote}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         TextWrapping="Wrap" />
+            </Grid>
+          </StackPanel>
+
+          <StackPanel x:Name="ManualPreparingPanel"
+                      Orientation="Horizontal"
+                      Spacing="9"
+                      IsVisible="{Binding IsManualPreparing}">
+            <Panel Width="13" Height="13" VerticalAlignment="Center">
+              <Ellipse Width="13"
+                       Height="13"
+                       Stroke="{DynamicResource LineStrongBrush}"
+                       StrokeThickness="1.7" />
+              <Arc Classes="OnboardingSpinner"
+                   Width="13"
+                   Height="13"
+                   StartAngle="0"
+                   SweepAngle="105"
+                   Stroke="{DynamicResource AccentTextBrush}"
+                   StrokeThickness="1.7"
+                   StrokeLineCap="Round" />
+            </Panel>
+            <TextBlock Text="{Binding ManualPreparingText}" FontSize="13" VerticalAlignment="Center" />
+          </StackPanel>
+        </StackPanel>
+      </ScrollViewer>
+
+      <Border Grid.Row="2"
+              Padding="20,12"
+              CornerRadius="0,0,11,11"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,0">
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+          <Button x:Name="ManualCancelButton"
+                  Classes="BtnQuiet"
+                  Command="{Binding CancelManualInstallCommand}"
+                  Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+          <Button x:Name="ManualRunInBackgroundButton"
+                  Classes="BtnSecondary"
+                  IsVisible="{Binding IsManualPreparing}"
+                  Command="{Binding CloseManualInstallDialogCommand}"
+                  Content="{Binding AppsWizardRunInBackground, Source={x:Static loc:Loc.Instance}}" />
+          <Button x:Name="ManualOpenDesktopButton"
+                  Classes="BtnPrimary"
+                  IsVisible="{Binding !IsManualPreparing}"
+                  Command="{Binding ConfirmManualInstallCommand}"
+                  Content="{Binding LibraryTemplateOpenDesktopButton, Source={x:Static loc:Loc.Instance}}" />
+        </StackPanel>
+      </Border>
+    </Grid>
+  </Border>
+</UserControl>

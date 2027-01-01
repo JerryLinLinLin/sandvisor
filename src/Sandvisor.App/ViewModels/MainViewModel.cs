@@ -188,6 +188,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             AttachRailForLaunchedSandboxAsync,
             OpenCustomNetworkDialogAsync,
             uiCallbacks,
+            new AppTemplateActions(
+                Library.GetEditorState,
+                OpenTemplateEditorDesktopAsync,
+                (templateId, name) => Library.SealTemplateByIdAsync(templateId, name)),
             templateId => OpenTemplateSoftwareModal(templateId, preferInventoryTab: false));
         Apps.PropertyChanged += OnAppsViewModelActivityChanged;
         TemplateSoftwareModal = new TemplateSoftwareModalViewModel(
@@ -203,7 +207,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             templateId => OpenTemplateSoftwareModal(templateId, preferInventoryTab: false),
             templateId => Library.StartMaintenanceByIdAsync(templateId),
             CloseTemplateEditPathModal);
-        Library.AttachSoftwareStoreHooks(SoftwareCatalog, (id, preferInv) => OpenTemplateEditEntry(id, preferInv));
+        Library.AttachSoftwareStoreHooks(
+            SoftwareCatalog,
+            (id, preferInv) => OpenTemplateEditEntry(id, preferInv),
+            OpenTemplateEditorDesktopAsync);
 
         Func<AgentSkillEnvironment> resolvedSkillEnvFactory = agentSkillEnvironmentFactory
             ?? (static () => AgentSkillEnvironment.CreateDefault(SettingsViewModel.ResolveCurrentVersionNumber()));
@@ -339,6 +346,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public partial bool IsTemplateEditPathModalOpen { get; set; }
 
     private TemplateSoftwareJobState? _lastTemplateSoftwareJob;
+    private IReadOnlyList<string> _lastEditingTemplateIds = [];
 
     public ActivityViewModel Activity { get; }
 
@@ -1098,6 +1106,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         IsTemplateEditPathModalOpen = true;
     }
 
+    private async Task OpenTemplateEditorDesktopAsync(string templateId)
+    {
+        if (Library.GetEditorState(templateId) == TemplateEditorState.DesktopOpen
+            && await _railController.FocusSandboxWindowsAsync($"maint-{templateId}"))
+        {
+            return;
+        }
+
+        await Library.StartMaintenanceByIdAsync(templateId);
+    }
+
     public void CloseTemplateEditPathModal()
     {
         IsTemplateEditPathModalOpen = false;
@@ -1171,6 +1190,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         (dependentSandboxCount, isMaintenanceOpen) = TemplateSoftwareModalViewModel.ResolveTemplateRuntimeUsage(
             _lastState,
             _lastRunning,
+            _lastEditingTemplateIds,
             template.Id);
         isEditorDesktopOpen = isMaintenanceOpen && _railController.GetTrackedWindowCount($"maint-{template.Id}") > 0;
         return true;
@@ -1351,9 +1371,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
 
             Sandboxes.UpdateFromState(state, _lastRunning, _lastHostGpus);
+            Library.UpdateFromState(state, _lastRunning, _railController.GetTrackedWindowCount, _lastEditingTemplateIds);
             Apps.UpdateFromState(state, _lastRunning, _lastHostGpus, IsHostEnvironmentReady);
             Inspector.UpdateSandboxes(state, _lastRunning);
-            Library.UpdateFromState(state, _lastRunning, _railController.GetTrackedWindowCount);
             ApplyHomeSettingsFromStateCore(state.Settings, markInitialized: false);
         }
 
@@ -1423,6 +1443,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
 
         _lastRunning = response.RunningSandboxes ?? [];
+        _lastEditingTemplateIds = response.EditingTemplateIds ?? [];
         NotifyUnresponsiveGuestAgents(_lastRunning);
 
         var activeIds = new HashSet<string>(_lastRunning.Count, StringComparer.OrdinalIgnoreCase);
@@ -1458,9 +1479,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _lastHostGpus = response.HostGpus ?? [];
             HasHostGpus = _lastHostGpus.Count > 0;
             Sandboxes.UpdateFromState(state, _lastRunning, _lastHostGpus);
+
+            // The Apps page shows the same editor state as the Templates page, so the templates come first.
+            Library.UpdateFromState(state, _lastRunning, _railController.GetTrackedWindowCount, _lastEditingTemplateIds);
             Apps.UpdateFromState(state, _lastRunning, _lastHostGpus, IsHostEnvironmentReady, response.TemplateSoftwareJob);
             Inspector.UpdateSandboxes(state, _lastRunning);
-            Library.UpdateFromState(state, _lastRunning, _railController.GetTrackedWindowCount);
             Settings.UpdateFromState(state, IsServiceConnected, _lastHostGpus);
             SyncHomeSettingsFromState(state);
             bool debugEnabled = Settings.IsLogLevelDebug;
@@ -1542,6 +1565,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     TemplateSoftwareModal.SyncFromState(
                         state,
                         _lastRunning,
+                        _lastEditingTemplateIds,
                         response.TemplateSoftwareJob,
                         isEditorDesktopOpen: editorDesktopOpen);
                 }
@@ -1553,6 +1577,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     TemplateEditPathModal.SyncFromState(
                         state,
                         _lastRunning,
+                        _lastEditingTemplateIds,
                         response.TemplateSoftwareJob,
                         isEditorDesktopOpen: editorDesktopOpen);
                 }

@@ -82,7 +82,7 @@
         <img src="docs/images/feature-templates-light.png" alt="Sandvisor reusable software templates and snapshot management">
       </picture>
       <p><strong>Customizable Templates, Software Store &amp; Apps Launcher</strong></p>
-      <p>Import a Windows 11 ISO once to build reusable software templates sharing one base disk. Use the built-in Software Store to install and update apps via WinGet. Launch them with one click from the Apps page, or from Desktop and Start menu shortcuts that carry a Sandvisor mark. Each launch can use a temporary or persistent sandbox. You can save a snapshot or hibernate a sandbox at any time.</p>
+      <p>Import a Windows 11 ISO once to build reusable software templates sharing one base disk. Use the built-in Software Store to install and update apps via WinGet, or install any other app by hand in the template's desktop. Launch them with one click from the Apps page, or from Desktop and Start menu shortcuts that carry a Sandvisor mark. Each launch can use a temporary or persistent sandbox. You can save a snapshot or hibernate a sandbox at any time.</p>
     </td>
   </tr>
 </table>

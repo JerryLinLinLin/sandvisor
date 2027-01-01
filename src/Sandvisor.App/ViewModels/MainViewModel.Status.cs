@@ -539,6 +539,7 @@ public sealed partial class MainViewModel
                 || Library.IsTemplateBuilding
                 || Library.HasActiveSoftwareJob
                 || Apps.IsBackgroundAppInstallActive
+                || Apps.IsManualPreparing
                 || Onboarding.IsBuilding
                 || Onboarding.IsCreatingTemplate)
             {
@@ -570,6 +571,7 @@ public sealed partial class MainViewModel
         }
 
         if (e.PropertyName is nameof(AppsViewModel.IsBackgroundAppInstallActive)
+            or nameof(AppsViewModel.IsManualPreparing)
             or nameof(AppsViewModel.BackgroundAppInstallLabel))
         {
             OnChildActivityStatusChanged();
@@ -585,6 +587,7 @@ public sealed partial class MainViewModel
                 HomeSandboxes[i].BusyAction = Sandboxes.GetBusyAction(HomeSandboxes[i].SandboxId);
             }
 
+            Apps.RefreshTemplateEditorStates();
             NotifySidebarStatusChanged();
         });
     }

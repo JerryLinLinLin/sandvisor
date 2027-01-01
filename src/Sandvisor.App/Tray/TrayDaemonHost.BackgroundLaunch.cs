@@ -160,7 +160,9 @@ internal sealed partial class TrayDaemonHost
 
             SandboxAppEntry? app = state.Apps?.FirstOrDefault(
                 a => string.Equals(a.Id, normalizedAppId, StringComparison.OrdinalIgnoreCase));
-            if (app is null || app.IsHidden)
+            bool isTemplateUnlocked = app is not null && state.Templates.Any(
+                t => string.Equals(t.Id, app.TemplateId, StringComparison.OrdinalIgnoreCase) && !t.IsSealedReadOnly);
+            if (app is null || app.IsHidden || isTemplateUnlocked)
             {
                 OpenOrActivateUi([AppShortcutManifestStore.LaunchAppFlag, normalizedAppId], openSandboxId: null);
                 return;

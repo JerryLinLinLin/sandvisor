@@ -389,8 +389,19 @@
                       <controls:SvgIcon Kind="Edit" IconSize="15" />
                     </Button>
 
+                    <!-- An unlocked template cannot be cloned, so its slot leads back to the desktop instead -->
+                    <Button Grid.Column="2"
+                            Classes="IconBtn TemplateOpenDesktopBtn"
+                            IsVisible="{Binding ShowOpenDesktopButton}"
+                            Command="{Binding $parent[UserControl].((vm:LibraryViewModel)DataContext).OpenEditorDesktopCommand}"
+                            CommandParameter="{Binding}"
+                            ToolTip.Tip="{Binding OpenDesktopButtonText}">
+                      <controls:SvgIcon Kind="Monitor" IconSize="15" />
+                    </Button>
+
                     <Button Grid.Column="2"
                             Classes="IconBtn"
+                            IsVisible="{Binding !ShowOpenDesktopButton}"
                             IsEnabled="{Binding CanClone}"
                             Command="{Binding $parent[UserControl].((vm:LibraryViewModel)DataContext).CloneTemplateCommand}"
                             CommandParameter="{Binding}"

@@ -374,6 +374,7 @@
   "ServiceErr.SoftwareJobAlreadyRunning": "Software installation is already in progress on template '{0}'.",
   "ServiceErr.SoftwareJobNotFound": "No software installation job was found for this template.",
   "ServiceErr.SoftwareJobNotRunning": "The software installation job is no longer running.",
+  "ServiceErr.TemplateDiskCheckFailed": "Couldn't read the software on the disk of template \"{0}\": {1}",
   "ServiceErr.TemplateSoftwareJobBlockingAction": "Wait for the active software installation on template '{0}' to finish or cancel it first.",
   "SoftwareErr.DownloadFailed": "Download failed. Check your internet connection or proxy settings and try again.",
   "SoftwareErr.HashMismatch": "The publisher updated the installer package. Try again later or install in the editor desktop.",

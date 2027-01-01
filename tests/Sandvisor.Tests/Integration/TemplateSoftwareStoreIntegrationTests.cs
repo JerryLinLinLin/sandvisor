@@ -1007,6 +1007,7 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
             Entries:
             [
                 new TemplateSoftwareEntry("Git", "Git.Git", "2.48.1", "Git", "dev", TemplateSoftwareSource.Store, "git"),
+                new TemplateSoftwareEntry("7-Zip", "7zip.7zip", "24.09", "Igor Pavlov", "tools", TemplateSoftwareSource.Store, "7zip"),
                 new TemplateSoftwareEntry("Custom Tool", null, "1.0.0", "Acme", null, TemplateSoftwareSource.Manual, "guest-custom1", NeedsLightBackdrop: true),
                 new TemplateSoftwareEntry("Microsoft Teams", "Microsoft.Teams", "1.0.0.1", "Microsoft", "builtin", TemplateSoftwareSource.Store),
             ],
@@ -1037,6 +1038,12 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
             firstReady >= 0 && svcBounce > firstReady && secondPrime > svcBounce && secondReady > secondPrime && firstOp > secondReady,
             $"Expected EnsureWinGetReady -> Bounce -> PrimeSession -> EnsureWinGetReady -> Op, got: {string.Join(" -> ", driver.StepLog)}");
 
+        // The user picked 7-Zip in the store, so the disk check at locking must not offer it as a new app.
+        SandvisorStateDocument installedState = await configStore.GetStateAsync(ct);
+        IReadOnlyList<TemplateSoftwareEntry> installedInventory = installedState.Templates.Single(t => t.Id == template.Id).SoftwareInventory!;
+        Assert.False(installedInventory.Single(static entry => entry.WingetId == "7zip.7zip").IsNewlyFound);
+        Assert.Null(installedInventory.Single(static entry => entry.DisplayName == "Custom Tool").IsNewlyFound);
+
         // 5. CloneTemplate must copy SoftwareInventory (including builtin), legacy InstalledSoftware (excluding builtin),
         // SoftwareInventoryScannedAtUtc, AND icon cache!
         IpcResponse cloneResp = await orchestrator.HandleRequestAsync(
@@ -1046,8 +1053,8 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
         Assert.True(cloneResp.Success, cloneResp.ErrorMessage);
         Assert.NotNull(cloneResp.Template);
         Assert.NotNull(cloneResp.Template.SoftwareInventory);
-        Assert.Equal(3, cloneResp.Template.SoftwareInventory.Count);
-        Assert.Equal(2, cloneResp.Template.InstalledSoftware.Count);
+        Assert.Equal(4, cloneResp.Template.SoftwareInventory.Count);
+        Assert.Equal(3, cloneResp.Template.InstalledSoftware.Count);
         Assert.DoesNotContain("Microsoft Teams", cloneResp.Template.InstalledSoftware);
         Assert.NotNull(cloneResp.Template.SoftwareInventoryScannedAtUtc);
 
@@ -1098,7 +1105,7 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
 
         IReadOnlyList<TemplateSoftwareEntry> bounded = TemplateSoftwareJobCoordinator.SanitizeGuestInventoryEntries(oversizedRaw);
         Assert.Equal(256, bounded.Count);
-        Assert.Equal(128, bounded[0].DisplayName.Length);
+        Assert.Equal(ResourceNameValidator.MaxLength, bounded[0].DisplayName.Length);
         Assert.Equal("Git.Git", bounded[0].WingetId);
         Assert.Equal(64, bounded[0].Version!.Length);
         Assert.Equal(128, bounded[0].Publisher!.Length);

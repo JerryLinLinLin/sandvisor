@@ -7,6 +7,9 @@ public enum TemplateSoftwareSource
 {
     Store = 0,
     Manual = 1,
+
+    /// <summary>A portable app known only by its desktop or Start menu shortcut.</summary>
+    Shortcut = 2,
 }
 
 [JsonConverter(typeof(ResilientJsonStringEnumConverter<TemplateSoftwareOperationKind>))]
@@ -54,6 +57,10 @@ public static class TemplateSoftwareJobActions
     public const string CancelAll = "cancel-all";
 }
 
+/// <summary>
+/// One app in a template. <c>IsNewlyFound</c> is true when a disk check found it after the template was edited,
+/// false when a store job installed it, and null when neither is known.
+/// </summary>
 public sealed record TemplateSoftwareEntry(
     string DisplayName,
     string? WingetId = null,
@@ -66,7 +73,8 @@ public sealed record TemplateSoftwareEntry(
     long? EstimatedSizeBytes = null,
     DateTimeOffset? InstalledAtUtc = null,
     GuestAppLaunchTarget? LaunchTarget = null,
-    bool? IsLaunchableGuiApp = null);
+    bool? IsLaunchableGuiApp = null,
+    bool? IsNewlyFound = null);
 
 public sealed record TemplateSoftwareOperationRequest(
     string WingetId,

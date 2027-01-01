@@ -2390,6 +2390,15 @@ internal sealed partial class SandboxRuntimeCoordinator
         Exception exception);
 
     [LoggerMessage(
+        EventId = 2070,
+        Level = LogLevel.Warning,
+        Message = "Reading software from the disk of template '{TemplateId}' failed.")]
+    private static partial void LogTemplateDiskCheckFailed(
+        ILogger logger,
+        string templateId,
+        Exception exception);
+
+    [LoggerMessage(
         EventId = 2031,
         Level = LogLevel.Warning,
         Message = "Timed out waiting for exclusive VHDX access on '{VhdxPath}' (template='{TemplateName}').{ActiveVmDetail}")]

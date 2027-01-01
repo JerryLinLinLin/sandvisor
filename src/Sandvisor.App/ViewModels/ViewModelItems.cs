@@ -1489,6 +1489,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsSubtitleWarn))]
     [NotifyPropertyChangedFor(nameof(IsSubtitleBlue))]
     [NotifyPropertyChangedFor(nameof(IsSubtitleNormal))]
+    [NotifyPropertyChangedFor(nameof(ShowOpenDesktopButton))]
     public partial SoftwareTemplateRecord Record { get; set; }
 
     public string Id => Record.Id;
@@ -1525,6 +1526,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(CanDelete))]
     [NotifyPropertyChangedFor(nameof(EditTooltip))]
     [NotifyPropertyChangedFor(nameof(DeleteTooltip))]
+    [NotifyPropertyChangedFor(nameof(ShowOpenDesktopButton))]
     public partial int DependentSandboxCount { get; set; }
 
     [ObservableProperty]
@@ -1543,6 +1545,8 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsSubtitleWarn))]
     [NotifyPropertyChangedFor(nameof(IsSubtitleBlue))]
     [NotifyPropertyChangedFor(nameof(IsSubtitleNormal))]
+    [NotifyPropertyChangedFor(nameof(ShowOpenDesktopButton))]
+    [NotifyPropertyChangedFor(nameof(OpenDesktopButtonText))]
     public partial bool IsMaintenanceOpen { get; set; }
 
     [ObservableProperty]
@@ -1551,6 +1555,12 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsSubtitleWarn))]
     [NotifyPropertyChangedFor(nameof(IsSubtitleNormal))]
     public partial bool IsEditorDesktopOpen { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether Windows in the template editor is restarting, for example to finish an installation.
+    /// The desktop window comes back by itself.
+    /// </summary>
+    public bool IsEditorRestarting { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsNotOutdated))]
@@ -1568,6 +1578,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(SubtitleText))]
     [NotifyPropertyChangedFor(nameof(IsSubtitleWarn))]
     [NotifyPropertyChangedFor(nameof(IsSubtitleNormal))]
+    [NotifyPropertyChangedFor(nameof(ShowOpenDesktopButton))]
     public partial bool IsOutdated { get; set; }
 
     [ObservableProperty]
@@ -1587,6 +1598,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsDotBlue))]
     [NotifyPropertyChangedFor(nameof(BusyStatusText))]
+    [NotifyPropertyChangedFor(nameof(ShowOpenDesktopButton))]
     public partial TemplateBusyAction BusyAction { get; set; }
 
     [ObservableProperty]
@@ -1603,6 +1615,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsDotBlue))]
     [NotifyPropertyChangedFor(nameof(BusyStatusText))]
+    [NotifyPropertyChangedFor(nameof(ShowOpenDesktopButton))]
     public partial bool HasActiveSoftwareJob { get; set; }
 
     [ObservableProperty]
@@ -1682,6 +1695,27 @@ public sealed partial class TemplateItemViewModel : ObservableObject
         : !IsBusy && DependentSandboxCount == 0;
 
     public bool CanSeal => !IsOutdated && (!Record.IsSealedReadOnly || IsMaintenanceOpen) && !IsBusy;
+
+    /// <summary>
+    /// Gets whether the row offers the way back to an edit that is not finished.
+    /// </summary>
+    public bool ShowOpenDesktopButton => CanEdit
+        && !IsBusy
+        && (IsMaintenanceOpen || (IsDraft && Record.NeedsSoftwareCheck == true));
+
+    public string OpenDesktopButtonText => IsMaintenanceOpen
+        ? Loc.Instance.LibraryTemplateOpenDesktopButton
+        : Loc.Instance.LibraryTemplateContinueEditButton;
+
+    public TemplateEditorState EditorState => BusyAction switch
+    {
+        TemplateBusyAction.Finalizing => TemplateEditorState.Locking,
+        TemplateBusyAction.OpeningEditor when !IsEditorDesktopOpen => TemplateEditorState.Opening,
+        _ when IsEditorDesktopOpen => TemplateEditorState.DesktopOpen,
+        _ when IsMaintenanceOpen && IsEditorRestarting => TemplateEditorState.Opening,
+        _ when IsMaintenanceOpen => TemplateEditorState.DesktopClosed,
+        _ => TemplateEditorState.None,
+    };
 
     public string EditTooltip => IsOutdated
         ? Loc.Instance.LibraryTemplateOutdatedActionBlockedTooltip
@@ -1855,6 +1889,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
         OnPropertyChanged(nameof(DeleteTooltip));
         OnPropertyChanged(nameof(BusyStatusText));
         OnPropertyChanged(nameof(SubtitleText));
+        OnPropertyChanged(nameof(OpenDesktopButtonText));
     }
 }
 

@@ -14,6 +14,7 @@ using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.Software;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
 using Sandvisor.Service.Diagnostics;
@@ -183,6 +184,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                         existingMaint.RdpTunnel.AllowProcessId(caller.ProcessId);
                     }
 
+                    // A store job can start the VM without a desktop. Once the desktop opens, the user can install anything.
+                    if (template.NeedsSoftwareCheck != true)
+                    {
+                        template = template with { NeedsSoftwareCheck = true };
+                        await _configStore.UpsertTemplateAsync(template, cancellationToken).ConfigureAwait(false);
+                    }
+
                     string? existingMaintVpnWarning = _vpnManager.EvaluateAndLogAvailabilityWarning(
                         existingMaint.SandboxId,
                         existingMaint.Name,
@@ -241,6 +249,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         $"templateId={template.Id}\nbaseImageId={template.BaseImageId}\nmode=Maintenance\nwasSealed={template.IsSealedReadOnly}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(template.VhdxPath)}\nvhdx={template.VhdxPath}")) ?? 0;
 
                 bool wasSealedReadOnly = template.IsSealedReadOnly;
+                bool? neededSoftwareCheck = template.NeedsSoftwareCheck;
                 bool persistedUnsealed = false;
                 bool unlockedDisk = false;
 
@@ -265,6 +274,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                     // Wait for Hyper-V vmwp.exe to finish releasing any read-only parent lock after standby termination.
                     await WaitForExclusiveVhdxAccessAsync(template.VhdxPath, template.Name, cancellationToken)
                         .ConfigureAwait(false);
+
+                    template = await TakeMissingDiskSnapshotAsync(template, baseImage, cancellationToken)
+                        .ConfigureAwait(false);
+                    template = template with { NeedsSoftwareCheck = true };
+                    await _configStore.UpsertTemplateAsync(template, cancellationToken).ConfigureAwait(false);
 
                     _vhdxManager.SetReadOnlyLock(template.VhdxPath, readOnly: false);
                     unlockedDisk = true;
@@ -367,7 +381,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                         if (persistedUnsealed)
                         {
                             await _configStore.UpsertTemplateAsync(
-                                template with { IsSealedReadOnly = true, UpdatedAtUtc = DateTimeOffset.UtcNow },
+                                template with
+                                {
+                                    IsSealedReadOnly = true,
+                                    NeedsSoftwareCheck = neededSoftwareCheck,
+                                    UpdatedAtUtc = DateTimeOffset.UtcNow,
+                                },
                                 CancellationToken.None).ConfigureAwait(false);
                         }
 
@@ -621,6 +640,13 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             await _warmStandbyPool.InvalidateTemplateAsync(template.Id, cancellationToken).ConfigureAwait(false);
             await WaitForExclusiveVhdxAccessAsync(template.VhdxPath, template.Name, cancellationToken).ConfigureAwait(false);
+
+            if (template.SoftwareDiskSnapshot is null)
+            {
+                template = await TakeMissingDiskSnapshotAsync(template, baseImage, cancellationToken).ConfigureAwait(false);
+                await _configStore.UpsertTemplateAsync(template, cancellationToken).ConfigureAwait(false);
+            }
+
             _vhdxManager.SetReadOnlyLock(template.VhdxPath, readOnly: false);
             unlockedDisk = true;
 
@@ -737,6 +763,22 @@ internal sealed partial class SandboxRuntimeCoordinator
         _vhdxManager.SetReadOnlyLock(template.VhdxPath, readOnly: true);
         HostEnvironmentService.TryGrantVmGroupAccess(template.VhdxPath);
 
+        if (forceCompactCheck || !template.IsSealedReadOnly || template.NeedsSoftwareCheck == true)
+        {
+            try
+            {
+                template = await CheckTemplateDiskSoftwareAsync(
+                    template,
+                    ServiceRequestHelpers.FindBaseImage(preSealState, template.BaseImageId),
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException && !cancellationToken.IsCancellationRequested)
+            {
+                // The template still gets locked. NeedsSoftwareCheck stays set, so the user can retry the check.
+                LogTemplateDiskCheckFailed(_logger, template.Id, ex);
+            }
+        }
+
         SoftwareTemplateRecord sealedTemplate = template with
         {
             IsSealedReadOnly = true,
@@ -746,6 +788,72 @@ internal sealed partial class SandboxRuntimeCoordinator
         await _configStore.UpsertTemplateAsync(sealedTemplate, cancellationToken).ConfigureAwait(false);
         return sealedTemplate;
     }
+
+    /// <summary>
+    /// Reads the software on a stopped template's disk and returns the template with its inventory brought up to date.
+    /// Throws when the disk cannot be read. The caller holds the template lock and saves the returned record.
+    /// </summary>
+    internal async Task<SoftwareTemplateRecord> CheckTemplateDiskSoftwareAsync(
+        SoftwareTemplateRecord template,
+        BaseImageRecord? baseImage,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<TemplateSoftwareEntry> onDisk = await ScanTemplateDiskAsync(template, baseImage, cancellationToken)
+            .ConfigureAwait(false);
+        TemplateDiskMergeResult merged = TemplateSoftwareMerger.MergeDiskScan(
+            template.SoftwareInventory,
+            onDisk,
+            template.SoftwareDiskSnapshot,
+            markNewlyFound: template.NeedsSoftwareCheck == true);
+        return template with
+        {
+            InstalledSoftware = TemplateSoftwareMerger.GetInstalledSoftwareNames(merged.Inventory),
+            SoftwareInventory = merged.Inventory,
+            SoftwareInventoryScannedAtUtc = DateTimeOffset.UtcNow,
+            SoftwareDiskSnapshot = merged.DiskSnapshot,
+            NeedsSoftwareCheck = null,
+        };
+    }
+
+    /// <summary>
+    /// Records what is on the disk before the first edit, so software installed during the edit can be told apart.
+    /// Without this record nothing is reported as new.
+    /// </summary>
+    private async Task<SoftwareTemplateRecord> TakeMissingDiskSnapshotAsync(
+        SoftwareTemplateRecord template,
+        BaseImageRecord? baseImage,
+        CancellationToken cancellationToken)
+    {
+        if (template.SoftwareDiskSnapshot is not null)
+        {
+            return template;
+        }
+
+        try
+        {
+            IReadOnlyList<TemplateSoftwareEntry> onDisk = await ScanTemplateDiskAsync(template, baseImage, cancellationToken)
+                .ConfigureAwait(false);
+            template = template with { SoftwareDiskSnapshot = [.. onDisk.Select(static entry => entry.DisplayName)] };
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException && !cancellationToken.IsCancellationRequested)
+        {
+            LogTemplateDiskCheckFailed(_logger, template.Id, ex);
+        }
+
+        // The virtual machine opens this disk next, and Windows can hold on to it briefly after it is detached.
+        await WaitForExclusiveVhdxAccessAsync(template.VhdxPath, template.Name, cancellationToken).ConfigureAwait(false);
+        return template;
+    }
+
+    private Task<IReadOnlyList<TemplateSoftwareEntry>> ScanTemplateDiskAsync(
+        SoftwareTemplateRecord template,
+        BaseImageRecord? baseImage,
+        CancellationToken cancellationToken) =>
+        _templateDiskScan(
+            template.VhdxPath,
+            GuestEnvironmentLayout.ResolveGuestUsername(template, baseImage),
+            GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(template, baseImage),
+            cancellationToken);
 
     private async Task SealMaintenanceTemplateBestEffortAsync(ActiveSandboxSession session)
     {

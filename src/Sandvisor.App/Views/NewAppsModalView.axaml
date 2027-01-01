@@ -1,0 +1,147 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:views="clr-namespace:Sandvisor.App.Views"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Name="NewAppsModalViewRoot"
+             x:Class="Sandvisor.App.Views.NewAppsModalView"
+             x:DataType="vm:AppsViewModel">
+
+  <UserControl.Styles>
+    <StyleInclude Source="avares://Sandvisor.App/Styles/AppsStyles.axaml" />
+  </UserControl.Styles>
+
+  <Border x:Name="NewAppsCard"
+          Classes="ModalCard"
+          Focusable="True"
+          HorizontalAlignment="Stretch"
+          MaxWidth="560"
+          VerticalAlignment="Center"
+          CornerRadius="12"
+          Background="{DynamicResource MainBgBrush}"
+          BorderBrush="{DynamicResource PopBorderBrush}"
+          BorderThickness="1"
+          BoxShadow="0 16 40 -8 #380F172A"
+          ClipToBounds="True">
+    <Grid RowDefinitions="Auto,*,Auto">
+
+      <Border Grid.Row="0"
+              Padding="20,13,14,13"
+              CornerRadius="11,11,0,0"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10" VerticalAlignment="Center">
+          <TextBlock Grid.Column="0"
+                     Text="{Binding NewAppsTitle}"
+                     FontSize="14.5"
+                     FontWeight="SemiBold"
+                     TextTrimming="CharacterEllipsis"
+                     VerticalAlignment="Center" />
+          <Button Grid.Column="1"
+                  Classes="IconBtn"
+                  VerticalAlignment="Center"
+                  Command="{Binding CloseNewAppsCommand}"
+                  ToolTip.Tip="{Binding CommonClose, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Close" IconSize="15" />
+          </Button>
+        </Grid>
+      </Border>
+
+      <ScrollViewer Grid.Row="1"
+                    MaxHeight="560"
+                    HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="20,14,20,18" Spacing="12">
+          <StackPanel Orientation="Horizontal" Spacing="6">
+            <TextBlock Text="{Binding NewAppsSourceText}"
+                       FontSize="12.5"
+                       Foreground="{DynamicResource InkSecondaryBrush}"
+                       MaxWidth="480"
+                       TextWrapping="Wrap"
+                       VerticalAlignment="Center" />
+            <controls:InfoTip Tip="{Binding AppsNewAppsUncheckedTip, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+
+          <Border CornerRadius="8"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  Padding="4">
+            <ItemsControl x:Name="NewAppsList" ItemsSource="{Binding NewApps}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:NewAppItemViewModel">
+                  <Button Classes="NewAppRow"
+                          AutomationProperties.Name="{Binding DisplayName}"
+                          Command="{Binding #NewAppsModalViewRoot.((vm:AppsViewModel)DataContext).ToggleNewAppCommand}"
+                          CommandParameter="{Binding}">
+                    <Grid ColumnDefinitions="Auto,28,*" ColumnSpacing="10">
+                      <CheckBox Grid.Column="0"
+                                IsChecked="{Binding IsSelected, Mode=OneWay}"
+                                IsHitTestVisible="False"
+                                Focusable="False"
+                                VerticalAlignment="Center" />
+                      <Panel Grid.Column="1" Width="28" Height="28" VerticalAlignment="Center">
+                        <Border CornerRadius="6"
+                                Padding="3"
+                                Background="{DynamicResource AppIconLightPlateBgBrush}"
+                                IsVisible="{Binding ShowLightIconPlate}">
+                          <Image Source="{Binding IconBitmap}"
+                                 Stretch="Uniform"
+                                 RenderOptions.BitmapInterpolationMode="HighQuality" />
+                        </Border>
+                        <Image Source="{Binding IconBitmap}"
+                               Stretch="Uniform"
+                               RenderOptions.BitmapInterpolationMode="HighQuality"
+                               IsVisible="{Binding ShowBareIcon}" />
+                        <controls:SvgIcon Kind="LayoutGrid"
+                                          IconSize="20"
+                                          Foreground="{DynamicResource InkMutedBrush}"
+                                          IsVisible="{Binding HasNoIcon}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center" />
+                      </Panel>
+                      <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding DisplayName}"
+                                   FontSize="13"
+                                   FontWeight="Medium"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Detail}"
+                                   IsVisible="{Binding HasDetail}"
+                                   FontSize="11.5"
+                                   Foreground="{DynamicResource InkSecondaryBrush}"
+                                   TextTrimming="CharacterEllipsis" />
+                      </StackPanel>
+                    </Grid>
+                  </Button>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </Border>
+
+          <views:AppLaunchSetupView x:Name="NewAppsLaunchSetup"
+                                    IsVisible="{Binding HasSelectedNewApps}"
+                                    Margin="0,6,0,0" />
+        </StackPanel>
+      </ScrollViewer>
+
+      <Border Grid.Row="2"
+              Padding="20,12"
+              CornerRadius="0,0,11,11"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,0">
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+          <Button x:Name="NewAppsLaterButton"
+                  Classes="BtnQuiet"
+                  Command="{Binding CloseNewAppsCommand}"
+                  Content="{Binding AppsNewAppsLater, Source={x:Static loc:Loc.Instance}}" />
+          <Button x:Name="NewAppsConfirmButton"
+                  Classes="BtnPrimary"
+                  Command="{Binding ConfirmNewAppsCommand}"
+                  Content="{Binding NewAppsPrimaryLabel}" />
+        </StackPanel>
+      </Border>
+    </Grid>
+  </Border>
+</UserControl>

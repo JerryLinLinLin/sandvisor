@@ -1446,60 +1446,55 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             Border modalCard = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalCard");
             Border modalHeader = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalHeader");
             Border modalFooter = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalFooter");
-            Border selectionDock = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "StoreSelectionDock");
+            SoftwareStoreViewModel store = viewModel.TemplateSoftwareModal.Store;
 
             double storeCardHeight = modalCard.Bounds.Height;
             double storeHeaderHeight = modalHeader.Bounds.Height;
 
             Assert.InRange(storeHeaderHeight, 55.5, 56.5);
-            Assert.InRange(storeCardHeight, 659.0, 661.0); // MaxHeight=660 strictly filled at 1160x700!
+            Assert.InRange(storeCardHeight, 609.0, 611.0); // MaxHeight=610 strictly filled at 1160x700, like the Add App wizard.
 
-            // Variant C: zero redundant disabled footer or floating dock when browsing with 0 selected.
-            Assert.False(modalFooter.IsVisible);
-            Assert.False(selectionDock.IsVisible);
-            Assert.False(viewModel.TemplateSoftwareModal.ShowModalFooter);
-            Assert.False(viewModel.TemplateSoftwareModal.ShowSelectionDock);
+            // The footer stays in place while nothing is selected, so picking the first app moves nothing.
+            Assert.True(modalFooter.IsVisible);
+            Button installButton = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "InstallSelectedButton");
+            Assert.False(installButton.IsEffectivelyEnabled);
 
-            // Verify Proposal A Left Category Rail (All + 10 industry-standard categories) and virtualized StoreFeedRows!
-            Assert.Equal(11, viewModel.TemplateSoftwareModal.CategoryTabs.Count);
-            Assert.True(viewModel.TemplateSoftwareModal.CategoryTabs[0].ItemCount >= 200);
-            Assert.All(viewModel.TemplateSoftwareModal.CategoryTabs, tab => Assert.True(tab.ItemCount >= 20));
-            Assert.False(viewModel.TemplateSoftwareModal.IsCompactColumns);
-            Assert.NotEmpty(viewModel.TemplateSoftwareModal.StoreFeedRows);
+            Assert.Equal(11, store.CategoryTabs.Count);
+            Assert.True(store.CuratedApps.Count >= 200);
+            Assert.NotEmpty(store.Rows);
 
             // Verify Tier 3 -> Tier 1 fallback on Store tab: Google Chrome is installed in this template and has
             // a guest-extracted icon even with remote catalog network disabled.
-            StoreAppCardViewModel chromeCard = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Google.Chrome");
+            StoreAppCardViewModel chromeCard = Assert.Single(viewModel.TemplateSoftwareModal.Store.CuratedApps, c => c.WingetId == "Google.Chrome");
             Assert.True(chromeCard.IsInstalled);
-            Assert.True(chromeCard.ShowInstalledCheck);
-            Assert.False(chromeCard.ShowInstallAction);
-            Assert.Equal("134.0.1", chromeCard.VersionText);
+            Assert.False(chromeCard.CanSelect);
+            Assert.Equal("134.0.1", chromeCard.InstalledVersion);
             Assert.NotNull(chromeCard.IconBitmap);
 
             // Verify Right Slide-Over Package Detail Drawer (Curated app + full WinGet manifest metadata + Escape closes drawer BEFORE modal!).
-            viewModel.TemplateSoftwareModal.OpenCuratedCardDetailCommand.Execute(chromeCard);
-            for (int wait = 0; wait < 40 && viewModel.TemplateSoftwareModal.DetailDrawer.IsLoading; wait++)
+            viewModel.TemplateSoftwareModal.Store.OpenCardDetailCommand.Execute(chromeCard);
+            for (int wait = 0; wait < 40 && viewModel.TemplateSoftwareModal.Store.DetailDrawer.IsLoading; wait++)
             {
                 await Task.Delay(15);
                 PumpUi(window);
             }
 
             PumpUi(window);
-            Assert.True(viewModel.TemplateSoftwareModal.IsDetailDrawerOpen);
-            Assert.False(viewModel.TemplateSoftwareModal.DetailDrawer.IsLoading);
-            Assert.False(viewModel.TemplateSoftwareModal.DetailDrawer.LoadFailed);
-            Assert.Equal("Google.Chrome", viewModel.TemplateSoftwareModal.DetailDrawer.WingetId);
-            Assert.Equal("快速安全的网络浏览器，专为您而打造", viewModel.TemplateSoftwareModal.DetailDrawer.ShortDescription);
-            Assert.Equal("Freeware", viewModel.TemplateSoftwareModal.DetailDrawer.License);
-            Assert.Equal("msi", viewModel.TemplateSoftwareModal.DetailDrawer.InstallerType);
-            Assert.Equal("x64", viewModel.TemplateSoftwareModal.DetailDrawer.Architecture);
-            Assert.Equal("machine", viewModel.TemplateSoftwareModal.DetailDrawer.Scope);
-            Assert.Equal("2026-10-15", viewModel.TemplateSoftwareModal.DetailDrawer.ReleaseDate);
-            Assert.True(viewModel.TemplateSoftwareModal.DetailDrawer.HasInstallerSha256);
-            Assert.True(viewModel.TemplateSoftwareModal.DetailDrawer.HasReleaseNotes);
-            Assert.True(viewModel.TemplateSoftwareModal.DetailDrawer.HasTags);
-            Assert.True(viewModel.TemplateSoftwareModal.DetailDrawer.ShowInstalledCheck);
-            Assert.True(viewModel.TemplateSoftwareModal.DetailDrawer.ShowUninstallAction);
+            Assert.True(viewModel.TemplateSoftwareModal.Store.IsDetailDrawerOpen);
+            Assert.False(viewModel.TemplateSoftwareModal.Store.DetailDrawer.IsLoading);
+            Assert.False(viewModel.TemplateSoftwareModal.Store.DetailDrawer.LoadFailed);
+            Assert.Equal("Google.Chrome", viewModel.TemplateSoftwareModal.Store.DetailDrawer.WingetId);
+            Assert.Equal("快速安全的网络浏览器，专为您而打造", viewModel.TemplateSoftwareModal.Store.DetailDrawer.ShortDescription);
+            Assert.Equal("Freeware", viewModel.TemplateSoftwareModal.Store.DetailDrawer.License);
+            Assert.Equal("msi", viewModel.TemplateSoftwareModal.Store.DetailDrawer.InstallerType);
+            Assert.Equal("x64", viewModel.TemplateSoftwareModal.Store.DetailDrawer.Architecture);
+            Assert.Equal("machine", viewModel.TemplateSoftwareModal.Store.DetailDrawer.Scope);
+            Assert.Equal("2026-10-15", viewModel.TemplateSoftwareModal.Store.DetailDrawer.ReleaseDate);
+            Assert.True(viewModel.TemplateSoftwareModal.Store.DetailDrawer.HasInstallerSha256);
+            Assert.True(viewModel.TemplateSoftwareModal.Store.DetailDrawer.HasReleaseNotes);
+            Assert.True(viewModel.TemplateSoftwareModal.Store.DetailDrawer.HasTags);
+            Assert.True(viewModel.TemplateSoftwareModal.Store.DetailDrawer.ShowInstalledCheck);
+            Assert.True(viewModel.TemplateSoftwareModal.Store.DetailDrawer.ShowUninstallAction);
             CaptureIfRequested(window, captureDir, "software-store-modal-detail-drawer-light.png");
 
             // Switching to Dark theme while Detail Drawer is open confirms dark drawer polish + CornerRadius fit.
@@ -1512,47 +1507,45 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             // First Escape closes Detail Drawer ONLY; modal stays open.
             window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
             PumpUi(window);
-            Assert.False(viewModel.TemplateSoftwareModal.IsDetailDrawerOpen);
+            Assert.False(viewModel.TemplateSoftwareModal.Store.IsDetailDrawerOpen);
             Assert.True(viewModel.IsTemplateSoftwareModalOpen);
 
             // Verify Manual installed app opens Detail Drawer in local-metadata mode (no WinGet lookup, Editor desktop action visible).
             InventoryAppItemViewModel manualInventoryRow = Assert.Single(viewModel.TemplateSoftwareModal.FilteredInventoryApps, i => i.IsManual);
             viewModel.TemplateSoftwareModal.OpenInventoryItemDetailCommand.Execute(manualInventoryRow);
             PumpUi(window);
-            Assert.True(viewModel.TemplateSoftwareModal.IsDetailDrawerOpen);
-            Assert.True(viewModel.TemplateSoftwareModal.DetailDrawer.IsManualApp);
-            Assert.False(viewModel.TemplateSoftwareModal.DetailDrawer.IsLoading);
-            Assert.False(viewModel.TemplateSoftwareModal.DetailDrawer.HasManifestWebUrl);
-            Assert.True(viewModel.TemplateSoftwareModal.DetailDrawer.ShowManageInDesktopAction);
+            Assert.True(viewModel.TemplateSoftwareModal.Store.IsDetailDrawerOpen);
+            Assert.True(viewModel.TemplateSoftwareModal.Store.DetailDrawer.IsManualApp);
+            Assert.False(viewModel.TemplateSoftwareModal.Store.DetailDrawer.IsLoading);
+            Assert.False(viewModel.TemplateSoftwareModal.Store.DetailDrawer.HasManifestWebUrl);
+            Assert.True(viewModel.TemplateSoftwareModal.Store.DetailDrawer.ShowManageInDesktopAction);
 
             // Switching tabs (Store -> Inventory) must automatically close the open Detail Drawer.
             viewModel.TemplateSoftwareModal.SelectInventoryTabCommand.Execute(null);
             PumpUi(window);
-            Assert.False(viewModel.TemplateSoftwareModal.IsDetailDrawerOpen);
+            Assert.False(viewModel.TemplateSoftwareModal.Store.IsDetailDrawerOpen);
 
             // Verify Windows built-in app opens Detail Drawer in local-metadata mode (no WinGet lookup or broken GitHub link).
             InventoryAppItemViewModel builtInRow = Assert.Single(viewModel.TemplateSoftwareModal.BuiltInInventoryApps);
             viewModel.TemplateSoftwareModal.OpenInventoryItemDetailCommand.Execute(builtInRow);
             PumpUi(window);
-            Assert.True(viewModel.TemplateSoftwareModal.IsDetailDrawerOpen);
-            Assert.True(viewModel.TemplateSoftwareModal.DetailDrawer.IsBuiltInApp);
-            Assert.False(viewModel.TemplateSoftwareModal.DetailDrawer.IsLoading);
-            Assert.False(viewModel.TemplateSoftwareModal.DetailDrawer.HasManifestWebUrl);
+            Assert.True(viewModel.TemplateSoftwareModal.Store.IsDetailDrawerOpen);
+            Assert.True(viewModel.TemplateSoftwareModal.Store.DetailDrawer.IsBuiltInApp);
+            Assert.False(viewModel.TemplateSoftwareModal.Store.DetailDrawer.IsLoading);
+            Assert.False(viewModel.TemplateSoftwareModal.Store.DetailDrawer.HasManifestWebUrl);
             viewModel.TemplateSoftwareModal.SelectStoreTabCommand.Execute(null);
             PumpUi(window);
-            Assert.False(viewModel.TemplateSoftwareModal.IsDetailDrawerOpen);
+            Assert.False(viewModel.TemplateSoftwareModal.Store.IsDetailDrawerOpen);
 
-            // Verify toggling selection appends/removes only the trailing spacer row without rebuilding StoreFeedRows[0].
-            StoreFeedRow firstRowBeforeSelect = viewModel.TemplateSoftwareModal.StoreFeedRows[0];
-            StoreAppCardViewModel firefoxCardForSpacerCheck = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Mozilla.Firefox");
-            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(firefoxCardForSpacerCheck);
+            // Picking an app must not rebuild the rows, or the list would jump.
+            StoreFeedRow[] rowsBeforeSelect = [.. store.Rows];
+            store.ToggleCardCommand.Execute(Assert.Single(store.CuratedApps, c => c.WingetId == "Mozilla.Firefox"));
             PumpUi(window);
-            Assert.Same(firstRowBeforeSelect, viewModel.TemplateSoftwareModal.StoreFeedRows[0]);
-            Assert.IsType<StoreDockSpacerRow>(viewModel.TemplateSoftwareModal.StoreFeedRows[^1]);
-            viewModel.TemplateSoftwareModal.ClearSelectionCommand.Execute(null);
+            Assert.True(installButton.IsEffectivelyEnabled);
+            Assert.Equal(rowsBeforeSelect, store.Rows);
+            store.ClearSelectionCommand.Execute(null);
             PumpUi(window);
-            Assert.Same(firstRowBeforeSelect, viewModel.TemplateSoftwareModal.StoreFeedRows[0]);
-            Assert.IsNotType<StoreDockSpacerRow>(viewModel.TemplateSoftwareModal.StoreFeedRows[^1]);
+            Assert.Equal(rowsBeforeSelect, store.Rows);
 
             // Verify Editor Desktop button prominence (BtnSecondary + InfoTip) and strict separation between
             // background maintenance VM running vs. actual Editor Desktop RDP window open!
@@ -1690,75 +1683,61 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             modalCard = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalCard");
             modalHeader = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalHeader");
             modalFooter = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalFooter");
-            selectionDock = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "StoreSelectionDock");
 
-            // Capture idle Store state (0 selected -> clean full-height browsing canvas, zero floating dock).
             viewModel.TemplateSoftwareModal.SetAvailableUpdateForTesting("Microsoft.VisualStudioCode", "1.99.2");
-            StoreAppCardViewModel vscodeCard = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Microsoft.VisualStudioCode");
+            StoreAppCardViewModel vscodeCard = Assert.Single(viewModel.TemplateSoftwareModal.Store.CuratedApps, c => c.WingetId == "Microsoft.VisualStudioCode");
             Assert.True(vscodeCard.ShowUpdateAction);
-            Assert.False(vscodeCard.ShowInstalledCheck);
             PumpUi(window);
             CaptureIfRequested(window, captureDir, "software-store-modal-store-idle-light.png");
 
-            // Select two curated apps via single Install button -> adaptive floating dock appears with micro-icon previews.
-            StoreAppCardViewModel firefoxCard = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Mozilla.Firefox");
-            StoreAppCardViewModel braveCard = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Brave.Brave");
-            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(firefoxCard);
-            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(braveCard);
+            // Select two curated apps -> the footer shows their icons.
+            StoreAppCardViewModel firefoxCard = Assert.Single(viewModel.TemplateSoftwareModal.Store.CuratedApps, c => c.WingetId == "Mozilla.Firefox");
+            StoreAppCardViewModel braveCard = Assert.Single(viewModel.TemplateSoftwareModal.Store.CuratedApps, c => c.WingetId == "Brave.Brave");
+            viewModel.TemplateSoftwareModal.Store.ToggleCardCommand.Execute(firefoxCard);
+            viewModel.TemplateSoftwareModal.Store.ToggleCardCommand.Execute(braveCard);
             PumpUi(window);
-            Assert.True(selectionDock.IsVisible);
-            Assert.False(modalFooter.IsVisible);
-            Assert.Equal(2, viewModel.TemplateSoftwareModal.SelectedPreviewIcons.Count);
+            Assert.True(modalFooter.IsVisible);
+            Assert.Equal(2, viewModel.TemplateSoftwareModal.Store.SelectedPreviewIcons.Count);
             CaptureIfRequested(window, captureDir, "software-store-modal-store-selected-light.png");
 
             // Community search row rendering: verify both Tier-2/Tier-1 real icon and Lucide Package placeholder states.
-            viewModel.TemplateSoftwareModal.SearchQuery = "WinMerge";
+            viewModel.TemplateSoftwareModal.Store.SearchQuery = "WinMerge";
             await Task.Delay(350);
             PumpUi(window);
-            viewModel.TemplateSoftwareModal.CommunityResults.Add(new CommunityPackageItemViewModel(
-                new WingetCommunityPackage("WinMerge.WinMerge", "WinMerge", "2.16.44", "winmerge", "Thingamahoochie"))
-            {
-                IconBitmap = chromeCard.IconBitmap,
-                NeedsLightBackdrop = false,
-            });
-            viewModel.TemplateSoftwareModal.CommunityResults.Add(new CommunityPackageItemViewModel(
-                new WingetCommunityPackage("Acme.UncachedCli", "Acme CLI Tool", "1.4.2", "acme", "Acme Corp")));
+            store.ShowCommunityResultsForTesting(
+            [
+                new WingetCommunityPackage("WinMerge.WinMerge", "WinMerge", "2.16.44", "winmerge", "Thingamahoochie"),
+                new WingetCommunityPackage("Acme.UncachedCli", "Acme CLI Tool", "1.4.2", "acme", "Acme Corp"),
+            ]);
+            store.CommunityApps[0].IconBitmap = chromeCard.IconBitmap;
             PumpUi(window);
-            Assert.True(viewModel.TemplateSoftwareModal.ShowCommunitySection);
-            Assert.False(viewModel.TemplateSoftwareModal.ShowStoreEmptyState);
-            Assert.True(viewModel.TemplateSoftwareModal.CommunityResults[0].HasIconBitmap);
-            Assert.False(viewModel.TemplateSoftwareModal.CommunityResults[0].ShowPackagePlaceholder);
-            Assert.False(viewModel.TemplateSoftwareModal.CommunityResults[1].HasIconBitmap);
-            Assert.True(viewModel.TemplateSoftwareModal.CommunityResults[1].ShowPackagePlaceholder);
+            Assert.True(store.ShowCommunitySection);
+            Assert.False(store.ShowEmptyState);
+            Assert.True(store.CommunityApps[0].ShowBareIcon);
+            Assert.True(store.CommunityApps[1].HasNoIcon);
             CaptureIfRequested(window, captureDir, "software-store-modal-community-search-light.png");
-            viewModel.TemplateSoftwareModal.CommunityResults.Clear();
-            viewModel.TemplateSoftwareModal.SearchQuery = string.Empty;
+            viewModel.TemplateSoftwareModal.Store.SearchQuery = string.Empty;
             PumpUi(window);
 
-            // Direct WinGet ID selection toggles cleanly without flipping ShowStoreEmptyState.
-            viewModel.TemplateSoftwareModal.SearchQuery = "Contoso.UnindexedTool";
+            // A package ID that no search result matches gets its own card, which can be picked like any other.
+            store.SearchQuery = "Contoso.UnindexedTool";
             PumpUi(window);
-            Assert.True(viewModel.TemplateSoftwareModal.CanDirectInstallWingetId);
-            Assert.True(viewModel.TemplateSoftwareModal.ShowDirectWingetInstallAction);
-            Assert.False(viewModel.TemplateSoftwareModal.ShowStoreEmptyState);
-            viewModel.TemplateSoftwareModal.ToggleDirectWingetIdCommand.Execute(null);
-            PumpUi(window);
-            Assert.True(viewModel.TemplateSoftwareModal.CanDirectInstallWingetId);
-            Assert.True(viewModel.TemplateSoftwareModal.ShowDirectWingetSelectedAction);
-            Assert.False(viewModel.TemplateSoftwareModal.ShowStoreEmptyState);
-            viewModel.TemplateSoftwareModal.ToggleDirectWingetIdCommand.Execute(null);
-            PumpUi(window);
-            Assert.True(viewModel.TemplateSoftwareModal.ShowDirectWingetInstallAction);
-            Assert.False(viewModel.TemplateSoftwareModal.ShowStoreEmptyState);
-            viewModel.TemplateSoftwareModal.SearchQuery = string.Empty;
+            StoreAppCardViewModel typedCard = Assert.IsType<StoreAppCardViewModel>(store.TypedPackage);
+            Assert.False(store.ShowEmptyState);
+            store.ToggleCardCommand.Execute(typedCard);
+            Assert.True(typedCard.IsSelected);
+            Assert.Contains(store.SelectedPackages, static package => package.WingetId == "Contoso.UnindexedTool");
+            store.ToggleCardCommand.Execute(typedCard);
+            Assert.False(typedCard.IsSelected);
+            store.SearchQuery = string.Empty;
             PumpUi(window);
 
             // Empty search state must keep IDENTICAL modal outer height and header height!
-            viewModel.TemplateSoftwareModal.SearchQuery = "zzzz-nonexistent-package-xyz";
+            viewModel.TemplateSoftwareModal.Store.SearchQuery = "zzzz-nonexistent-package-xyz";
             PumpUi(window);
             Assert.True(Math.Abs(modalCard.Bounds.Height - storeCardHeight) < 0.5, $"Empty search changed modal height: {modalCard.Bounds.Height} vs {storeCardHeight}");
             Assert.True(Math.Abs(modalHeader.Bounds.Height - 56.0) < 0.5);
-            viewModel.TemplateSoftwareModal.SearchQuery = string.Empty;
+            viewModel.TemplateSoftwareModal.Store.SearchQuery = string.Empty;
             PumpUi(window);
 
             // Switch to Inventory tab -> sealed editable template hides redundant empty footer while keeping exact modal height!
@@ -1813,17 +1792,16 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.True(viewModel.TemplateSoftwareModal.ShowReturnToQueueButton);
             Assert.False(viewModel.TemplateSoftwareModal.CanOpenEditorDesktop);
-            StoreAppCardViewModel queuedPythonCard = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Python.Python.3.12");
-            Assert.True(queuedPythonCard.IsQueuedInActiveJob);
+            StoreAppCardViewModel queuedPythonCard = Assert.Single(viewModel.TemplateSoftwareModal.Store.CuratedApps, c => c.WingetId == "Python.Python.3.12");
+            Assert.True(queuedPythonCard.IsQueued);
             Assert.False(queuedPythonCard.IsSelected);
 
-            // SyncFromState with a newly installed community/direct ID prunes it from selection dock & updates CommunityResults;
-            // SyncFromState when active job clears resets IsQueuedInActiveJob cleanly.
-            viewModel.TemplateSoftwareModal.ClearSelectionCommand.Execute(null);
-            viewModel.TemplateSoftwareModal.SearchQuery = "Contoso.JustInstalled";
+            // A picked package that the template has by now leaves the selection, and cards lose their queued mark with the job.
+            viewModel.TemplateSoftwareModal.Store.ClearSelectionCommand.Execute(null);
+            viewModel.TemplateSoftwareModal.Store.SearchQuery = "Contoso.JustInstalled";
             PumpUi(window);
-            viewModel.TemplateSoftwareModal.ToggleDirectWingetIdCommand.Execute(null);
-            Assert.True(viewModel.TemplateSoftwareModal.HasSelection);
+            store.ToggleCardCommand.Execute(store.TypedPackage);
+            Assert.True(store.HasSelection);
             SoftwareTemplateRecord updatedEditable = editableTemplate with
             {
                 SoftwareInventory =
@@ -1836,14 +1814,16 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             viewModel.TemplateSoftwareModal.SyncFromState(
                 state with { Templates = [baseSeed.Templates[0], readOnlyDevTemplate, updatedEditable] },
                 runningSandboxes: [],
+                editingTemplateIds: [],
                 latestJob: null);
             PumpUi(window);
-            Assert.False(queuedPythonCard.IsQueuedInActiveJob);
-            Assert.False(viewModel.TemplateSoftwareModal.HasSelection);
-            Assert.Empty(viewModel.TemplateSoftwareModal.SelectedPreviewIcons);
-            Assert.False(viewModel.TemplateSoftwareModal.CanDirectInstallWingetId);
-            viewModel.TemplateSoftwareModal.SearchQuery = string.Empty;
-            viewModel.TemplateSoftwareModal.SyncFromState(state, runningSandboxes: [], latestJob: null);
+            Assert.False(queuedPythonCard.IsQueued);
+            Assert.False(viewModel.TemplateSoftwareModal.Store.HasSelection);
+            Assert.Empty(viewModel.TemplateSoftwareModal.Store.SelectedPreviewIcons);
+            Assert.True(store.TypedPackage!.IsInstalled);
+            Assert.False(store.TypedPackage.CanSelect);
+            viewModel.TemplateSoftwareModal.Store.SearchQuery = string.Empty;
+            viewModel.TemplateSoftwareModal.SyncFromState(state, runningSandboxes: [], editingTemplateIds: [], latestJob: null);
             viewModel.TemplateSoftwareModal.ApplyJobStateForTesting(runningJob, switchToQueueIfRunning: true);
             PumpUi(window);
 
@@ -1917,17 +1897,16 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             PumpUi(window);
             CaptureIfRequested(window, captureDir, "templates-with-micro-icons-dark.png");
 
-            // Compact 820x560 viewport check -> collapses cleanly to 1-column cards and stays strictly consistent at 520px!
+            // Compact 820x560 viewport check -> the modal shrinks with the window and keeps one height in every mode.
             global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
             window.Width = 820;
             window.Height = 560;
             viewModel.OpenTemplateSoftwareModal(editableTemplate.Id, preferInventoryTab: false);
             PumpUi(window);
-            Assert.True(viewModel.TemplateSoftwareModal.IsCompactColumns);
-            StoreAppCardViewModel compactFirefox = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Mozilla.Firefox");
-            StoreAppCardViewModel compactBrave = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Brave.Brave");
-            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(compactFirefox);
-            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(compactBrave);
+            StoreAppCardViewModel compactFirefox = Assert.Single(viewModel.TemplateSoftwareModal.Store.CuratedApps, c => c.WingetId == "Mozilla.Firefox");
+            StoreAppCardViewModel compactBrave = Assert.Single(viewModel.TemplateSoftwareModal.Store.CuratedApps, c => c.WingetId == "Brave.Brave");
+            viewModel.TemplateSoftwareModal.Store.ToggleCardCommand.Execute(compactFirefox);
+            viewModel.TemplateSoftwareModal.Store.ToggleCardCommand.Execute(compactBrave);
             PumpUi(window);
             modalCard = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalCard");
             modalHeader = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalHeader");
@@ -1991,14 +1970,14 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             Assert.Equal(2, viewModel.TemplateSoftwareModal.InstalledUserAppCount);
             Assert.Equal(2, viewModel.TemplateSoftwareModal.FilteredInventoryApps.Count);
 
-            // Reopen editable template at maximized-like 1920x1080 viewport -> stays strictly fixed at 660px!
+            // Reopen editable template at maximized-like 1920x1080 viewport -> stays strictly fixed at 610px!
             window.Width = 1920;
             window.Height = 1080;
             viewModel.OpenTemplateSoftwareModal(editableTemplate.Id, preferInventoryTab: false);
             PumpUi(window);
             modalCard = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalCard");
             modalHeader = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalHeader");
-            Assert.InRange(modalCard.Bounds.Height, 659.0, 661.0);
+            Assert.InRange(modalCard.Bounds.Height, 609.0, 611.0);
             Assert.InRange(modalHeader.Bounds.Height, 55.5, 56.5);
         }
         finally
@@ -2616,21 +2595,18 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
                     dependentSandboxCount: 0,
                     isMaintenanceOpen: false,
                     activeOrLatestJob: null);
-                modalVm.SearchQuery = "WinMerge";
+                modalVm.Store.SearchQuery = "WinMerge";
                 DateTimeOffset searchDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
-                while (modalVm.CommunityResults.Count < 2 && DateTimeOffset.UtcNow < searchDeadline)
+                while (modalVm.Store.CommunityApps.Count < 2 && DateTimeOffset.UtcNow < searchDeadline)
                 {
                     Dispatcher.UIThread.RunJobs();
                     await Task.Delay(40, ct);
                 }
 
-                CommunityPackageItemViewModel winMergeRow = Assert.Single(modalVm.CommunityResults, r => r.WingetId == "WinMerge.WinMerge");
-                CommunityPackageItemViewModel uncachedRow = Assert.Single(modalVm.CommunityResults, r => r.WingetId == "Acme.UncachedTool");
-                Assert.True(winMergeRow.HasIconBitmap);
-                Assert.False(winMergeRow.ShowPackagePlaceholder);
-                Assert.True(winMergeRow.NeedsLightBackdrop);
-                Assert.False(uncachedRow.HasIconBitmap);
-                Assert.True(uncachedRow.ShowPackagePlaceholder);
+                StoreAppCardViewModel winMergeRow = Assert.Single(modalVm.Store.CommunityApps, r => r.WingetId == "WinMerge.WinMerge");
+                StoreAppCardViewModel uncachedRow = Assert.Single(modalVm.Store.CommunityApps, r => r.WingetId == "Acme.UncachedTool");
+                Assert.True(winMergeRow.ShowLightIconPlate);
+                Assert.True(uncachedRow.HasNoIcon);
             }
 
             // 6. Simulate app restart: new SoftwareCatalogService instance immediately loads Tier 2 learned icon from disk with ZERO IPC!
@@ -2803,7 +2779,7 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             viewModel.TemplateSoftwareModal.SelectStoreTabCommand.Execute(null);
             PumpUi(window);
 
-            StoreDetailDrawerViewModel drawer = viewModel.TemplateSoftwareModal.DetailDrawer;
+            StoreDetailDrawerViewModel drawer = viewModel.TemplateSoftwareModal.Store.DetailDrawer;
             drawer.BeginOpen(
                 wingetId: "Git.Git",
                 displayName: "Git",
@@ -2816,7 +2792,7 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
                 isManualApp: false,
                 isBuiltInApp: false,
                 willFetchManifest: true);
-            Assert.True(viewModel.TemplateSoftwareModal.IsDetailDrawerOpen);
+            Assert.True(viewModel.TemplateSoftwareModal.Store.IsDetailDrawerOpen);
             Assert.True(drawer.IsLoading);
             Assert.True(drawer.IsLoadingPending);
             Assert.False(drawer.ShowLoadingSkeleton);
@@ -2835,7 +2811,7 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
 
             Assert.True(drawer.ShowLoadingSkeleton);
             Assert.False(drawer.ShowMetadataSection);
-            Assert.True(modalView.FindControl<StackPanel>("DetailDrawerSkeleton")!.IsVisible);
+            Assert.True(modalView.GetVisualDescendants().OfType<StackPanel>().Single(panel => panel.Name == "DetailDrawerSkeleton").IsVisible);
 
             CaptureIfRequested(window, screenshotDir, "skeleton-software-store-drawer-light.png");
             global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
@@ -2885,38 +2861,38 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             PumpUi(window);
 
             // 3. Community search with 0 curated matches -> shows delayed Community skeleton inside StoreCommunityHeaderRow,
-            //    suppresses ShowStoreEmptyState during search & min-hold, then removes header row & reveals empty state once min-hold clears.
+            //    suppresses the empty state during search & min-hold, then removes header row & reveals empty state once min-hold clears.
             communityGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            viewModel.TemplateSoftwareModal.SearchQuery = "zzz-nonexistent-community-pkg";
+            viewModel.TemplateSoftwareModal.Store.SearchQuery = "zzz-nonexistent-community-pkg";
             PumpUi(window);
 
             DateTimeOffset skeletonDeadline = DateTimeOffset.UtcNow.AddSeconds(4);
-            while (!viewModel.TemplateSoftwareModal.ShowCommunitySearchSkeleton && DateTimeOffset.UtcNow < skeletonDeadline)
+            while (!viewModel.TemplateSoftwareModal.Store.ShowCommunitySkeleton && DateTimeOffset.UtcNow < skeletonDeadline)
             {
                 await Task.Delay(25);
                 PumpUi(window);
             }
 
-            Assert.True(viewModel.TemplateSoftwareModal.ShowCommunitySearchSkeleton);
-            Assert.True(viewModel.TemplateSoftwareModal.ShowCommunitySection);
-            Assert.False(viewModel.TemplateSoftwareModal.ShowStoreEmptyState);
-            Assert.Contains(viewModel.TemplateSoftwareModal.StoreFeedRows, static r => r is StoreCommunityHeaderRow);
+            Assert.True(viewModel.TemplateSoftwareModal.Store.ShowCommunitySkeleton);
+            Assert.True(viewModel.TemplateSoftwareModal.Store.ShowCommunitySection);
+            Assert.False(viewModel.TemplateSoftwareModal.Store.ShowEmptyState);
+            Assert.Contains(viewModel.TemplateSoftwareModal.Store.Rows, static r => r is StoreCommunityHeaderRow);
 
             // Release loopback server with 404 (0 results) -> min-hold keeps empty state suppressed until hold clears.
             communityGate.TrySetResult();
             communityGate = null;
             DateTimeOffset clearDeadline = DateTimeOffset.UtcNow.AddSeconds(4);
-            while (viewModel.TemplateSoftwareModal.ShowCommunitySearchSkeleton && DateTimeOffset.UtcNow < clearDeadline)
+            while (viewModel.TemplateSoftwareModal.Store.ShowCommunitySkeleton && DateTimeOffset.UtcNow < clearDeadline)
             {
-                Assert.False(viewModel.TemplateSoftwareModal.ShowStoreEmptyState);
+                Assert.False(viewModel.TemplateSoftwareModal.Store.ShowEmptyState);
                 await Task.Delay(15);
                 PumpUi(window);
             }
 
-            Assert.False(viewModel.TemplateSoftwareModal.ShowCommunitySearchSkeleton);
-            Assert.False(viewModel.TemplateSoftwareModal.ShowCommunitySection);
-            Assert.DoesNotContain(viewModel.TemplateSoftwareModal.StoreFeedRows, static r => r is StoreCommunityHeaderRow);
-            Assert.True(viewModel.TemplateSoftwareModal.ShowStoreEmptyState);
+            Assert.False(viewModel.TemplateSoftwareModal.Store.ShowCommunitySkeleton);
+            Assert.False(viewModel.TemplateSoftwareModal.Store.ShowCommunitySection);
+            Assert.DoesNotContain(viewModel.TemplateSoftwareModal.Store.Rows, static r => r is StoreCommunityHeaderRow);
+            Assert.True(viewModel.TemplateSoftwareModal.Store.ShowEmptyState);
         }
         finally
         {

@@ -374,6 +374,7 @@
   "ServiceErr.SoftwareJobAlreadyRunning": "範本「{0}」目前已有軟體安裝工作正在進行中。",
   "ServiceErr.SoftwareJobNotFound": "找不到此範本對應的軟體安裝工作。",
   "ServiceErr.SoftwareJobNotRunning": "此軟體安裝工作已結束。",
+  "ServiceErr.TemplateDiskCheckFailed": "無法讀取範本「{0}」磁碟上的軟體：{1}",
   "ServiceErr.TemplateSoftwareJobBlockingAction": "請等待範本「{0}」目前的軟體安裝工作完成，或先取消該工作。",
   "SoftwareErr.DownloadFailed": "下載失敗，請檢查網路連線或 Proxy 設定後再試。",
   "SoftwareErr.HashMismatch": "軟體發行商已更新安裝套件雜湊值，請稍後再試或在編輯桌面中手動安裝。",

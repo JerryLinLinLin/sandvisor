@@ -867,8 +867,8 @@
       <ContentControl x:Name="TemplateSoftwareModalHost"
                       HorizontalAlignment="Stretch"
                       VerticalAlignment="Stretch"
-                      MaxWidth="1000"
-                      MaxHeight="660" />
+                      MaxWidth="820"
+                      MaxHeight="610" />
     </Border>
 
     <!-- OVERLAY 2C-C: APPS LAUNCHER MODALS (ZIndex=84 Strictly Below CustomNetworkBackdrop ZIndex=85) -->
@@ -923,6 +923,32 @@
                       VerticalAlignment="Stretch"
                       MaxWidth="820"
                       MaxHeight="610" />
+    </Border>
+
+    <Border x:Name="NewAppsBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding Apps.IsNewAppsModalOpen}"
+            ZIndex="84"
+            Padding="20"
+            PointerPressed="OnNewAppsBackdropPointerPressed">
+      <ContentControl x:Name="NewAppsHost"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="560"
+                      VerticalAlignment="Center" />
+    </Border>
+
+    <Border x:Name="ManualInstallBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding Apps.IsManualInstallDialogOpen}"
+            ZIndex="86"
+            Padding="20"
+            PointerPressed="OnManualInstallBackdropPointerPressed">
+      <ContentControl x:Name="ManualInstallHost"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="460"
+                      VerticalAlignment="Center" />
     </Border>
 
     <!-- OVERLAY 2C-D: TEMPLATE SANDBOX BLOCKING RESOLUTION DIALOG (Above AddAppWizard ZIndex=84 & CustomNetwork ZIndex=85, Below DialogBackdrop ZIndex=90) -->

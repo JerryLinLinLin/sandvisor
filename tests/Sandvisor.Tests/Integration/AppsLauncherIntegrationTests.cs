@@ -4,6 +4,7 @@ using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.Software;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.Tests.Helpers;
 using Xunit;

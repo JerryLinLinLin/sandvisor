@@ -110,6 +110,44 @@
     </Style.Animations>
   </Style>
 
+  <!-- App Whose Template Is Unlocked, and Template Tile Status Line -->
+  <Style Selector="TextBlock.AppUnavailableStatus, TextBlock.TemplateTileStatus">
+    <Setter Property="FontSize" Value="11" />
+    <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+    <Setter Property="HorizontalAlignment" Value="Center" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+    <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+  </Style>
+  <Style Selector="TextBlock.TemplateTileStatus">
+    <Setter Property="MaxWidth" Value="112" />
+  </Style>
+  <Style Selector="TextBlock.TemplateTileStatus.Accent">
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="TextBlock.TemplateTileStatus.Warn">
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+  </Style>
+
+  <!-- Row in the Window for Newly Found Apps -->
+  <Style Selector="Button.NewAppRow">
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    <Setter Property="Padding" Value="9,7" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Background" Value="{DynamicResource ClearBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource ClearBgBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Button.NewAppRow:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+  </Style>
+  <Style Selector="Button.NewAppRow:focus-visible">
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+  </Style>
+
   <!-- Crisp Green Top-Right Running Instance Count Badge -->
   <Style Selector="Border.AppRunningCountBadge">
     <Setter Property="MinWidth" Value="20" />
@@ -206,63 +244,6 @@
     <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
   </Style>
   <Style Selector="Button.AppChoiceTile:focus-visible">
-    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
-    <Setter Property="BorderThickness" Value="1.5" />
-  </Style>
-
-  <!-- Virtualized Flat ListBox for Add App Wizard 2-Column Store Feed -->
-  <Style Selector="ListBox.WizardVirtualList">
-    <Setter Property="Background" Value="Transparent" />
-    <Setter Property="BorderThickness" Value="0" />
-    <Setter Property="Padding" Value="14,4,16,14" />
-  </Style>
-  <Style Selector="ListBox.WizardVirtualList ListBoxItem">
-    <Setter Property="Padding" Value="0" />
-    <Setter Property="Margin" Value="0" />
-    <Setter Property="Background" Value="Transparent" />
-    <Setter Property="BorderThickness" Value="0" />
-    <Setter Property="Focusable" Value="False" />
-    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-  </Style>
-  <Style Selector="ListBox.WizardVirtualList ListBoxItem:pointerover /template/ ContentPresenter">
-    <Setter Property="Background" Value="Transparent" />
-  </Style>
-  <Style Selector="ListBox.WizardVirtualList ListBoxItem:selected /template/ ContentPresenter">
-    <Setter Property="Background" Value="Transparent" />
-  </Style>
-
-  <!-- Add App Wizard Store Selectable Card -->
-  <Style Selector="Button.WizardStoreCard">
-    <Setter Property="HorizontalAlignment" Value="Stretch" />
-    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-    <Setter Property="Padding" Value="11,9" />
-    <Setter Property="CornerRadius" Value="8" />
-    <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
-    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
-    <Setter Property="BorderThickness" Value="1" />
-    <Setter Property="RenderTransformOrigin" Value="50%,50%" />
-    <Setter Property="RenderTransform" Value="scale(1)" />
-    <Setter Property="Cursor" Value="Hand" />
-  </Style>
-  <Style Selector="Window:not(.NoAnimations) Button.WizardStoreCard">
-    <Setter Property="Transitions">
-      <Transitions>
-        <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.09" Easing="CubicEaseOut" />
-      </Transitions>
-    </Setter>
-  </Style>
-  <Style Selector="Button.WizardStoreCard:pointerover">
-    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
-    <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
-  </Style>
-  <Style Selector="Button.WizardStoreCard:pressed">
-    <Setter Property="RenderTransform" Value="scale(0.985)" />
-  </Style>
-  <Style Selector="Button.WizardStoreCard.Selected">
-    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
-    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
-  </Style>
-  <Style Selector="Button.WizardStoreCard:focus-visible">
     <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
     <Setter Property="BorderThickness" Value="1.5" />
   </Style>
@@ -382,26 +363,6 @@
         <KeyFrame Cue="100%">
           <Setter Property="Opacity" Value="1.0" />
           <Setter Property="TranslateTransform.Y" Value="0" />
-        </KeyFrame>
-      </Animation>
-    </Style.Animations>
-  </Style>
-
-  <Style Selector="Border.WizardCardCheckBadge">
-    <Setter Property="RenderTransformOrigin" Value="50%,50%" />
-  </Style>
-  <Style Selector="Window:not(.NoAnimations) Border.WizardCardCheckBadge[IsVisible=true]">
-    <Style.Animations>
-      <Animation Duration="0:0:0.13" Easing="CubicEaseOut">
-        <KeyFrame Cue="0%">
-          <Setter Property="Opacity" Value="0.0" />
-          <Setter Property="ScaleTransform.ScaleX" Value="0.72" />
-          <Setter Property="ScaleTransform.ScaleY" Value="0.72" />
-        </KeyFrame>
-        <KeyFrame Cue="100%">
-          <Setter Property="Opacity" Value="1.0" />
-          <Setter Property="ScaleTransform.ScaleX" Value="1.0" />
-          <Setter Property="ScaleTransform.ScaleY" Value="1.0" />
         </KeyFrame>
       </Animation>
     </Style.Animations>

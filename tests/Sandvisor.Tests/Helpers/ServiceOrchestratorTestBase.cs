@@ -86,6 +86,11 @@ public abstract class ServiceOrchestratorTestBase : IAsyncDisposable
         set => Volatile.Write(ref _templateProvisioningHookOverride, value);
     }
 
+    /// <summary>
+    /// Replaces reading a real template disk. Set it before the service stack is first used.
+    /// </summary>
+    private protected TemplateDiskScan? TemplateDiskScanOverride { get; set; }
+
     public async ValueTask DisposeAsync()
     {
         try
@@ -504,7 +509,8 @@ public abstract class ServiceOrchestratorTestBase : IAsyncDisposable
             warmStandbyPool,
             templateProvisioningHook: RunTestTemplateProvisioningHookAsync,
             ownsDependencies: true,
-            hostPrerequisiteProbe: FakeHostPrerequisiteProbe.CreateReady());
+            hostPrerequisiteProbe: FakeHostPrerequisiteProbe.CreateReady(),
+            templateDiskScan: TemplateDiskScanOverride);
 
         var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
         var ipcServer = new NamedPipeIpcServer(orchestrator, PipeName, allowedUserSid: currentUserSid);

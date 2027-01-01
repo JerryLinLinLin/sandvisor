@@ -8,6 +8,7 @@ using System.Text;
 using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Detection;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Shell;
 
 namespace Sandvisor.Core.StaticAnalysis;
 
@@ -667,7 +668,7 @@ public sealed class StaticIntentAnalyzer
             }
         }
 
-        if (NonPeStaticAnalyzer.IsLnkMagic(prefix) || normalizedExt.Equals(".lnk", StringComparison.Ordinal))
+        if (ShellLinkParser.IsShellLink(prefix) || normalizedExt.Equals(".lnk", StringComparison.Ordinal))
         {
             return NonPeStaticAnalyzer.AnalyzeLnk(
                 stream,

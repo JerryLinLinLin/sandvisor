@@ -286,6 +286,11 @@ public sealed record BaseImageRecord(
     string? Architecture = null,
     string? ImageLanguage = null);
 
+/// <summary>
+/// A software template. <c>SoftwareDiskSnapshot</c> lists the software names read from the disk when it was last
+/// locked and stays inside the service. <c>NeedsSoftwareCheck</c> is true from the moment the editor desktop opens
+/// until a disk check succeeds, so a locked template that still has it set could not be checked for new software.
+/// </summary>
 public sealed record SoftwareTemplateRecord(
     string Id,
     string Name,
@@ -310,7 +315,9 @@ public sealed record SoftwareTemplateRecord(
     string? GuestComputerName = null,
     long? FileSizeBytes = null,
     IReadOnlyList<TemplateSoftwareEntry>? SoftwareInventory = null,
-    DateTimeOffset? SoftwareInventoryScannedAtUtc = null);
+    DateTimeOffset? SoftwareInventoryScannedAtUtc = null,
+    IReadOnlyList<string>? SoftwareDiskSnapshot = null,
+    bool? NeedsSoftwareCheck = null);
 
 public sealed record SnapshotRecord(
     string Id,

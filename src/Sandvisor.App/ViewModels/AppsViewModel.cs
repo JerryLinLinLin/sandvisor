@@ -265,6 +265,8 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsNotInstalling))]
+    [NotifyPropertyChangedFor(nameof(IsUnavailable))]
+    [NotifyPropertyChangedFor(nameof(IsAvailable))]
     [NotifyPropertyChangedFor(nameof(IconOpacity))]
     [NotifyPropertyChangedFor(nameof(ShowRunningBadge))]
     [NotifyPropertyChangedFor(nameof(ShowMicroCueStrip))]
@@ -277,9 +279,34 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(TileTooltip))]
     public partial string InstallStatusText { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Gets or sets why the app cannot be started right now. An app is only available while its template is locked.
+    /// </summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsUnavailable))]
+    [NotifyPropertyChangedFor(nameof(IsAvailable))]
+    [NotifyPropertyChangedFor(nameof(UnavailableText))]
+    [NotifyPropertyChangedFor(nameof(IconOpacity))]
+    [NotifyPropertyChangedFor(nameof(ShowMicroCueStrip))]
+    [NotifyPropertyChangedFor(nameof(ShowTemplateSubtitleFallback))]
+    [NotifyPropertyChangedFor(nameof(TileTooltip))]
+    public partial AppUnavailableReason UnavailableReason { get; set; }
+
+    public bool IsUnavailable => !IsInstalling && UnavailableReason != AppUnavailableReason.None;
+
+    public bool IsAvailable => !IsUnavailable;
+
+    public string UnavailableText => UnavailableReason switch
+    {
+        AppUnavailableReason.TemplateBeingEdited => Loc.Instance.AppsUnavailableEditing,
+        AppUnavailableReason.TemplateNotLocked => Loc.Instance.AppsUnavailableNotLocked,
+        AppUnavailableReason.TemplateUpdating => Loc.Instance.AppsUnavailableUpdating,
+        _ => string.Empty,
+    };
+
     public bool IsNotInstalling => !IsInstalling;
 
-    public double IconOpacity => IsLaunching || IsInstalling ? 0.45 : 1.0;
+    public double IconOpacity => IsLaunching || IsInstalling || IsUnavailable ? 0.45 : 1.0;
 
     public bool HasRunningInstances => RunningCount > 0;
 
@@ -303,9 +330,9 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
 
     public bool HasAnyMicroCue => HasEphemeralCue || HasPersistentCue || HasOfflineCue || HasVpnCue || HasMonitoringCue || HasShortcutCue;
 
-    public bool ShowMicroCueStrip => !IsInstalling && HasAnyMicroCue;
+    public bool ShowMicroCueStrip => !IsInstalling && !IsUnavailable && HasAnyMicroCue;
 
-    public bool ShowTemplateSubtitleFallback => !IsInstalling && !HasAnyMicroCue;
+    public bool ShowTemplateSubtitleFallback => !IsInstalling && !IsUnavailable && !HasAnyMicroCue;
 
     public bool HasRememberedChoice => !IsInstalling && (LaunchMode != AppLaunchModePreference.Ask || ReclickMode != AppReclickPreference.Ask);
 
@@ -319,11 +346,13 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
 
     public string StopAllMenuLabel => Loc.FormatApp("Apps.MenuStopAllFormat", RunningCount);
 
-    public string TileTooltip => IsInstalling
+    public string TileTooltip => IsInstalling || UnavailableReason == AppUnavailableReason.TemplateUpdating
         ? Loc.FormatApp("Apps.InstallingTileTooltipFormat", TemplateName)
-        : HasRunningInstances
-            ? $"{DisplayName} ({TemplateName}, {RunningBadgeTooltip})"
-            : $"{DisplayName} ({TemplateName})";
+        : IsUnavailable
+            ? Loc.FormatApp("Apps.UnavailableTooltipFormat", TemplateName)
+            : HasRunningInstances
+                ? $"{DisplayName} ({TemplateName}, {RunningBadgeTooltip})"
+                : $"{DisplayName} ({TemplateName})";
 
     public void RefreshLocalizedText()
     {
@@ -331,9 +360,21 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
         OnPropertyChanged(nameof(PersistentCueTooltip));
         OnPropertyChanged(nameof(DesktopShortcutMenuLabel));
         OnPropertyChanged(nameof(StopAllMenuLabel));
+        OnPropertyChanged(nameof(UnavailableText));
         OnPropertyChanged(nameof(TileTooltip));
     }
 }
+
+/// <summary>
+/// What the Apps page asks the Templates page to do, so both pages always show the same template state.
+/// </summary>
+/// <param name="GetEditorState">Returns whether the template's editor runs and its desktop window is open.</param>
+/// <param name="OpenEditorDesktopAsync">Opens the template's Windows desktop, or brings it to the front.</param>
+/// <param name="LockAsync">Locks the template with the given ID and name.</param>
+public sealed record AppTemplateActions(
+    Func<string, TemplateEditorState> GetEditorState,
+    Func<string, Task> OpenEditorDesktopAsync,
+    Func<string, string, Task> LockAsync);
 
 public sealed partial class AppsViewModel : ObservableObject, IDisposable
 {
@@ -397,6 +438,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     private readonly Func<RunningSandboxInfo, DeviceRedirectionSettings, CancellationToken, Task<bool>> _attachRailAsync;
     private readonly Func<NetworkProfileConfig, Action<NetworkProfileConfig>, Task> _openCustomNetworkAsync;
     private readonly ShellUiCallbacks _ui;
+    private readonly AppTemplateActions _templateActions;
     private readonly Action<string>? _openTemplateSoftwareModal;
 
     private SandvisorStateDocument? _lastState;
@@ -415,6 +457,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         Func<RunningSandboxInfo, DeviceRedirectionSettings, CancellationToken, Task<bool>> attachRailAsync,
         Func<NetworkProfileConfig, Action<NetworkProfileConfig>, Task> openCustomNetworkAsync,
         ShellUiCallbacks ui,
+        AppTemplateActions templateActions,
         Action<string>? openTemplateSoftwareModal = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
@@ -425,6 +468,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         ArgumentNullException.ThrowIfNull(attachRailAsync);
         ArgumentNullException.ThrowIfNull(openCustomNetworkAsync);
         ArgumentNullException.ThrowIfNull(ui);
+        ArgumentNullException.ThrowIfNull(templateActions);
 
         _backend = backend;
         _railController = railController;
@@ -434,6 +478,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         _attachRailAsync = attachRailAsync;
         _openCustomNetworkAsync = openCustomNetworkAsync;
         _ui = ui;
+        _templateActions = templateActions;
         _openTemplateSoftwareModal = openTemplateSoftwareModal;
 
         SettingsClipboardOptions =
@@ -461,16 +506,24 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                 : TemplateBlockingDialogViewModel.CurrentUserSid);
         TemplateBlockingDialog.PropertyChanged += OnTemplateBlockingDialogPropertyChanged;
 
-        InitializeWizardState();
+        WizardStore = new SoftwareStoreViewModel(
+            catalog,
+            SoftwareStoreUsage.AddApps,
+            new SoftwareStoreActions(StartManualInstallAsync));
+        WizardStore.SelectionChanged += NotifyWizardSelectionChanged;
 
         _catalog.IconsUpdated += OnCatalogIconsUpdated;
-        _catalog.CatalogUpdated += OnCatalogUpdated;
         SandvisorLocalizer.LanguageChanged += OnLanguageChanged;
     }
 
     public ObservableCollection<AppLauncherTileViewModel> AllApps { get; } = [];
 
     public ObservableCollection<AppLauncherTileViewModel> VisibleApps { get; } = [];
+
+    /// <summary>
+    /// Gets what the grid shows: the visible template tiles, then the visible apps.
+    /// </summary>
+    public ObservableCollection<object> GridItems { get; } = [];
 
     public ObservableCollection<HiddenAppItemViewModel> HiddenApps { get; } = [];
 
@@ -545,6 +598,16 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(ShowAppsGrid))]
     public partial int VisibleAppsCount { get; set; }
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowEmptyState))]
+    [NotifyPropertyChangedFor(nameof(ShowAllHiddenEmptyState))]
+    public partial int TemplateTilesCount { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowSearchEmptyState))]
+    [NotifyPropertyChangedFor(nameof(ShowAppsGrid))]
+    public partial int VisibleTemplateTilesCount { get; set; }
+
     public string FilterAllText => Loc.FormatApp("Apps.FilterAllFormat", TotalAppsCount);
 
     public string FilterRunningText => Loc.FormatApp("Apps.FilterRunningFormat", RunningAppsCount);
@@ -555,13 +618,13 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
     public bool ShowToolbarRow => ShowToolbarFilters || HasHiddenApps;
 
-    public bool ShowEmptyState => TotalAppsCount == 0 && HiddenAppsCount == 0;
+    public bool ShowEmptyState => TotalAppsCount == 0 && TemplateTilesCount == 0 && HiddenAppsCount == 0;
 
-    public bool ShowAllHiddenEmptyState => TotalAppsCount == 0 && HiddenAppsCount > 0;
+    public bool ShowAllHiddenEmptyState => TotalAppsCount == 0 && TemplateTilesCount == 0 && HiddenAppsCount > 0;
 
-    public bool ShowSearchEmptyState => TotalAppsCount > 0 && VisibleAppsCount == 0;
+    public bool ShowSearchEmptyState => TotalAppsCount > 0 && !ShowAppsGrid;
 
-    public bool ShowAppsGrid => VisibleAppsCount > 0;
+    public bool ShowAppsGrid => VisibleAppsCount > 0 || VisibleTemplateTilesCount > 0;
 
     public string HiddenAppsButtonTooltip => Loc.FormatApp("Apps.HiddenButtonTooltipFormat", HiddenAppsCount);
 
@@ -784,7 +847,9 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     public bool HasAnyModalOpen => IsFirstLaunchModalOpen
         || IsRunningChoiceModalOpen
         || IsAppSettingsModalOpen
-        || IsAddAppWizardOpen;
+        || IsAddAppWizardOpen
+        || IsManualInstallDialogOpen
+        || IsNewAppsModalOpen;
 
     // ---------- Public State Synchronization ----------
 
@@ -797,14 +862,13 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     {
         ArgumentNullException.ThrowIfNull(state);
 
+        SandvisorStateDocument? previousState = _lastState;
         _lastState = state;
         _lastRunning = running ?? [];
         _lastHostGpus = hostGpus ?? [];
         IsHostEnvironmentReady = isHostEnvironmentReady;
 
-        TemplateSoftwareJobState? prevRunningJob = _activeTemplateSoftwareJob;
-        TemplateSoftwareJobState? nextRunningJob = activeTemplateSoftwareJob is { IsRunning: true } j ? j : null;
-        _activeTemplateSoftwareJob = nextRunningJob;
+        _activeTemplateSoftwareJob = activeTemplateSoftwareJob is { IsRunning: true } j ? j : null;
 
         OnPropertyChanged(nameof(CanAddApps));
         OnPropertyChanged(nameof(AddAppsDisabledTooltip));
@@ -812,6 +876,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(SettingsGpuDisabledTooltip));
 
         ReconcileAppsFromState(state, _lastRunning);
+        ReportFinishedSoftwareChecks(previousState, state);
 
         if (TemplateBlockingDialog.IsOpen)
         {
@@ -819,11 +884,6 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         }
 
         RefreshWizardTemplatesFromState(state);
-
-        if (IsAddAppWizardOpen && WizardStep == 1 && (prevRunningJob is not null || nextRunningJob is not null))
-        {
-            RefreshWizardInstalledFlagsInPlace();
-        }
     }
 
     public void SyncTemplateSoftwareJob(TemplateSoftwareJobState? job)
@@ -839,10 +899,6 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         {
             ReconcileAppsFromState(_lastState, _lastRunning);
             RefreshWizardTemplatesFromState(_lastState);
-            if (IsAddAppWizardOpen && WizardStep == 1)
-            {
-                RefreshWizardInstalledFlagsInPlace();
-            }
         }
     }
 
@@ -980,9 +1036,15 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (tile.IsInstalling)
+        if (tile.IsInstalling || tile.UnavailableReason == AppUnavailableReason.TemplateUpdating)
         {
             OpenActiveInstallProgress(tile.TemplateId);
+            return;
+        }
+
+        if (tile.IsUnavailable)
+        {
+            _ui.ShowInfoToast(tile.DisplayName, tile.TileTooltip);
             return;
         }
 
@@ -1066,7 +1128,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private Task LaunchNewTemporaryInstanceAsync(AppLauncherTileViewModel? tile)
     {
-        if (tile is null || tile.IsLaunching || tile.IsInstalling)
+        if (tile is null || tile.IsLaunching || tile.IsInstalling || tile.IsUnavailable)
         {
             return Task.CompletedTask;
         }
@@ -1986,14 +2048,12 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         IReadOnlyList<RunningSandboxInfo> running)
     {
         var templatesById = new Dictionary<string, SoftwareTemplateRecord>(StringComparer.OrdinalIgnoreCase);
-        var sealedTemplates = new List<SoftwareTemplateRecord>();
         for (int i = 0; i < state.Templates.Count; i++)
         {
             SoftwareTemplateRecord tpl = state.Templates[i];
-            templatesById[tpl.Id] = tpl;
-            if (tpl.IsSealedReadOnly && !GuestEnvironmentCompatibility.IsTemplateOutdated(state, tpl))
+            if (!GuestEnvironmentCompatibility.IsTemplateOutdated(state, tpl))
             {
-                sealedTemplates.Add(tpl);
+                templatesById[tpl.Id] = tpl;
                 _catalog.EnsureTemplateIconsLoaded(tpl);
             }
         }
@@ -2004,45 +2064,15 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             sandboxNamesById[state.Sandboxes[i].Id] = state.Sandboxes[i].Name;
         }
 
-        // Index saved app entries by ID and by (TemplateId, AppKey) so auto-discovered entries inherit saved config.
+        HashSet<string> reinstallingKeys = CollectInstallingAppKeys();
         var savedById = new Dictionary<string, SandboxAppEntry>(StringComparer.OrdinalIgnoreCase);
-        var savedByTemplateAndKey = new Dictionary<string, List<SandboxAppEntry>>(StringComparer.OrdinalIgnoreCase);
         if (state.Apps is { Count: > 0 })
         {
             for (int i = 0; i < state.Apps.Count; i++)
             {
-                SandboxAppEntry saved = state.Apps[i];
-                if (!templatesById.TryGetValue(saved.TemplateId, out SoftwareTemplateRecord? ownerTpl)
-                    || !ownerTpl.IsSealedReadOnly
-                    || GuestEnvironmentCompatibility.IsTemplateOutdated(state, ownerTpl))
+                if (templatesById.ContainsKey(state.Apps[i].TemplateId))
                 {
-                    continue;
-                }
-
-                savedById[saved.Id] = saved;
-                string composite = BuildTemplateAppCompositeKey(saved.TemplateId, saved.AppKey);
-                if (!savedByTemplateAndKey.TryGetValue(composite, out List<SandboxAppEntry>? bucket))
-                {
-                    bucket = [];
-                    savedByTemplateAndKey[composite] = bucket;
-                }
-
-                bucket.Add(saved);
-
-                if (!string.IsNullOrWhiteSpace(saved.WingetId))
-                {
-                    string canonicalKey = GuestAppLaunchTargetValidator.ResolveCanonicalAppKey(saved.WingetId, saved.DisplayName);
-                    string canonicalComposite = BuildTemplateAppCompositeKey(saved.TemplateId, canonicalKey);
-                    if (!string.Equals(canonicalComposite, composite, StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (!savedByTemplateAndKey.TryGetValue(canonicalComposite, out List<SandboxAppEntry>? canonicalBucket))
-                        {
-                            canonicalBucket = [];
-                            savedByTemplateAndKey[canonicalComposite] = canonicalBucket;
-                        }
-
-                        canonicalBucket.Add(saved);
-                    }
+                    savedById[state.Apps[i].Id] = state.Apps[i];
                 }
             }
         }
@@ -2059,6 +2089,11 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             {
                 SandboxAppEntry saved = state.Apps[i];
                 if (saved.IsHidden || !savedById.ContainsKey(saved.Id))
+                {
+                    continue;
+                }
+
+                if (reinstallingKeys.Contains(BuildTemplateAppCompositeKey(saved.TemplateId, saved.AppKey)))
                 {
                     continue;
                 }
@@ -2102,28 +2137,38 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             }
         }
 
-        // 2. Auto-discover launchable GUI apps installed in sealed templates.
-        for (int t = 0; t < sealedTemplates.Count; t++)
+        // 2. Auto-discover launchable GUI apps. Apps that a check has just found wait for the user's choice first.
+        var newAppsByTemplate = new Dictionary<string, IReadOnlyList<TemplateSoftwareEntry>>(StringComparer.OrdinalIgnoreCase);
+        for (int t = 0; t < state.Templates.Count; t++)
         {
-            SoftwareTemplateRecord tpl = sealedTemplates[t];
-            if (tpl.SoftwareInventory is not { Count: > 0 } inventory)
+            SoftwareTemplateRecord tpl = state.Templates[t];
+            if (!templatesById.ContainsKey(tpl.Id)
+                || tpl.SoftwareInventory is not { Count: > 0 } inventory
+                || !ShouldListApps(tpl))
             {
                 continue;
             }
 
+            bool[] isSaved = FindSavedApps(tpl.Id, inventory, state.Apps);
+            List<TemplateSoftwareEntry> newApps = [];
             for (int j = 0; j < inventory.Count; j++)
             {
                 TemplateSoftwareEntry entry = inventory[j];
-                if (!ShouldExposeInAppsLauncher(entry))
+                if (isSaved[j] || !ShouldExposeInAppsLauncher(entry))
                 {
+                    continue;
+                }
+
+                if (entry.IsNewlyFound == true)
+                {
+                    newApps.Add(entry);
                     continue;
                 }
 
                 string appKey = ResolveCanonicalAppKey(entry);
                 string composite = BuildTemplateAppCompositeKey(tpl.Id, appKey);
-                if (savedByTemplateAndKey.ContainsKey(composite))
+                if (reinstallingKeys.Contains(composite))
                 {
-                    // Already represented (visible or explicitly hidden) by a persisted SandboxAppEntry.
                     continue;
                 }
 
@@ -2157,7 +2202,14 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                     false,
                     string.Empty));
             }
+
+            if (newApps.Count > 0)
+            {
+                newAppsByTemplate[tpl.Id] = newApps;
+            }
         }
+
+        _newAppsByTemplate = newAppsByTemplate;
 
         // 3. Emit live installing app tiles (from Apps Add App Wizard AND Templates Software Store jobs).
         AppendInstallingTiles(desired, emittedIds, emittedCompositeKeys);
@@ -2178,6 +2230,12 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         }
 
         int runningAppTiles = 0;
+        var unavailableReasons = new Dictionary<string, AppUnavailableReason>(StringComparer.OrdinalIgnoreCase);
+        foreach (SoftwareTemplateRecord tpl in templatesById.Values)
+        {
+            unavailableReasons[tpl.Id] = GetUnavailableReason(tpl);
+        }
+
         var templateIdsWithApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < desired.Count; i++)
@@ -2257,9 +2315,11 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                 AllApps.Add(tile);
             }
 
+            tile.UnavailableReason = unavailableReasons.GetValueOrDefault(d.TemplateId);
             RefreshTileIconBitmap(tile);
         }
 
+        ReconcileTemplateTiles(state, templatesById, templateIdsWithApps);
         TotalAppsCount = AllApps.Count;
         RunningAppsCount = runningAppTiles;
         if (TotalAppsCount == 0)
@@ -2276,7 +2336,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         }
 
         ReconcileHiddenAppsFromState(state, templatesById, savedById);
-        ReconcileTemplateFilterOptions(sealedTemplates, templateIdsWithApps);
+        ReconcileTemplateFilterOptions(state.Templates, templateIdsWithApps);
         RebuildVisibleApps();
     }
 
@@ -2381,7 +2441,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     }
 
     private void ReconcileTemplateFilterOptions(
-        List<SoftwareTemplateRecord> sealedTemplates,
+        IReadOnlyList<SoftwareTemplateRecord> templates,
         HashSet<string> templateIdsWithApps)
     {
         string? prevSelectedId = SelectedTemplateFilter?.TemplateId;
@@ -2390,9 +2450,9 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             new(null, Loc.Instance.AppsFilterAllTemplates),
         };
 
-        for (int i = 0; i < sealedTemplates.Count; i++)
+        for (int i = 0; i < templates.Count; i++)
         {
-            SoftwareTemplateRecord tpl = sealedTemplates[i];
+            SoftwareTemplateRecord tpl = templates[i];
             if (templateIdsWithApps.Contains(tpl.Id))
             {
                 desiredOptions.Add(new AppTemplateFilterOption(tpl.Id, tpl.Name));
@@ -2460,30 +2520,43 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             matching.Add(tile);
         }
 
-        // In-place reconciliation preserving exact spatial order (Option B stability).
-        for (int i = VisibleApps.Count - 1; i >= 0; i--)
+        List<TemplateStatusTileViewModel> matchingTiles = FilterRunningOnly
+            ? []
+            : [.. TemplateTiles.Where(tile => IsTemplateTileVisible(tile, templateId, query))];
+
+        SyncInPlace(VisibleApps, matching);
+        SyncInPlace(GridItems, [.. matchingTiles, .. matching]);
+        VisibleAppsCount = matching.Count;
+        VisibleTemplateTilesCount = matchingTiles.Count;
+    }
+
+    /// <summary>
+    /// Makes <paramref name="target"/> equal to <paramref name="desired"/> without recreating the items that stay, so
+    /// the grid does not flicker while the state is polled.
+    /// </summary>
+    private static void SyncInPlace<T>(ObservableCollection<T> target, IReadOnlyList<T> desired)
+        where T : class
+    {
+        for (int i = target.Count - 1; i >= 0; i--)
         {
-            if (!matching.Contains(VisibleApps[i]))
+            if (!desired.Contains(target[i]))
             {
-                VisibleApps.RemoveAt(i);
+                target.RemoveAt(i);
             }
         }
 
-        for (int i = 0; i < matching.Count; i++)
+        for (int i = 0; i < desired.Count; i++)
         {
-            AppLauncherTileViewModel item = matching[i];
-            int currentIdx = VisibleApps.IndexOf(item);
+            int currentIdx = target.IndexOf(desired[i]);
             if (currentIdx < 0)
             {
-                VisibleApps.Insert(i, item);
+                target.Insert(i, desired[i]);
             }
             else if (currentIdx != i)
             {
-                VisibleApps.Move(currentIdx, i);
+                target.Move(currentIdx, i);
             }
         }
-
-        VisibleAppsCount = VisibleApps.Count;
     }
 
     private void RefreshTileIconBitmap(AppLauncherTileViewModel tile)
@@ -2545,7 +2618,19 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                 RefreshHiddenItemIconBitmap(HiddenApps[i]);
             }
 
-            RefreshWizardIcons();
+            for (int i = 0; i < NewApps.Count; i++)
+            {
+                RefreshNewAppIcon(NewApps[i]);
+            }
+
+            if (IsNewAppsModalOpen)
+            {
+                RefreshNewAppsPreviewIcon();
+            }
+            else if (WizardStep == 2)
+            {
+                RefreshWizardPreviewIcon();
+            }
         }
 
         if (Application.Current is null || Dispatcher.UIThread.CheckAccess())
@@ -2555,23 +2640,6 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         else
         {
             Dispatcher.UIThread.Post(RefreshOnUi);
-        }
-    }
-
-    private void OnCatalogUpdated()
-    {
-        if (_disposed)
-        {
-            return;
-        }
-
-        if (Application.Current is null || Dispatcher.UIThread.CheckAccess())
-        {
-            RebuildWizardStoreCards();
-        }
-        else
-        {
-            Dispatcher.UIThread.Post(RebuildWizardStoreCards);
         }
     }
 
@@ -2631,7 +2699,14 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                 ReconcileAppsFromState(_lastState, _lastRunning);
             }
 
+            for (int i = 0; i < TemplateTiles.Count; i++)
+            {
+                TemplateTiles[i].RefreshLocalizedText();
+            }
+
             RefreshWizardLocalizedText();
+            RefreshManualInstallLocalizedText();
+            RefreshNewAppsLocalizedText();
         }
 
         if (Application.Current is null || Dispatcher.UIThread.CheckAccess())
@@ -2883,7 +2958,11 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             }
         }
 
-        return null;
+        // The app was upgraded inside the template, and its name carries the version.
+        int match = TemplateSoftwareMerger.MatchSameApps(
+            [new SoftwareIdentity(wingetId, displayName)],
+            ToIdentities(inv))[0];
+        return match < 0 ? null : inv[match];
     }
 
     public static GuestLaunchDescriptor? BuildGuestLaunchDescriptor(GuestAppLaunchTarget? target)
@@ -2928,8 +3007,8 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         _disposed = true;
         TemplateBlockingDialog.PropertyChanged -= OnTemplateBlockingDialogPropertyChanged;
         _catalog.IconsUpdated -= OnCatalogIconsUpdated;
-        _catalog.CatalogUpdated -= OnCatalogUpdated;
         SandvisorLocalizer.LanguageChanged -= OnLanguageChanged;
+        _manualPreparation?.Cancellation.Cancel();
         DisposeWizard();
     }
 
@@ -2945,7 +3024,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                 && !WizardCreateNewTemplate)
             {
                 WizardCreateNewTemplate = true;
-                RefreshWizardInstalledFlagsInPlace();
+                RefreshWizardStoreTarget();
             }
         }
     }

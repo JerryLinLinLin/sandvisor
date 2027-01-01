@@ -248,13 +248,72 @@
                     VerticalScrollBarVisibility="Auto">
         <ItemsControl x:Name="AppsGridItemsControl"
                       Margin="32,20,32,48"
-                      ItemsSource="{Binding VisibleApps}">
+                      ItemsSource="{Binding GridItems}">
           <ItemsControl.ItemsPanel>
             <ItemsPanelTemplate>
               <WrapPanel Orientation="Horizontal" />
             </ItemsPanelTemplate>
           </ItemsControl.ItemsPanel>
-          <ItemsControl.ItemTemplate>
+          <ItemsControl.DataTemplates>
+            <!-- Template Tile: what a template that is being edited or was just edited needs next -->
+            <DataTemplate x:DataType="vm:TemplateStatusTileViewModel">
+              <Button Classes="AppLauncherTile TemplateStatusTile"
+                      Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).ClickTemplateTileCommand}"
+                      CommandParameter="{Binding}"
+                      AutomationProperties.Name="{Binding Title}"
+                      ToolTip.Tip="{Binding Tooltip}">
+                <StackPanel HorizontalAlignment="Stretch">
+                  <Panel Width="56" Height="56" HorizontalAlignment="Center">
+                    <controls:SvgIcon Kind="{Binding IconKind}"
+                                      IconSize="34"
+                                      StrokeThickness="1.5"
+                                      Foreground="{DynamicResource InkSecondaryBrush}"
+                                      IsVisible="{Binding !IsBusy}"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center" />
+                    <Border Classes="AppInstallingRingBadge" IsVisible="{Binding IsBusy}">
+                      <Panel Width="20"
+                             Height="20"
+                             HorizontalAlignment="Center"
+                             VerticalAlignment="Center">
+                        <Ellipse Width="20"
+                                 Height="20"
+                                 Stroke="{DynamicResource LineStrongBrush}"
+                                 StrokeThickness="2" />
+                        <Arc Classes="OnboardingSpinner"
+                             Width="20"
+                             Height="20"
+                             StartAngle="0"
+                             SweepAngle="105"
+                             Stroke="{DynamicResource AccentTextBrush}"
+                             StrokeThickness="2"
+                             StrokeLineCap="Round" />
+                      </Panel>
+                    </Border>
+                  </Panel>
+
+                  <TextBlock Classes="AppTileName" Margin="0,10,0,0" Text="{Binding Title}" />
+
+                  <StackPanel Height="18"
+                              Margin="0,4,0,0"
+                              Orientation="Horizontal"
+                              HorizontalAlignment="Center"
+                              Spacing="6">
+                    <Ellipse Classes="StatusDot Blue"
+                             IsVisible="{Binding HasBlueDot}"
+                             VerticalAlignment="Center" />
+                    <Ellipse Classes="StatusDot Warn"
+                             IsVisible="{Binding HasWarnDot}"
+                             VerticalAlignment="Center" />
+                    <TextBlock Classes="TemplateTileStatus"
+                               Classes.Accent="{Binding IsStatusAccent}"
+                               Classes.Warn="{Binding IsStatusWarn}"
+                               Text="{Binding StatusText}" />
+                  </StackPanel>
+                </StackPanel>
+              </Button>
+            </DataTemplate>
+
             <DataTemplate x:DataType="vm:AppLauncherTileViewModel">
               <Border Classes="AppTileWrapper"
                       Background="Transparent">
@@ -287,6 +346,7 @@
                         <!-- Ready App Tile Context Actions -->
                         <MenuItem Header="{Binding AppsMenuOpen, Source={x:Static loc:Loc.Instance}}"
                                   IsVisible="{Binding IsNotInstalling}"
+                                  IsEnabled="{Binding IsAvailable}"
                                   Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).ClickAppCommand}"
                                   CommandParameter="{Binding}">
                           <MenuItem.Icon>
@@ -303,6 +363,7 @@
                         </MenuItem>
                         <MenuItem Header="{Binding AppsMenuOpenNewTemp, Source={x:Static loc:Loc.Instance}}"
                                   IsVisible="{Binding IsNotInstalling}"
+                                  IsEnabled="{Binding IsAvailable}"
                                   Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).LaunchNewTemporaryInstanceCommand}"
                                   CommandParameter="{Binding}">
                           <MenuItem.Icon>
@@ -456,6 +517,10 @@
                                    Text="{Binding InstallStatusText}"
                                    IsVisible="{Binding IsInstalling}" />
 
+                        <TextBlock Classes="AppUnavailableStatus"
+                                   Text="{Binding UnavailableText}"
+                                   IsVisible="{Binding IsUnavailable}" />
+
                         <StackPanel Orientation="Horizontal"
                                     HorizontalAlignment="Center"
                                     VerticalAlignment="Center"
@@ -537,7 +602,7 @@
                 </Panel>
               </Border>
             </DataTemplate>
-          </ItemsControl.ItemTemplate>
+          </ItemsControl.DataTemplates>
         </ItemsControl>
       </ScrollViewer>
     </Panel>

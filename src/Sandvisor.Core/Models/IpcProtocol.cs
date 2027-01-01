@@ -573,7 +573,8 @@ public sealed record IpcResponse(
     UnifiedBehaviorPageResponse? UnifiedBehaviorPage = null,
     UnifiedBehaviorEvidenceResponse? UnifiedBehaviorEvidence = null,
     SandboxAppEntry? AppEntry = null,
-    SandboxRuntimeMetrics? RuntimeMetrics = null);
+    SandboxRuntimeMetrics? RuntimeMetrics = null,
+    IReadOnlyList<string>? EditingTemplateIds = null);
 
 public sealed record GuestRuntimeMetricsSnapshot(
     ulong CpuIdleTicks,

@@ -7,6 +7,7 @@ using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Styling;
+using Avalonia.VisualTree;
 using Sandvisor.App;
 using Sandvisor.App.Localization;
 using Sandvisor.App.Services;
@@ -452,10 +453,10 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             Assert.Equal("Daily Browsers", viewModel.Apps.WizardSelectedTemplate?.DisplayLabel);
 
             // Select an uninstalled app from the embedded store on a template with a running ephemeral sandbox.
-            AddAppStoreCardViewModel? cardToPick = viewModel.Apps.WizardStoreCards.FirstOrDefault(c => !c.IsAlreadyInstalled)
-                ?? (viewModel.Apps.WizardStoreCards.Count > 0 ? viewModel.Apps.WizardStoreCards[0] : null);
+            StoreAppCardViewModel? cardToPick = viewModel.Apps.WizardStore.CuratedApps.FirstOrDefault(c => !c.IsInstalled)
+                ?? (viewModel.Apps.WizardStore.CuratedApps.Count > 0 ? viewModel.Apps.WizardStore.CuratedApps[0] : null);
             Assert.NotNull(cardToPick);
-            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(cardToPick);
+            viewModel.Apps.WizardStore.ToggleCardCommand.Execute(cardToPick);
             PumpUi(window);
 
             Assert.True(viewModel.Apps.CanWizardAdvanceFromStep1);
@@ -753,9 +754,8 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.Apps.IsAddAppWizardOpen);
             Assert.Equal(1, viewModel.Apps.WizardStep);
             AddAppWizardModalView wizardView = FindSingleDescendant<AddAppWizardModalView>(window);
-            ListBox? virtualList = wizardView.FindControl<ListBox>("WizardStoreCardsControl");
-            Assert.NotNull(virtualList);
-            Assert.NotEmpty(viewModel.Apps.WizardStoreRows);
+            Assert.Single(wizardView.GetVisualDescendants().OfType<ListBox>(), static list => list.Name == "StoreList");
+            Assert.NotEmpty(viewModel.Apps.WizardStore.Rows);
 
             WizardTemplateOption? appendableOption = viewModel.Apps.WizardTemplateOptions.FirstOrDefault(
                 t => string.Equals(t.TemplateId, cleanTpl.Id, StringComparison.OrdinalIgnoreCase));
@@ -763,32 +763,32 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             Assert.True(appendableOption!.IsInstallingAppendable);
             Assert.Contains("安装中", appendableOption.DisplayLabel, StringComparison.Ordinal);
 
-            // Virtualized in-place toggle check: switching Existing <-> New template must NOT rebuild WizardStoreRows or cards!
-            WizardStorePairRow firstRowRef = viewModel.Apps.WizardStoreRows[0];
-            AddAppStoreCardViewModel firstCardRef = viewModel.Apps.WizardStoreCards[0];
+            // Virtualized in-place toggle check: switching Existing <-> New template must NOT rebuild the store rows or cards!
+            StoreFeedRow firstRowRef = viewModel.Apps.WizardStore.Rows[0];
+            StoreAppCardViewModel firstCardRef = viewModel.Apps.WizardStore.CuratedApps[0];
             viewModel.Apps.SelectWizardTemplateNewCommand.Execute(null);
             PumpUi(window);
-            Assert.True(ReferenceEquals(firstRowRef, viewModel.Apps.WizardStoreRows[0]));
-            Assert.True(ReferenceEquals(firstCardRef, viewModel.Apps.WizardStoreCards[0]));
+            Assert.True(ReferenceEquals(firstRowRef, viewModel.Apps.WizardStore.Rows[0]));
+            Assert.True(ReferenceEquals(firstCardRef, viewModel.Apps.WizardStore.CuratedApps[0]));
 
             viewModel.Apps.SelectWizardTemplateExistingCommand.Execute(null);
             viewModel.Apps.WizardSelectedTemplate = appendableOption;
             PumpUi(window);
-            Assert.True(ReferenceEquals(firstRowRef, viewModel.Apps.WizardStoreRows[0]));
-            Assert.True(ReferenceEquals(firstCardRef, viewModel.Apps.WizardStoreCards[0]));
+            Assert.True(ReferenceEquals(firstRowRef, viewModel.Apps.WizardStore.Rows[0]));
+            Assert.True(ReferenceEquals(firstCardRef, viewModel.Apps.WizardStore.CuratedApps[0]));
 
             // Chrome is tagged Queued in active job; pick another app to trigger the Append-to-active notice!
-            AddAppStoreCardViewModel? chromeCard = viewModel.Apps.WizardStoreCards.FirstOrDefault(
+            StoreAppCardViewModel? chromeCard = viewModel.Apps.WizardStore.CuratedApps.FirstOrDefault(
                 c => string.Equals(c.WingetId, "Google.Chrome", StringComparison.OrdinalIgnoreCase));
             if (chromeCard is not null)
             {
-                Assert.True(chromeCard.IsQueuedInActiveJob);
+                Assert.True(chromeCard.IsQueued);
                 Assert.True(chromeCard.ShowStatusTag);
             }
 
-            AddAppStoreCardViewModel extraCard = viewModel.Apps.WizardStoreCards.First(
-                c => !c.IsAlreadyInstalled && !c.IsQueuedInActiveJob);
-            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(extraCard);
+            StoreAppCardViewModel extraCard = viewModel.Apps.WizardStore.CuratedApps.First(
+                c => !c.IsInstalled && !c.IsQueued);
+            viewModel.Apps.WizardStore.ToggleCardCommand.Execute(extraCard);
             PumpUi(window);
             Assert.True(viewModel.Apps.ShowWizardAppendToActiveHint);
             CaptureIfRequested(window, screenshotDir, "apps_add_wizard_append_zh_light.png");
@@ -853,9 +853,9 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             WizardTemplateOption pinnedAppendable = viewModel.Apps.WizardTemplateOptions.First(
                 t => string.Equals(t.TemplateId, cleanTpl.Id, StringComparison.OrdinalIgnoreCase) && t.IsInstallingAppendable);
             viewModel.Apps.WizardSelectedTemplate = pinnedAppendable;
-            AddAppStoreCardViewModel pickedForRace = viewModel.Apps.WizardStoreCards.First(
-                c => !c.IsAlreadyInstalled && !c.IsQueuedInActiveJob);
-            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(pickedForRace);
+            StoreAppCardViewModel pickedForRace = viewModel.Apps.WizardStore.CuratedApps.First(
+                c => !c.IsInstalled && !c.IsQueued);
+            viewModel.Apps.WizardStore.ToggleCardCommand.Execute(pickedForRace);
             viewModel.Apps.WizardGoNextCommand.Execute(null);
             PumpUi(window);
             Assert.Equal(2, viewModel.Apps.WizardStep);
@@ -934,9 +934,9 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             WizardTemplateOption cleanOpt = viewModel.Apps.WizardTemplateOptions.First(
                 t => string.Equals(t.TemplateId, cleanTpl.Id, StringComparison.OrdinalIgnoreCase));
             viewModel.Apps.WizardSelectedTemplate = cleanOpt;
-            AddAppStoreCardViewModel firstCard = viewModel.Apps.WizardStoreCards[0];
-            AddAppStoreCardViewModel secondCard = viewModel.Apps.WizardStoreCards[1];
-            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(firstCard);
+            StoreAppCardViewModel firstCard = viewModel.Apps.WizardStore.CuratedApps[0];
+            StoreAppCardViewModel secondCard = viewModel.Apps.WizardStore.CuratedApps[1];
+            viewModel.Apps.WizardStore.ToggleCardCommand.Execute(firstCard);
             viewModel.Apps.WizardGoNextCommand.Execute(null);
             PumpUi(window);
 
@@ -955,7 +955,7 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             WizardTemplateOption activeAppendOpt = viewModel.Apps.WizardTemplateOptions.First(
                 t => string.Equals(t.TemplateId, activeJob!.TemplateId, StringComparison.OrdinalIgnoreCase) && t.IsInstallingAppendable);
             viewModel.Apps.WizardSelectedTemplate = activeAppendOpt;
-            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(secondCard);
+            viewModel.Apps.WizardStore.ToggleCardCommand.Execute(secondCard);
             viewModel.Apps.WizardGoNextCommand.Execute(null);
             PumpUi(window);
 
@@ -1420,11 +1420,11 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             // 1. Already-installed-only selection on a blocked template MUST skip the blocking dialog completely!
             viewModel.Apps.OpenAddAppWizardCommand.Execute(null);
             PumpUi(window);
-            AddAppStoreCardViewModel? installedChromeCard = viewModel.Apps.WizardStoreCards.FirstOrDefault(
+            StoreAppCardViewModel? installedChromeCard = viewModel.Apps.WizardStore.CuratedApps.FirstOrDefault(
                 c => string.Equals(c.WingetId, "Google.Chrome", StringComparison.OrdinalIgnoreCase));
             Assert.NotNull(installedChromeCard);
-            Assert.True(installedChromeCard!.IsAlreadyInstalled);
-            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(installedChromeCard);
+            Assert.True(installedChromeCard!.IsInstalled);
+            viewModel.Apps.WizardStore.ToggleCardCommand.Execute(installedChromeCard);
             viewModel.Apps.WizardGoNextCommand.Execute(null);
             PumpUi(window);
             Assert.False(viewModel.Apps.IsTemplateBlockingDialogOpen);
@@ -1433,9 +1433,9 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             // Go back to Step 1 and pick an uninstalled app (e.g. Firefox or first uninstalled card).
             viewModel.Apps.WizardGoBackCommand.Execute(null);
             PumpUi(window);
-            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(installedChromeCard);
-            AddAppStoreCardViewModel uninstalledCard = viewModel.Apps.WizardStoreCards.First(c => !c.IsAlreadyInstalled);
-            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(uninstalledCard);
+            viewModel.Apps.WizardStore.ToggleCardCommand.Execute(installedChromeCard);
+            StoreAppCardViewModel uninstalledCard = viewModel.Apps.WizardStore.CuratedApps.First(c => !c.IsInstalled);
+            viewModel.Apps.WizardStore.ToggleCardCommand.Execute(uninstalledCard);
             PumpUi(window);
             CaptureIfRequested(window, screenshotDir, "blocking_step1_clean_zh_light.png");
 
@@ -1543,8 +1543,8 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             Assert.Equal("开发办公模板", persistOpt.DisplayLabel);
             Assert.True(persistOpt.HasDependentSandboxes);
             viewModel.Apps.WizardSelectedTemplate = persistOpt;
-            AddAppStoreCardViewModel persistAppCard = viewModel.Apps.WizardStoreCards.First(c => !c.IsAlreadyInstalled);
-            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(persistAppCard);
+            StoreAppCardViewModel persistAppCard = viewModel.Apps.WizardStore.CuratedApps.First(c => !c.IsInstalled);
+            viewModel.Apps.WizardStore.ToggleCardCommand.Execute(persistAppCard);
             PumpUi(window);
 
             viewModel.Apps.WizardGoNextCommand.Execute(null);
@@ -1671,8 +1671,8 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             viewModel.Apps.OpenAddAppWizardCommand.Execute(null);
             PumpUi(window);
             viewModel.Apps.WizardSelectedTemplate = viewModel.Apps.WizardTemplateOptions.Single(t => t.TemplateId == tplMixed.Id);
-            AddAppStoreCardViewModel mixedCard = viewModel.Apps.WizardStoreCards.First(c => !c.IsAlreadyInstalled);
-            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(mixedCard);
+            StoreAppCardViewModel mixedCard = viewModel.Apps.WizardStore.CuratedApps.First(c => !c.IsInstalled);
+            viewModel.Apps.WizardStore.ToggleCardCommand.Execute(mixedCard);
             viewModel.Apps.WizardGoNextCommand.Execute(null);
             PumpUi(window);
 
@@ -1750,6 +1750,331 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             desktopDirectoryOverride: Path.Combine(_tempRoot, "Desktop"),
             programsDirectoryOverride: Path.Combine(_tempRoot, "Programs"),
             appExecutablePathOverride: Path.Combine(_tempRoot, "Sandvisor.App.exe"));
+    }
+
+    [AvaloniaFact]
+    public async Task ManualInstallPausesTheTemplatesAppsAndOffersTheNewOnesAfterLocking()
+    {
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        (SandvisorStateDocument state, _) = CreateAppsSeedState("zh-CN");
+        string templateId = state.Templates[0].Id;
+        string editorId = $"maint-{templateId}";
+        state = state with { Sandboxes = [.. state.Sandboxes.Where(sandbox => sandbox.TemplateId != templateId)] };
+        var backend = new RecordingBackendClient(state) { HasAdminAccess = true };
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail, appShortcutService: CreateIsolatedShortcutService());
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+        AppsViewModel apps = viewModel.Apps;
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateAppsCommand.Execute(null);
+            PumpUi(window);
+            AssignTestIcons(apps.AllApps);
+
+            // 1. The store offers the manual way out, and the dialog says what happens to the picked apps and the running ones.
+            apps.OpenAddAppWizardCommand.Execute(null);
+            PumpUi(window);
+            apps.WizardSelectedTemplate = apps.WizardTemplateOptions.Single(option => option.TemplateId == templateId);
+            apps.WizardStore.ToggleCardCommand.Execute(apps.WizardStore.CuratedApps.First(static card => !card.IsInstalled));
+            PumpUi(window);
+            Button manualInstallButton = FindSingleDescendant<SoftwareStoreView>(window).FindControl<Button>("ManualInstallButton")!;
+            Assert.True(manualInstallButton.IsVisible);
+            CaptureIfRequested(window, screenshotDir, "manual_install_store_light.png");
+
+            await apps.WizardStore.OpenDesktopCommand.ExecuteAsync(null);
+            PumpUi(window);
+            ManualInstallDialog dialog = FindSingleDescendant<ManualInstallDialog>(window);
+            Assert.Equal("Daily Browsers", dialog.FindControl<TextBlock>("ManualTemplateNameText")!.Text);
+            Assert.True(dialog.FindControl<Grid>("ManualSelectionNote")!.IsVisible);
+            Assert.True(dialog.FindControl<Grid>("ManualAppsPausedNote")!.IsVisible);
+            CaptureInBothThemes(window, screenshotDir, "manual_install_dialog");
+            (window.Width, window.Height) = (820, 560);
+            CaptureIfRequested(window, screenshotDir, "manual_install_dialog_compact_light.png", minWidth: 800, minHeight: 540);
+            (window.Width, window.Height) = (1160, 700);
+
+            // Escape goes back to the store with the selection intact.
+            window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.False(apps.IsManualInstallDialogOpen);
+            Assert.True(apps.IsAddAppWizardOpen);
+            Assert.True(apps.WizardStore.HasSelection);
+
+            // An app that was started from the desktop meanwhile uses the template, so the user is asked what to do first.
+            await apps.WizardStore.OpenDesktopCommand.ExecuteAsync(null);
+            SandboxProfile startedMeanwhile = CreateAppsSeedState("zh-CN").State.Sandboxes[0] with { Id = "sbx-meanwhile", TemplateId = templateId };
+            backend.UpdateState(current => current with { Sandboxes = [.. current.Sandboxes, startedMeanwhile] });
+            await viewModel.RefreshStateAsync();
+            await apps.ConfirmManualInstallCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(apps.TemplateBlockingDialog.IsOpen);
+            Assert.True(apps.IsAddAppWizardOpen);
+            Assert.DoesNotContain(backend.SentRequests, static request => request.Command == IpcCommands.StartTemplateMaintenance);
+            apps.TemplateBlockingDialog.CancelCommand.Execute(null);
+            backend.UpdateState(current => current with { Sandboxes = [.. current.Sandboxes.Where(static sandbox => sandbox.Id != "sbx-meanwhile")] });
+            await viewModel.RefreshStateAsync();
+
+            // 2. While the desktop is open, the template has a tile and its apps stay visible but cannot start.
+            await apps.WizardStore.OpenDesktopCommand.ExecuteAsync(null);
+            await apps.ConfirmManualInstallCommand.ExecuteAsync(null);
+            SetTemplate(backend, templateId, static template => template with { IsSealedReadOnly = false, NeedsSoftwareCheck = true });
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.False(apps.HasAnyModalOpen);
+            Assert.Contains(backend.SentRequests, request => request.Command == IpcCommands.StartTemplateMaintenance && request.TemplateId == templateId);
+            TemplateStatusTileViewModel tile = Assert.Single(apps.TemplateTiles);
+            Assert.Equal(TemplateStatusKind.Editing, tile.Kind);
+            Assert.Same(tile, apps.GridItems[0]);
+            AppLauncherTileViewModel chrome = apps.AllApps.Single(static app => app.DisplayName == "Google Chrome");
+            Assert.Equal(AppUnavailableReason.TemplateBeingEdited, chrome.UnavailableReason);
+            Assert.True(apps.AllApps.Single(static app => app.DisplayName == "Visual Studio Code").IsAvailable);
+            CaptureInBothThemes(window, screenshotDir, "apps_template_editing");
+
+            viewModel.Notifications.Clear();
+            await apps.ClickAppCommand.ExecuteAsync(chrome);
+            await apps.LaunchNewTemporaryInstanceCommand.ExecuteAsync(chrome);
+            Assert.DoesNotContain(backend.SentRequests, static request => request.Command == IpcCommands.LaunchSandbox);
+            Assert.Contains(viewModel.Notifications, static toast => toast.Title == "Google Chrome");
+
+            await apps.ClickTemplateTileCommand.ExecuteAsync(tile);
+            Assert.Equal(editorId, Assert.Single(rail.FocusCalls));
+
+            // Without administrator rights the service names the template but hides its editor. Nothing changes on screen.
+            RunningSandboxInfo[] withEditor = [.. backend.RunningSandboxes];
+            backend.EditingTemplateIds = [templateId];
+            backend.SetRunningSandboxes([.. withEditor.Where(static sandbox => !sandbox.IsTemplateMaintenance)]);
+            viewModel.OpenTemplateSoftwareModal(templateId);
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.IsMaintenanceOpen);
+            Assert.Equal(TemplateStatusKind.Editing, tile.Kind);
+            viewModel.CloseTemplateSoftwareModal();
+            backend.EditingTemplateIds = null;
+            backend.SetRunningSandboxes(withEditor);
+            await viewModel.RefreshStateAsync();
+
+            // 3. Closing the desktop without locking turns the same tile into a reminder that can lock or continue.
+            rail.EmitWindowCount(editorId, 0);
+            PumpUi(window);
+            Assert.Same(tile, Assert.Single(apps.TemplateTiles));
+            Assert.Equal(TemplateStatusKind.NotLocked, tile.Kind);
+            Assert.Equal(AppUnavailableReason.TemplateNotLocked, chrome.UnavailableReason);
+            CaptureInBothThemes(window, screenshotDir, "apps_template_not_locked");
+            await apps.ClickTemplateTileCommand.ExecuteAsync(tile);
+            PumpUi(window);
+            Assert.True(viewModel.HasActiveDialog);
+            CaptureIfRequested(window, screenshotDir, "apps_template_not_locked_dialog_light.png");
+            await viewModel.ActiveDialog!.ExecutePrimaryCommand.ExecuteAsync(null);
+            Assert.Contains(backend.SentRequests, request => request.Command == IpcCommands.SealTemplate && request.TemplateId == templateId);
+
+            // 4. The check after locking found two apps: one toast, one tile, and the old apps work again.
+            viewModel.Notifications.Clear();
+            backend.SetRunningSandboxes([]);
+            SetTemplate(backend, templateId, static template => template with
+            {
+                IsSealedReadOnly = true,
+                NeedsSoftwareCheck = null,
+                SoftwareInventory =
+                [
+                    .. template.SoftwareInventory!,
+                    new TemplateSoftwareEntry(
+                        "WeChat",
+                        Version: "4.0.1",
+                        Publisher: "Tencent",
+                        LaunchTarget: new GuestAppLaunchTarget(GuestAppLaunchKind.Executable, @"C:\Program Files\Tencent\WeChat\WeChat.exe"),
+                        IsLaunchableGuiApp: true,
+                        IsNewlyFound: true),
+                    new TemplateSoftwareEntry(
+                        "Driver Helper",
+                        Publisher: "Contoso",
+                        LaunchTarget: new GuestAppLaunchTarget(GuestAppLaunchKind.Executable, @"C:\Program Files\Contoso\helper.exe"),
+                        IsNewlyFound: true),
+                ],
+            });
+            await viewModel.RefreshStateAsync();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.Equal(TemplateStatusKind.NewApps, tile.Kind);
+            Assert.Equal(2, tile.NewAppsCount);
+            Assert.Single(viewModel.Notifications, toast => toast.Title == tile.Title);
+            Assert.True(chrome.IsAvailable);
+            Assert.DoesNotContain(apps.AllApps, static app => app.DisplayName == "WeChat");
+            CaptureInBothThemes(window, screenshotDir, "apps_new_apps_found");
+
+            // 5. Ticked apps go on the page, the others into the hidden list, and nothing is asked twice.
+            await apps.ClickTemplateTileCommand.ExecuteAsync(tile);
+            PumpUi(window);
+            Assert.True(apps.NewApps.Single(static app => app.DisplayName == "WeChat").IsSelected);
+            Assert.False(apps.NewApps.Single(static app => app.DisplayName == "Driver Helper").IsSelected);
+            CaptureInBothThemes(window, screenshotDir, "new_apps_window");
+            (window.Width, window.Height) = (820, 560);
+            CaptureIfRequested(window, screenshotDir, "new_apps_window_compact_light.png", minWidth: 800, minHeight: 540);
+            (window.Width, window.Height) = (1160, 700);
+            apps.WizardCreateDesktopShortcut = false;
+            apps.WizardCreateStartMenuShortcut = false;
+
+            // Saving cannot be interrupted halfway, and late clicks do not change what is saved.
+            var release = new TaskCompletionSource();
+            backend.CustomHandler = async (request, cancellationToken) =>
+            {
+                if (request.Command == IpcCommands.UpsertSandboxApp)
+                {
+                    await release.Task.WaitAsync(cancellationToken);
+                }
+
+                return null;
+            };
+            Task saving = apps.ConfirmNewAppsCommand.ExecuteAsync(null);
+            window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+            apps.ToggleNewAppCommand.Execute(apps.NewApps.Single(static app => app.DisplayName == "Driver Helper"));
+            Assert.True(apps.IsNewAppsModalOpen);
+            release.SetResult();
+            await saving;
+            backend.CustomHandler = null;
+            PumpUi(window);
+            Assert.False(apps.IsNewAppsModalOpen);
+            Assert.Empty(apps.TemplateTiles);
+            Assert.Contains(apps.AllApps, static app => app.DisplayName == "WeChat");
+            Assert.Contains(apps.HiddenApps, static app => app.DisplayName == "Driver Helper");
+
+            // 6. A template whose check failed offers to check again.
+            SetTemplate(backend, templateId, static template => template with { NeedsSoftwareCheck = true });
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            tile = Assert.Single(apps.TemplateTiles);
+            Assert.Equal(TemplateStatusKind.CheckFailed, tile.Kind);
+            Assert.True(chrome.IsAvailable);
+            CaptureInBothThemes(window, screenshotDir, "apps_check_failed");
+            await apps.ClickTemplateTileCommand.ExecuteAsync(tile);
+            Assert.Contains(
+                backend.SentRequests,
+                request => request.Command == IpcCommands.RefreshTemplateSoftwareInventory && request.TemplateId == templateId);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task ManualInstallPreparesNewAndClonedTemplatesBeforeOpeningTheDesktop()
+    {
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        (SandvisorStateDocument state, List<RunningSandboxInfo> running) = CreateAppsSeedState("zh-CN");
+        string templateId = state.Templates[0].Id;
+        var backend = new RecordingBackendClient(state, running) { HasAdminAccess = true };
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail, appShortcutService: CreateIsolatedShortcutService());
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+        AppsViewModel apps = viewModel.Apps;
+        var buildRunning = new BuildProgressInfo("op-manual", "Creating", 20, IsCompleted: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateAppsCommand.Execute(null);
+            PumpUi(window);
+            AssignTestIcons(apps.AllApps);
+
+            // 1. Canceling while the new template is being created stops the build and opens nothing.
+            backend.TemplateBuildProgressSequence.Enqueue(buildRunning);
+            backend.TemplateBuildProgressSequence.Enqueue(buildRunning);
+            await OpenForNewTemplateAsync("微信模板");
+            Task preparation = apps.ConfirmManualInstallCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(apps.IsManualPreparing);
+            Assert.False(apps.IsAddAppWizardOpen);
+            CaptureInBothThemes(window, screenshotDir, "manual_install_preparing");
+            await apps.CancelManualInstallCommand.ExecuteAsync(null);
+            await preparation;
+            PumpUi(window);
+            Assert.False(apps.IsManualInstallDialogOpen);
+            Assert.Empty(apps.TemplateTiles);
+            Assert.Contains(backend.SentRequests, static request => request.Command == IpcCommands.CancelTemplateBuild);
+            Assert.DoesNotContain(backend.SentRequests, static request => request.Command == IpcCommands.StartTemplateMaintenance);
+
+            // 2. In the background the Apps page shows the progress, and the desktop opens once the template is there.
+            backend.TemplateBuildProgressSequence.Enqueue(buildRunning);
+            backend.TemplateBuildProgressSequence.Enqueue(buildRunning);
+            await OpenForNewTemplateAsync("微信模板");
+            preparation = apps.ConfirmManualInstallCommand.ExecuteAsync(null);
+            apps.CloseManualInstallDialogCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(preparation.IsCompleted);
+            TemplateStatusTileViewModel tile = Assert.Single(apps.TemplateTiles);
+            Assert.Equal(TemplateStatusKind.Creating, tile.Kind);
+            await apps.ClickTemplateTileCommand.ExecuteAsync(tile);
+            Assert.True(apps.IsManualInstallDialogOpen);
+
+            await preparation;
+            PumpUi(window);
+            SoftwareTemplateRecord created = backend.CurrentState.Templates.Single(static template => template.Name == "微信模板");
+            Assert.Contains(backend.SentRequests, request => request.Command == IpcCommands.StartTemplateMaintenance && request.TemplateId == created.Id);
+            Assert.False(apps.IsManualInstallDialogOpen);
+            Assert.Equal(TemplateStatusKind.Editing, Assert.Single(apps.TemplateTiles).Kind);
+
+            // 3. A template that a sandbox still uses is cloned first, and the clone is what gets edited.
+            apps.OpenAddAppWizardCommand.Execute(null);
+            PumpUi(window);
+            apps.WizardSelectedTemplate = apps.WizardTemplateOptions.Single(option => option.TemplateId == templateId);
+            await apps.WizardStore.OpenDesktopCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(apps.IsTemplateBlockingDialogOpen);
+            apps.TemplateBlockingDialog.SelectCloneChoiceCommand.Execute(null);
+            apps.TemplateBlockingDialog.CloneTemplateName = "浏览器副本";
+            await apps.TemplateBlockingDialog.ConfirmCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(apps.IsManualInstallDialogOpen);
+            Assert.Equal("浏览器副本", apps.ManualTemplateName);
+            Assert.False(apps.ShowManualAppsPausedNote);
+            await apps.ConfirmManualInstallCommand.ExecuteAsync(null);
+            SoftwareTemplateRecord cloned = backend.CurrentState.Templates.Single(static template => template.Name == "浏览器副本");
+            Assert.Contains(backend.SentRequests, request => request.Command == IpcCommands.StartTemplateMaintenance && request.TemplateId == cloned.Id);
+            Assert.DoesNotContain(backend.SentRequests, request => request.Command == IpcCommands.StartTemplateMaintenance && request.TemplateId == templateId);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        }
+
+        async Task OpenForNewTemplateAsync(string name)
+        {
+            apps.OpenAddAppWizardCommand.Execute(null);
+            apps.SelectWizardTemplateNewCommand.Execute(null);
+            apps.WizardNewTemplateName = name;
+            await apps.WizardStore.OpenDesktopCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(apps.IsManualInstallDialogOpen);
+        }
+    }
+
+    private static void SetTemplate(
+        RecordingBackendClient backend,
+        string templateId,
+        Func<SoftwareTemplateRecord, SoftwareTemplateRecord> change)
+    {
+        backend.UpdateState(state => state with
+        {
+            Templates = [.. state.Templates.Select(template => template.Id == templateId ? change(template) : template)],
+        });
+    }
+
+    private static void CaptureInBothThemes(Window window, string? screenshotDir, string name)
+    {
+        CaptureIfRequested(window, screenshotDir, $"{name}_light.png");
+        Application.Current!.RequestedThemeVariant = ThemeVariant.Dark;
+        CaptureIfRequested(window, screenshotDir, $"{name}_dark.png");
+        Application.Current.RequestedThemeVariant = ThemeVariant.Light;
+        PumpUi(window);
     }
 
     private static (SandvisorStateDocument State, List<RunningSandboxInfo> Running) CreateAppsSeedState(string uiLanguage)

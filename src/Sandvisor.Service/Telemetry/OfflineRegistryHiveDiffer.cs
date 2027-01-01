@@ -85,6 +85,7 @@ internal sealed class OfflineRegistryHiveDiffer
     private const int MaxRecursionDepth = 32;
     private const int MaxVisitedKeysPerHive = 20_000;
     private const int MaxSubkeyListEntries = 16_384;
+    private const int MaxSubkeyRecords = 4_096;
     private const int MaxValuesPerKey = 4_096;
     private const int MaxKeyNameBytes = 512;
     private const int MaxValueNameBytes = 512;
@@ -199,6 +200,74 @@ internal sealed class OfflineRegistryHiveDiffer
         VolumeRegistrySnapshot active = CaptureVolumeSnapshot(activeVolumeRoot, guestAgentServiceName, cancellationToken);
         return DiffSnapshots(baseline, active, guestAgentServiceName);
     }
+
+    /// <summary>
+    /// Reads <paramref name="valueNames"/> from every direct subkey below <paramref name="parentKeyPaths"/> in one
+    /// offline hive. Returns false when the hive is missing, damaged, too large, reached through a reparse point, or
+    /// has changes that its log files no longer contain. A parent key that does not exist is not an error.
+    /// </summary>
+    internal static bool TryReadSubkeyValues(
+        string volumeRootPath,
+        string relativeHivePath,
+        IReadOnlyList<string> parentKeyPaths,
+        IReadOnlySet<string> valueNames,
+        List<IReadOnlyDictionary<string, string>> results,
+        CancellationToken cancellationToken)
+    {
+        if (!TryResolveSafeRelativeFile(volumeRootPath, relativeHivePath, out string hivePath)
+            || LoadHiveWithDirtyLogReplay(hivePath, out _) is not byte[] hiveBytes
+            || HasUnappliedChanges(hiveBytes))
+        {
+            return false;
+        }
+
+        var parser = new RegfHiveReader(hiveBytes);
+        if (!parser.TryGetRootKeyOffset(out uint rootOffset))
+        {
+            return false;
+        }
+
+        // A crafted hive can list one key thousands of times, so each key counts and is read only once.
+        var visitedOffsets = new HashSet<uint>();
+        for (int i = 0; i < parentKeyPaths.Count; i++)
+        {
+            if (!parser.TryResolveSubkeyPath(rootOffset, parentKeyPaths[i], out uint parentOffset))
+            {
+                continue;
+            }
+
+            foreach ((_, uint childOffset) in parser.EnumerateSubkeys(parentOffset))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!visitedOffsets.Add(childOffset))
+                {
+                    continue;
+                }
+
+                if (visitedOffsets.Count > MaxSubkeyRecords)
+                {
+                    return false;
+                }
+
+                var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach ((string valueName, string value) in parser.EnumerateValues(childOffset, valueNames))
+                {
+                    values[valueName] = value;
+                }
+
+                results.Add(values);
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// The two sequence numbers in the hive header differ until all logged changes are written to the hive.
+    /// </summary>
+    private static bool HasUnappliedChanges(byte[] hiveBytes) =>
+        BinaryPrimitives.ReadUInt32LittleEndian(hiveBytes.AsSpan(4, 4))
+            != BinaryPrimitives.ReadUInt32LittleEndian(hiveBytes.AsSpan(8, 4));
 
     internal static VolumeRegistrySnapshot CaptureVolumeSnapshot(
         string volumeRootPath,
@@ -1307,7 +1376,7 @@ internal sealed class OfflineRegistryHiveDiffer
         return after == keyPath.Length || keyPath[after] == '\\';
     }
 
-    private static bool TryResolveSafeRelativeFile(
+    internal static bool TryResolveSafeRelativeFile(
         string volumeRootPath,
         string relativePath,
         out string fullFilePath)
@@ -1511,7 +1580,7 @@ internal sealed class OfflineRegistryHiveDiffer
             return subkeys;
         }
 
-        public List<(string Name, string Preview)> EnumerateValues(uint nkOffset)
+        public List<(string Name, string Preview)> EnumerateValues(uint nkOffset, IReadOnlySet<string>? selectedNames = null)
         {
             var results = new List<(string Name, string Preview)>();
             if (!TryGetAllocatedCellBody(nkOffset, out ReadOnlySpan<byte> nkBody)
@@ -1535,7 +1604,8 @@ internal sealed class OfflineRegistryHiveDiffer
             {
                 uint vkOffset = BinaryPrimitives.ReadUInt32LittleEndian(listBody.Slice(i * 4, 4));
                 if (!TryGetAllocatedCellBody(vkOffset, out ReadOnlySpan<byte> vkBody)
-                    || !TryParseVkName(vkBody, out string name))
+                    || !TryParseVkName(vkBody, out string name)
+                    || selectedNames?.Contains(name) == false)
                 {
                     continue;
                 }

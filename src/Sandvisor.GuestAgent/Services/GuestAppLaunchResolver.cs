@@ -1,16 +1,8 @@
-using System.Text;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.Software;
 
 namespace Sandvisor.GuestAgent.Services;
-
-internal sealed record DiscoveredStartApp(
-    string DisplayName,
-    GuestAppLaunchTarget LaunchTarget,
-    string? ResolvedTargetExecutablePath,
-    string? IconSourcePath,
-    int IconIndex,
-    bool IsAppx);
 
 /// <summary>
 /// Discovers launchable Windows GUI application entry points inside a guest VM from
@@ -21,76 +13,6 @@ internal static class GuestAppLaunchResolver
 {
     private const int MaxStartMenuShortcuts = 400;
     private const int MaxStartMenuDepth = 4;
-
-    private static readonly string[] s_ignoredShortcutNameTokens =
-    [
-        "uninstall",
-        "remove ",
-        "readme",
-        "read me",
-        "release notes",
-        "changelog",
-        "license",
-        "licence",
-        "manual",
-        "documentation",
-        "user guide",
-        "help",
-        "website",
-        "homepage",
-        "visit ",
-        "support",
-        "troubleshoot",
-        "repair",
-        "modify",
-        "safe mode",
-        "reset settings",
-        "command prompt",
-        "developer command prompt",
-        "developer powershell",
-        "x64 native tools",
-        "x86 native tools",
-        "卸载",
-        "帮助",
-        "说明文档",
-        "自述",
-        "アンインストール",
-        "ヘルプ",
-    ];
-
-    private static readonly string[] s_ignoredTargetExtensions =
-    [
-        ".url",
-        ".chm",
-        ".hlp",
-        ".htm",
-        ".html",
-        ".txt",
-        ".md",
-        ".pdf",
-        ".rtf",
-        ".doc",
-        ".docx",
-        ".msi",
-        ".msc",
-        ".cpl",
-    ];
-
-    private static readonly string[] s_ignoredTargetFileNamePrefixes =
-    [
-        "unins",
-        "uninst",
-        "uninstall",
-        "msiexec",
-        "hh.exe",
-        "notepad.exe",
-        "cmd.exe",
-        "powershell.exe",
-        "pwsh.exe",
-        "conhost.exe",
-        "rundll32.exe",
-        "regedit.exe",
-    ];
 
     internal static async Task<IReadOnlyList<DiscoveredStartApp>> DiscoverStartAppsAsync(
         GuestCommandExecutor commandExecutor,
@@ -151,34 +73,6 @@ internal static class GuestAppLaunchResolver
         return discovered;
     }
 
-    private static readonly string[] s_ignoredEntryDisplayNameSuffixes =
-    [
-        " update",
-        " updater",
-        " update helper",
-        " maintenance service",
-        " crash reporter",
-    ];
-
-    internal static bool IsBackgroundUpdaterDisplayName(string? displayName)
-    {
-        if (string.IsNullOrWhiteSpace(displayName))
-        {
-            return false;
-        }
-
-        string trimmed = displayName.Trim();
-        for (int i = 0; i < s_ignoredEntryDisplayNameSuffixes.Length; i++)
-        {
-            if (trimmed.EndsWith(s_ignoredEntryDisplayNameSuffixes[i], StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     internal static DiscoveredStartApp? MatchDiscoveredApp(
         string displayName,
         string? wingetId,
@@ -187,51 +81,17 @@ internal static class GuestAppLaunchResolver
         string profileRoot,
         IReadOnlyList<DiscoveredStartApp> discovered)
     {
-        if (discovered.Count == 0 || IsBackgroundUpdaterDisplayName(displayName))
-        {
-            return null;
-        }
-
-        string normDisplay = NormalizeAppToken(displayName);
-        string? expandedInstallDir = string.IsNullOrWhiteSpace(installLocation)
-            ? null
-            : NormalizeDirectoryPrefix(GuestSoftwareManager.ExpandGuestEnvironmentVariables(installLocation.Trim().Trim('"'), profileRoot));
-        string? expandedIconExe = null;
-        if (GuestSoftwareManager.TryParseDisplayIcon(displayIconPath, profileRoot, out string? parsedIcon, out _)
-            && !string.IsNullOrWhiteSpace(parsedIcon)
-            && parsedIcon.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-        {
-            expandedIconExe = parsedIcon.Trim();
-        }
-
-        string? wingetPackageSegment = null;
-        if (!string.IsNullOrWhiteSpace(wingetId))
-        {
-            int dot = wingetId.LastIndexOf('.');
-            wingetPackageSegment = NormalizeAppToken(dot >= 0 ? wingetId[(dot + 1)..] : wingetId);
-        }
-
-        DiscoveredStartApp? best = null;
-        int bestScore = 0;
-
-        for (int i = 0; i < discovered.Count; i++)
-        {
-            DiscoveredStartApp candidate = discovered[i];
-            int score = ScoreCandidate(
-                candidate,
-                normDisplay,
-                wingetId,
-                wingetPackageSegment,
-                expandedInstallDir,
-                expandedIconExe);
-            if (score > bestScore)
-            {
-                bestScore = score;
-                best = candidate;
-            }
-        }
-
-        return bestScore >= 40 ? best : null;
+        string? expandedIcon = GuestSoftwareManager.TryParseDisplayIcon(displayIconPath, profileRoot, out string? parsedIcon, out _)
+            ? parsedIcon
+            : null;
+        return StartShortcutMatcher.MatchDiscoveredApp(
+            displayName,
+            wingetId,
+            string.IsNullOrWhiteSpace(installLocation)
+                ? null
+                : GuestSoftwareManager.ExpandGuestEnvironmentVariables(installLocation, profileRoot),
+            expandedIcon,
+            discovered);
     }
 
     internal static async Task<ResolveGuestAppLaunchResult> ResolveSingleAppAsync(
@@ -273,79 +133,6 @@ internal static class GuestAppLaunchResolver
             DiagnosticMessage: $"No launchable Start Menu shortcut or AppX entry matched '{displayName}'.");
     }
 
-    private static int ScoreCandidate(
-        DiscoveredStartApp candidate,
-        string normDisplay,
-        string? wingetId,
-        string? wingetPackageSegment,
-        string? expandedInstallDir,
-        string? expandedIconExe)
-    {
-        int score = 0;
-        string normCandidate = NormalizeAppToken(candidate.DisplayName);
-
-        // Exact normalized display name match.
-        if (!string.IsNullOrEmpty(normDisplay) && string.Equals(normDisplay, normCandidate, StringComparison.Ordinal))
-        {
-            score += 100;
-        }
-        else if (!string.IsNullOrEmpty(normDisplay) && !string.IsNullOrEmpty(normCandidate))
-        {
-            if (normDisplay.StartsWith(normCandidate, StringComparison.Ordinal)
-                || normCandidate.StartsWith(normDisplay, StringComparison.Ordinal))
-            {
-                score += 65;
-            }
-            else if (normDisplay.Contains(normCandidate, StringComparison.Ordinal)
-                || normCandidate.Contains(normDisplay, StringComparison.Ordinal))
-            {
-                if (Math.Min(normDisplay.Length, normCandidate.Length) >= 4)
-                {
-                    score += 45;
-                }
-            }
-        }
-
-        // Exact executable match with DisplayIcon.
-        if (!string.IsNullOrWhiteSpace(expandedIconExe)
-            && !string.IsNullOrWhiteSpace(candidate.ResolvedTargetExecutablePath)
-            && string.Equals(expandedIconExe, candidate.ResolvedTargetExecutablePath, StringComparison.OrdinalIgnoreCase))
-        {
-            score += 90;
-        }
-
-        // Target executable sits inside the app's InstallLocation.
-        if (!string.IsNullOrWhiteSpace(expandedInstallDir)
-            && !string.IsNullOrWhiteSpace(candidate.ResolvedTargetExecutablePath)
-            && candidate.ResolvedTargetExecutablePath.StartsWith(expandedInstallDir, StringComparison.OrdinalIgnoreCase))
-        {
-            score += 55;
-        }
-
-        // WinGet ID package segment match against shortcut name or AppX AUMID.
-        if (!string.IsNullOrWhiteSpace(wingetPackageSegment) && wingetPackageSegment.Length >= 3)
-        {
-            if (string.Equals(normCandidate, wingetPackageSegment, StringComparison.Ordinal))
-            {
-                score += 75;
-            }
-            else if (candidate.IsAppx
-                && candidate.LaunchTarget.Target.Contains(wingetPackageSegment, StringComparison.OrdinalIgnoreCase))
-            {
-                score += 60;
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(wingetId)
-            && candidate.IsAppx
-            && candidate.LaunchTarget.Target.Contains(wingetId, StringComparison.OrdinalIgnoreCase))
-        {
-            score += 80;
-        }
-
-        return score;
-    }
-
     private static void ScanShortcutDirectory(
         string rootDir,
         string profileRoot,
@@ -381,12 +168,7 @@ internal static class GuestAppLaunchResolver
                     foreach (string subDir in Directory.EnumerateDirectories(currentDir))
                     {
                         string folderName = Path.GetFileName(subDir);
-                        if (folderName.Equals("Startup", StringComparison.OrdinalIgnoreCase)
-                            || folderName.Equals("Administrative Tools", StringComparison.OrdinalIgnoreCase)
-                            || folderName.Equals("Windows System", StringComparison.OrdinalIgnoreCase)
-                            || folderName.Equals("Windows Accessories", StringComparison.OrdinalIgnoreCase)
-                            || folderName.Equals("Accessibility", StringComparison.OrdinalIgnoreCase)
-                            || folderName.Equals("Maintenance", StringComparison.OrdinalIgnoreCase))
+                        if (StartShortcutMatcher.IsSkippedStartMenuFolder(folderName))
                         {
                             continue;
                         }
@@ -409,7 +191,7 @@ internal static class GuestAppLaunchResolver
         HashSet<string> seenKeys)
     {
         string displayName = Path.GetFileNameWithoutExtension(lnkPath)?.Trim() ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(displayName) || IsIgnoredShortcutName(displayName))
+        if (string.IsNullOrWhiteSpace(displayName) || StartShortcutMatcher.IsIgnoredShortcutName(displayName))
         {
             return;
         }
@@ -428,27 +210,14 @@ internal static class GuestAppLaunchResolver
             return;
         }
 
-        if (IsExcludedPath(resolvedTarget, excludedPrefixes) || IsExcludedPath(lnkPath, excludedPrefixes))
+        if (StartShortcutMatcher.IsExcludedPath(resolvedTarget, excludedPrefixes) || StartShortcutMatcher.IsExcludedPath(lnkPath, excludedPrefixes))
         {
             return;
         }
 
-        string ext = Path.GetExtension(resolvedTarget);
-        for (int i = 0; i < s_ignoredTargetExtensions.Length; i++)
+        if (StartShortcutMatcher.IsIgnoredShortcutTarget(resolvedTarget))
         {
-            if (ext.Equals(s_ignoredTargetExtensions[i], StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
-        }
-
-        string fileName = Path.GetFileName(resolvedTarget);
-        for (int i = 0; i < s_ignoredTargetFileNamePrefixes.Length; i++)
-        {
-            if (fileName.StartsWith(s_ignoredTargetFileNamePrefixes[i], StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
+            return;
         }
 
         string dedupKey = $"lnk|{displayName}|{resolvedTarget}|{info.Arguments ?? string.Empty}";
@@ -477,30 +246,6 @@ internal static class GuestAppLaunchResolver
             IconSourcePath: iconSource,
             IconIndex: info.IconIndex,
             IsAppx: false));
-    }
-
-    internal static bool IsIgnoredExecutablePath(string? exePath)
-    {
-        if (string.IsNullOrWhiteSpace(exePath))
-        {
-            return true;
-        }
-
-        string fileName = Path.GetFileName(exePath.Trim());
-        if (string.IsNullOrWhiteSpace(fileName))
-        {
-            return true;
-        }
-
-        for (int i = 0; i < s_ignoredTargetFileNamePrefixes.Length; i++)
-        {
-            if (fileName.StartsWith(s_ignoredTargetFileNamePrefixes[i], StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return fileName.Contains("uninstall", StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task AppendAppxStartAppsBestEffortAsync(
@@ -546,7 +291,7 @@ internal static class GuestAppLaunchResolver
                 if (string.IsNullOrWhiteSpace(name)
                     || string.IsNullOrWhiteSpace(aumid)
                     || !aumid.Contains('!', StringComparison.Ordinal)
-                    || IsIgnoredShortcutName(name))
+                    || StartShortcutMatcher.IsIgnoredShortcutName(name))
                 {
                     continue;
                 }
@@ -570,64 +315,5 @@ internal static class GuestAppLaunchResolver
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
         }
-    }
-
-    internal static bool IsIgnoredShortcutName(string name)
-    {
-        for (int i = 0; i < s_ignoredShortcutNameTokens.Length; i++)
-        {
-            if (name.Contains(s_ignoredShortcutNameTokens[i], StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool IsExcludedPath(string path, IReadOnlyList<string>? excludedPrefixes)
-    {
-        if (excludedPrefixes is null || excludedPrefixes.Count == 0 || string.IsNullOrWhiteSpace(path))
-        {
-            return false;
-        }
-
-        for (int i = 0; i < excludedPrefixes.Count; i++)
-        {
-            string prefix = excludedPrefixes[i];
-            if (!string.IsNullOrWhiteSpace(prefix)
-                && path.Contains(prefix, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    internal static string NormalizeAppToken(string? raw)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return string.Empty;
-        }
-
-        var sb = new StringBuilder(raw.Length);
-        for (int i = 0; i < raw.Length; i++)
-        {
-            char ch = raw[i];
-            if (char.IsLetterOrDigit(ch))
-            {
-                sb.Append(char.ToLowerInvariant(ch));
-            }
-        }
-
-        return sb.ToString();
-    }
-
-    private static string NormalizeDirectoryPrefix(string dir)
-    {
-        string trimmed = dir.TrimEnd('\\', '/');
-        return trimmed.Length == 0 ? dir : trimmed + "\\";
     }
 }

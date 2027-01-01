@@ -36,6 +36,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     private SandvisorStateDocument? _lastState;
     private SoftwareCatalogService? _softwareCatalog;
     private Action<string, bool>? _openSoftwareStoreForTemplate;
+    private Func<string, Task>? _openEditorDesktopAsync;
     private TemplateSoftwareJobState? _activeSoftwareJob;
 
     public LibraryViewModel(
@@ -230,7 +231,8 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     internal void AttachSoftwareStoreHooks(
         SoftwareCatalogService catalog,
-        Action<string, bool> openSoftwareStoreForTemplate)
+        Action<string, bool> openSoftwareStoreForTemplate,
+        Func<string, Task> openEditorDesktopAsync)
     {
         if (_softwareCatalog is not null)
         {
@@ -239,6 +241,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
         _softwareCatalog = catalog;
         _openSoftwareStoreForTemplate = openSoftwareStoreForTemplate;
+        _openEditorDesktopAsync = openEditorDesktopAsync;
         _softwareCatalog.IconsUpdated += OnCatalogIconsUpdated;
         RefreshAllTemplateSoftwareIcons();
     }
@@ -326,7 +329,8 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     public void UpdateFromState(
         SandvisorStateDocument state,
         IReadOnlyList<RunningSandboxInfo> runningSandboxes,
-        Func<string, int>? getTrackedWindowCount = null)
+        Func<string, int>? getTrackedWindowCount = null,
+        IReadOnlyList<string>? editingTemplateIds = null)
     {
         _lastState = state;
 
@@ -352,7 +356,8 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         }
 
         Dictionary<string, int> runningCountByTemplate = new(StringComparer.OrdinalIgnoreCase);
-        HashSet<string> maintenanceTemplateIds = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> maintenanceTemplateIds = new(editingTemplateIds ?? [], StringComparer.OrdinalIgnoreCase);
+        HashSet<string> restartingTemplateIds = new(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < runningSandboxes.Count; i++)
         {
             RunningSandboxInfo running = runningSandboxes[i];
@@ -366,6 +371,10 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
                 if (!string.IsNullOrWhiteSpace(maintTemplateId))
                 {
                     maintenanceTemplateIds.Add(maintTemplateId);
+                    if (running.State == SandboxInstanceState.Restarting || running.IsOsShutdownPending)
+                    {
+                        restartingTemplateIds.Add(maintTemplateId);
+                    }
                 }
 
                 continue;
@@ -548,6 +557,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
                 Templates.Insert(i, item);
             }
 
+            item.IsEditorRestarting = restartingTemplateIds.Contains(tpl.Id);
             _softwareCatalog?.EnsureTemplateIconsLoaded(tpl);
             item.RefreshSoftwareIcons(_softwareCatalog);
             ApplySoftwareJobToTemplateItem(item);
@@ -1135,6 +1145,18 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         {
             _ = StartMaintenanceAsync(template);
         }
+    }
+
+    [RelayCommand]
+    private Task OpenEditorDesktopAsync(TemplateItemViewModel? template) =>
+        template is null || _openEditorDesktopAsync is null
+            ? Task.CompletedTask
+            : _openEditorDesktopAsync(template.Id);
+
+    public TemplateEditorState GetEditorState(string templateId)
+    {
+        int idx = FindTemplateIndex(templateId);
+        return idx >= 0 ? Templates[idx].EditorState : TemplateEditorState.None;
     }
 
     public async Task StartMaintenanceByIdAsync(string templateId)

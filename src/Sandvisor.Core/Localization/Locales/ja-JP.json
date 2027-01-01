@@ -374,6 +374,7 @@
   "ServiceErr.SoftwareJobAlreadyRunning": "テンプレート「{0}」ではすでにソフトウェアのインストールが進行中です。",
   "ServiceErr.SoftwareJobNotFound": "このテンプレートのソフトウェアインストールジョブが見つかりません。",
   "ServiceErr.SoftwareJobNotRunning": "ソフトウェアインストールジョブはすでに終了しています。",
+  "ServiceErr.TemplateDiskCheckFailed": "テンプレート「{0}」のディスク上のソフトウェアを読み取れませんでした: {1}",
   "ServiceErr.TemplateSoftwareJobBlockingAction": "テンプレート「{0}」で進行中のソフトウェアインストールが完了するのを待つか、先にキャンセルしてください。",
   "SoftwareErr.DownloadFailed": "ダウンロードに失敗しました。インターネット接続またはプロキシ設定を確認して再試行してください。",
   "SoftwareErr.HashMismatch": "配布元によってインストーラーが更新されました。しばらく待ってから再試行するか、編集デスクトップで手動インストールしてください。",

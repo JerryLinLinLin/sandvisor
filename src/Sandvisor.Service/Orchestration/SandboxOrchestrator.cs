@@ -171,7 +171,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             templateSoftwareExecutionDriver: null,
             gpuDriverCacheManager: null,
             modelProtocolClients: null,
-            systemProxyReaderOverride: null)
+            systemProxyReaderOverride: null,
+            templateDiskScan: null)
     {
     }
 
@@ -195,7 +196,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         ITemplateSoftwareExecutionDriver? templateSoftwareExecutionDriver = null,
         GpuDriverCacheManager? gpuDriverCacheManager = null,
         ModelProtocolClients? modelProtocolClients = null,
-        Func<string?, WindowsSystemProxyConfig>? systemProxyReaderOverride = null)
+        Func<string?, WindowsSystemProxyConfig>? systemProxyReaderOverride = null,
+        TemplateDiskScan? templateDiskScan = null)
         : this(
             configStore,
             hcsComputeManager,
@@ -216,7 +218,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             templateSoftwareExecutionDriver,
             gpuDriverCacheManager,
             modelProtocolClients,
-            systemProxyReaderOverride)
+            systemProxyReaderOverride,
+            templateDiskScan)
     {
     }
 
@@ -240,7 +243,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         ITemplateSoftwareExecutionDriver? templateSoftwareExecutionDriver,
         GpuDriverCacheManager? gpuDriverCacheManager,
         ModelProtocolClients? modelProtocolClients,
-        Func<string?, WindowsSystemProxyConfig>? systemProxyReaderOverride)
+        Func<string?, WindowsSystemProxyConfig>? systemProxyReaderOverride,
+        TemplateDiskScan? templateDiskScan)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(hcsComputeManager);
@@ -304,7 +308,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             activityLog: _activityLog,
             isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false),
             gpuDriverCacheManager: gpuDriverCacheManager,
-            vhdxOfflineDiffer: offlineDiffer);
+            vhdxOfflineDiffer: offlineDiffer,
+            templateDiskScan: templateDiskScan);
         _storageCoordinator = new SandboxStorageCoordinator(
             _configStore,
             _vhdxManager,
@@ -1341,7 +1346,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             HostPrerequisites: hostPrerequisites,
             HostRemediationProgress: remediationProgress,
             ServiceVersion: HostDiagnosticsSnapshot.GetInformationalVersion(typeof(SandboxOrchestrator).Assembly),
-            TemplateSoftwareJob: _softwareJobCoordinator.GetJobSnapshotForCaller(caller, isAdmin));
+            TemplateSoftwareJob: _softwareJobCoordinator.GetJobSnapshotForCaller(caller, isAdmin),
+            EditingTemplateIds: _runtimeCoordinator.GetEditingTemplateIds());
     }
 
     private async Task<IpcResponse> HandleGetHostPrerequisitesAsync(
@@ -2093,6 +2099,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         TimeSpan ttl = isImmutable ? s_immutableVhdxSizeCacheTtl : s_runningVhdxSizeCacheTtl;
         long? fileSizeBytes = TryReadCachedFileSizeBestEffort(template.VhdxPath, ttl, isImmutable);
         if (string.IsNullOrEmpty(template.ProtectedPasswordBase64)
+            && template.SoftwareDiskSnapshot is null
             && template.FileSizeBytes == fileSizeBytes)
         {
             return template;
@@ -2101,6 +2108,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         return template with
         {
             ProtectedPasswordBase64 = null,
+            SoftwareDiskSnapshot = null,
             FileSizeBytes = fileSizeBytes,
         };
     }
