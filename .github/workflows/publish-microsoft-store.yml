@@ -772,6 +772,12 @@ jobs:
             if (-not $vSilent -and [string]::IsNullOrEmpty($vParams)) {
               throw 'Serialized payload verification failed: InstallerParameters missing when IsSilentInstall=false.'
             }
+            # The submission API rejects the package update with HTTP 400 when this field is longer than 40 characters. The Partner Center web form accepts more.
+            $vParamsLength = (Get-JsonString $verifiedTarget 'InstallerParameters').Length
+            if ($vParamsLength -gt 40) {
+              Write-Host "::error::The silent install switches saved in the Partner Center draft are $vParamsLength characters long ('$vParams'), but the submission API accepts at most 40. Change them to '/S --no-autostart --no-desktop-shortcut' in the draft, then re-run 'Publish Release to Microsoft Store' for tag '$($env:TAG)'. See docs/store/release-checklist.md."
+              exit 1
+            }
             if ([string]::IsNullOrEmpty($vDocUrl) -or -not $vPkgType.Equals('exe', [System.StringComparison]::OrdinalIgnoreCase)) {
               throw 'Serialized payload verification failed: GenericDocUrl or PackageType invalid.'
             }

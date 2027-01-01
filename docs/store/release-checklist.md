@@ -15,7 +15,7 @@
    - Confirm the release signing job passed the all-PE `Valid` audit and the post-sign `hev-socks5-tunnel.exe` `CryptCATAdminCalcHashFromFileHandle2` SHA-256 gate.
    - Confirm the final asset `Sandvisor-Setup-<version>-win-x64.exe` and `SHA256SUMS.txt` are live on GitHub Releases.
 3. Local clean-VM smoke test (Windows 11 x64):
-   - Run `Sandvisor-Setup-<version>-win-x64.exe --silent --no-launch --no-autostart --no-desktop-shortcut` and assert exit code `0`.
+   - Run `Sandvisor-Setup-<version>-win-x64.exe /S --no-autostart --no-desktop-shortcut` and assert exit code `0`, and that Sandvisor does not start by itself.
    - Verify `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Sandvisor` contains `DisplayName`, `DisplayVersion`, `Publisher`, `InstallLocation`, `DisplayIcon`, `UninstallString`, `QuietUninstallString`, `URLInfoAbout`, `HelpLink`, `InstallDate`, `EstimatedSize`, and `NoModify`.
    - Verify `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\Sandvisor` is NOT set on fresh Store install, and toggling **Settings → General → Launch at sign-in** writes/removes it without UAC.
    - Run `"C:\Program Files\Sandvisor\Sandvisor-Setup.exe" --uninstall --silent`, assert the command blocks until complete, returns exit code `0`, leaves zero remnants in `C:\Program Files\Sandvisor`, `%LOCALAPPDATA%\Sandvisor`, `C:\ProgramData\Sandvisor` (when empty), `C:\Windows\Temp\Sandvisor-Setup-Lock`, and `PendingFileRenameOperations`.
@@ -24,7 +24,9 @@
 
 - **Package type**: Win32 EXE (Policy `10.2.9`)
 - **Architecture**: `x64`
-- **Silent install switches**: `--silent --no-launch --no-autostart --no-desktop-shortcut`
+- **Silent install switches**: `/S --no-autostart --no-desktop-shortcut`
+  - The submission API accepts at most 40 characters, although the Partner Center web form accepts more. This set has 39.
+  - `--no-launch` is left out on purpose, because a silent install starts the app only when `--update` is used.
 - **Installer exit codes (`genericDocUrl`)**: `https://github.com/JerryLinLinLin/sandvisor/blob/main/docs/store/installer-exit-codes.md`
   - `0` → Success
   - `1` → Generic Error
@@ -60,7 +62,7 @@ After the first manual Partner Center submission passes certification, stable re
    - Runs strictly for published stable tags (`is_prerelease != 'true'`) after `publish-r2-mirror` verifies the direct `200 OK` R2 installer URL (`outputs.synced == 'true'`).
    - Downloads and verifies pinned `MSStoreCLI-win-x64.zip` (`SHA-256` + Authenticode Microsoft Corporation signature check on all extracted PE binaries before first execution).
    - Authenticates to Partner Center with short-lived GitHub Actions OIDC assertions (`audience=api://AzureADTokenExchange`, zero stored Client Secrets).
-   - Verifies no active submission is in progress, fetches the current Partner Center draft package JSON, updates only the `X64` `exe` entry's `PackageUrl` (preserving silent install switches, languages, `genericDocUrl`, and `ErrorDetails` exit-code mappings), commits/updates the draft, and calls `msstore submission publish` without blocking CI on multi-hour certification.
+   - Verifies no active submission is in progress, fetches the current Partner Center draft package JSON, updates only the `X64` `exe` entry's `PackageUrl` (preserving silent install switches, languages, `genericDocUrl`, and `ErrorDetails` exit-code mappings), stops with an error (also in a dry run) if the saved switches are longer than 40 characters, commits/updates the draft, and calls `msstore submission publish` without blocking CI on multi-hour certification.
    - If Partner Center already has an active submission in certification during an automated `release.yml` run (`skip_if_ongoing_submission: true`), the Microsoft Store job skips cleanly with a `::warning::` annotation and Job Summary re-run instructions instead of marking the entire release workflow failed. Manual `workflow_dispatch` runs remain fail-loud when a submission is still in progress (unless `dry_run: true`).
 2. **Protected `store-publish` GitHub Environment Configuration** (`main` branch and `v*` tags only):
    - Secrets: `MS_STORE_TENANT_ID` (Entra Tenant GUID), `MS_STORE_CLIENT_ID` (Entra App Client GUID with `Manager (Windows)` role and GitHub OIDC Federated Credential bound to `store-publish`), `MS_STORE_SELLER_ID` (numeric Partner Center Seller ID).

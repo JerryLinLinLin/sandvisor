@@ -16,11 +16,19 @@ This document describes the supported silent command-line parameters and exit co
 | `--purge-data` | Used with `--uninstall`: deletes all local sandboxes, templates, base images, and configuration under `C:\ProgramData\Sandvisor`. |
 | `--keep-data` | Used with `--uninstall`: preserves `C:\ProgramData\Sandvisor` even when no user-created sandboxes or images exist. Cannot be combined with `--purge-data`. |
 
-Recommended Microsoft Store / WinGet silent install switches:
+Recommended silent install switches:
 
 ```text
 --silent --no-launch --no-autostart --no-desktop-shortcut
 ```
+
+Microsoft Store silent install switches:
+
+```text
+/S --no-autostart --no-desktop-shortcut
+```
+
+The Store submission API accepts at most 40 characters of installer parameters, and this set has 39. It gives the same result on install and upgrade, because a silent run starts the app only when `--update` is used.
 
 Registered `QuietUninstallString` in `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Sandvisor`:
 
