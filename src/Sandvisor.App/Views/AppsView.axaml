@@ -257,7 +257,7 @@
           <ItemsControl.DataTemplates>
             <!-- Template Tile: what a template that is being edited or was just edited needs next -->
             <DataTemplate x:DataType="vm:TemplateStatusTileViewModel">
-              <Button Classes="AppLauncherTile TemplateStatusTile"
+              <Button Classes="AppLauncherTile"
                       Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).ClickTemplateTileCommand}"
                       CommandParameter="{Binding}"
                       AutomationProperties.Name="{Binding Title}"

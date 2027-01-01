@@ -6,6 +6,10 @@
              x:Class="Sandvisor.App.Views.TemplateBlockingDialog"
              x:DataType="vm:TemplateBlockingDialogViewModel">
 
+  <UserControl.Styles>
+    <StyleInclude Source="avares://Sandvisor.App/Styles/AppsStyles.axaml" />
+  </UserControl.Styles>
+
   <Border x:Name="TemplateBlockingCard"
           Classes="ModalCard"
           Focusable="True"

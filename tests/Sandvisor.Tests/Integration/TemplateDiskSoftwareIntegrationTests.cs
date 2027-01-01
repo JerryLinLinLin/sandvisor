@@ -385,7 +385,7 @@ public sealed class TemplateDiskSoftwareIntegrationTests : ServiceOrchestratorTe
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         bool diskReadable = false;
-        TemplateDiskScanOverride = (_, _, _, _) => diskReadable
+        DiskScan = (_, _, _, _) => diskReadable
             ? Task.FromResult<IReadOnlyList<TemplateSoftwareEntry>>([new("Git", null), new("Contoso Studio", null)])
             : Task.FromException<IReadOnlyList<TemplateSoftwareEntry>>(new InvalidDataException("damaged hive"));
         await StartServiceStackAsync(ct);

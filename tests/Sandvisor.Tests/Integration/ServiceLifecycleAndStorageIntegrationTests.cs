@@ -1072,7 +1072,8 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
             NullLogger.Instance,
             processPollInterval: TimeSpan.FromMilliseconds(40),
             activityLog: activityLog,
-            waitForVmExitAsync: (_, token) => vmExitTcs.Task.WaitAsync(token));
+            waitForVmExitAsync: (_, token) => vmExitTcs.Task.WaitAsync(token),
+            templateDiskScan: DiskScan);
 
         ActiveSandboxSession maintSession = CreateSyntheticRunningSession(
             sandboxId: SandboxRuntimeCoordinator.GetMaintenanceSandboxId(template.Id),

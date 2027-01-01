@@ -1456,6 +1456,14 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             Assert.False(dlg.BlockingSandboxes[0].ShowTopDivider);
             Assert.True(dlg.BlockingSandboxes[1].ShowTopDivider);
 
+            // The choice cards are drawn in the app's style, and the selected one stands out.
+            Button cloneTile = dialogView.FindControl<Button>("BlockingCloneChoiceTile")!;
+            Button cleanTile = dialogView.FindControl<Button>("BlockingCleanChoiceTile")!;
+            Assert.Equal(new CornerRadius(9), cloneTile.CornerRadius);
+            Assert.Equal(new CornerRadius(9), cleanTile.CornerRadius);
+            Assert.NotEqual(cloneTile.Background, cleanTile.Background);
+            Assert.NotEqual(cloneTile.BorderBrush, cleanTile.BorderBrush);
+
             // Live language switch refreshes dialog titles, card captions, & status labels immediately!
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
             PumpUi(window);

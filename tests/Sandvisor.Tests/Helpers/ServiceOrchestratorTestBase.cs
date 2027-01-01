@@ -87,9 +87,12 @@ public abstract class ServiceOrchestratorTestBase : IAsyncDisposable
     }
 
     /// <summary>
-    /// Replaces reading a real template disk. Set it before the service stack is first used.
+    /// Stands in for reading a template disk. The disks in these tests are empty, so the check fails at once by default.
+    /// The real one attaches the disk when the tests run as administrator, and then waits for a volume that never appears.
+    /// Set it before the service stack is first used.
     /// </summary>
-    private protected TemplateDiskScan? TemplateDiskScanOverride { get; set; }
+    private protected TemplateDiskScan DiskScan { get; set; } = static (_, _, _, _) =>
+        Task.FromException<IReadOnlyList<TemplateSoftwareEntry>>(new IOException("The test disk is empty."));
 
     public async ValueTask DisposeAsync()
     {
@@ -510,7 +513,7 @@ public abstract class ServiceOrchestratorTestBase : IAsyncDisposable
             templateProvisioningHook: RunTestTemplateProvisioningHookAsync,
             ownsDependencies: true,
             hostPrerequisiteProbe: FakeHostPrerequisiteProbe.CreateReady(),
-            templateDiskScan: TemplateDiskScanOverride);
+            templateDiskScan: DiskScan);
 
         var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
         var ipcServer = new NamedPipeIpcServer(orchestrator, PipeName, allowedUserSid: currentUserSid);
