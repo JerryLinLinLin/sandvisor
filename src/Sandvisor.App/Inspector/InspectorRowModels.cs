@@ -2488,14 +2488,12 @@ public sealed partial class InspectorOverflowTabItem : ObservableObject
 
     public InspectorOverflowTabItem(
         InspectorTab tab,
-        IconKind icon,
         Func<string> labelSelector,
         bool isActive,
         int badgeCount = 0,
         bool isBadgeWarn = false)
     {
         Tab = tab;
-        Icon = icon;
         _labelSelector = labelSelector;
         IsActive = isActive;
         BadgeCount = badgeCount;
@@ -2503,8 +2501,6 @@ public sealed partial class InspectorOverflowTabItem : ObservableObject
     }
 
     public InspectorTab Tab { get; }
-
-    public IconKind Icon { get; }
 
     public string Label => _labelSelector();
 

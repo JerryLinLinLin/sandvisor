@@ -7831,14 +7831,14 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.Equal(3, viewModel.Inspector.SelectedDetail.StaticCapabilities.Count);
             CaptureIfRequested(window, screenshotDir, "proposal-c-artifact-drawer-light.png");
 
-            // 6. Option B Smart Narrow Overflow: at 900px width with Detail Drawer open, trailing tabs collapse cleanly into "更多 (N) ▾"
+            // 6. Option B Smart Narrow Overflow: at the 820px minimum window width with Detail Drawer open, trailing tabs collapse cleanly into "更多 (N) ▾"
             //    while Behavior Detections stays pinned first; when container width forces ProcessTree into overflow (visibleCount <= 5),
             //    PrimaryTabsGroupDivider hides cleanly so no dangling divider appears.
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
             Grid primaryTabsHost = inspectorView.FindControl<Grid>("PrimaryTabsBarHost")!;
             Border groupDivider = inspectorView.FindControl<Border>("PrimaryTabsGroupDivider")!;
             Button tabSignalsBtn = inspectorView.FindControl<Button>("TabSignalsButton")!;
-            window.Width = 900;
+            window.Width = window.MinWidth;
             PumpUi(window);
             inspectorView.UpdatePrimaryTabsOverflow();
             PumpUi(window);
@@ -7846,7 +7846,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.True(tabSignalsBtn.IsVisible);
             Button overflowBtn = inspectorView.FindControl<Button>("PrimaryTabsOverflowButton")!;
             Assert.True(overflowBtn.IsVisible);
-            CaptureIfRequested(window, screenshotDir, "option-b-narrow-overflow-light.png");
+            CaptureIfRequested(window, screenshotDir, "option-b-narrow-overflow-light.png", minWidth: 800);
 
             primaryTabsHost.MaxWidth = 360;
             PumpUi(window);
@@ -7866,6 +7866,11 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.Empty(viewModel.Inspector.OverflowTabs);
             Assert.True(groupDivider.IsVisible);
             Assert.False(overflowBtn.IsVisible);
+
+            // Unselected labels must take the tab's quiet color instead of the app-wide TextBlock ink, so the selected tab stands out.
+            Button tabReportBtn = inspectorView.FindControl<Button>("TabReportButton")!;
+            Assert.False(viewModel.Inspector.IsTabReport);
+            Assert.Equal(tabReportBtn.Foreground, FindSingleDescendant<TextBlock>(tabReportBtn).Foreground);
 
             // 7. Option B Contextual End Analysis Flow: Running ("结束分析") -> Modal Confirmation -> Esc cancels (before underlying Detail Drawer) -> Confirm executes EndSandboxAnalysis -> Stopped ("离线取证")!
             viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
