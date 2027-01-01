@@ -15,6 +15,7 @@ public sealed class TemplateDiskSoftwareIntegrationTests : ServiceOrchestratorTe
 {
     private const string StartMenu = @"C:\ProgramData\Microsoft\Windows\Start Menu\Programs";
     private const string UserDesktop = @"C:\Users\guest\Desktop";
+    private const string EditedTemplateId = "tpl-disk-check";
 
     [Fact]
     public void DiskScanFindsInstalledAndPortableAppsAndIgnoresEverythingElse()
@@ -371,6 +372,16 @@ public sealed class TemplateDiskSoftwareIntegrationTests : ServiceOrchestratorTe
             markNewlyFound: true);
         Assert.Equal("Contoso.Chat", Assert.Single(removed.Inventory).WingetId);
 
+        // WinGet can list the same software under another ID than before. That is not an uninstall.
+        SandboxAppEntry savedNode = new("app-node", "S-1-5-21-1-2-3-1001", "Node.js", "tpl", "OpenJS.NodeJS.LTS", "OpenJS.NodeJS.LTS");
+        TemplateSoftwareEntry[] relisted = [new("Contoso Chat", "Contoso.Chat"), new("Node.js", "OpenJS.NodeJS")];
+        Assert.Single(TemplateSoftwareMerger.RemoveUninstalledApps(
+            [savedNode],
+            "tpl",
+            [new("Node.js", "OpenJS.NodeJS.LTS")],
+            relisted)!);
+        Assert.Equal(1, TemplateSoftwareMerger.FindAppEntry(relisted, savedNode.WingetId, savedNode.AppKey, savedNode.DisplayName));
+
         // Without an earlier check nothing can be called new, but a portable app must still show up.
         TemplateDiskMergeResult firstCheck = TemplateSoftwareMerger.MergeDiskScan(
             previous: null,
@@ -388,42 +399,20 @@ public sealed class TemplateDiskSoftwareIntegrationTests : ServiceOrchestratorTe
         DiskScan = (_, _, _, _) => diskReadable
             ? Task.FromResult<IReadOnlyList<TemplateSoftwareEntry>>([new("Git", null), new("Contoso Studio", null)])
             : Task.FromException<IReadOnlyList<TemplateSoftwareEntry>>(new InvalidDataException("damaged hive"));
-        await StartServiceStackAsync(ct);
-        await DisableWarmStandbyAsync(ct);
-        BaseImageRecord baseImage = await SeedBaseImageAsync("base-disk-check", "Base", ct);
-
-        string vhdxPath = Path.Combine(ConfigStore.TemplatesDirectory, "tpl-disk-check.vhdx");
-        VhdxManager.CreateDifferencingVhdx(vhdxPath, baseImage.VhdxPath);
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        await ConfigStore.UpsertTemplateAsync(
-            new SoftwareTemplateRecord(
-                Id: "tpl-disk-check",
-                Name: "Edited",
-                Description: string.Empty,
-                BaseImageId: baseImage.Id,
-                VhdxPath: vhdxPath,
-                InstalledSoftware: ["Git"],
-                IsSealedReadOnly: false,
-                CreatedAtUtc: now,
-                UpdatedAtUtc: now,
-                TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion,
-                SoftwareInventory: [new("Git", "Git.Git", Source: TemplateSoftwareSource.Store)],
-                SoftwareDiskSnapshot: ["Git"],
-                NeedsSoftwareCheck: true),
-            ct);
+        await SeedEditedTemplateAsync([new("Git", "Git.Git", Source: TemplateSoftwareSource.Store)], ct);
 
         // The template is locked even though its disk could not be read, and it says that the check is still due.
-        SoftwareTemplateRecord locked = await SealTemplateViaPipeAsync("tpl-disk-check", ct);
+        SoftwareTemplateRecord locked = await SealTemplateViaPipeAsync(EditedTemplateId, ct);
         Assert.True(locked.IsSealedReadOnly);
         Assert.True(locked.NeedsSoftwareCheck);
         Assert.Single(locked.SoftwareInventory!);
 
-        IpcResponse stillFailing = await RefreshAsync(ct);
+        IpcResponse stillFailing = await RefreshSoftwareAsync(ct);
         Assert.False(stillFailing.Success);
-        Assert.True((await ConfigStore.GetTemplateAsync("tpl-disk-check", ct))!.NeedsSoftwareCheck);
+        Assert.True((await ConfigStore.GetTemplateAsync(EditedTemplateId, ct))!.NeedsSoftwareCheck);
 
         diskReadable = true;
-        IpcResponse retried = await RefreshAsync(ct);
+        IpcResponse retried = await RefreshSoftwareAsync(ct);
         Assert.True(retried.Success, retried.ErrorMessage);
         Assert.Null(retried.Template!.NeedsSoftwareCheck);
         Assert.True(retried.Template.IsSealedReadOnly);
@@ -435,29 +424,116 @@ public sealed class TemplateDiskSoftwareIntegrationTests : ServiceOrchestratorTe
         Assert.All(retried.State!.Templates, static template => Assert.Null(template.SoftwareDiskSnapshot));
         Assert.Equal(
             ["Git", "Contoso Studio"],
-            (await ConfigStore.GetTemplateAsync("tpl-disk-check", ct))!.SoftwareDiskSnapshot);
+            (await ConfigStore.GetTemplateAsync(EditedTemplateId, ct))!.SoftwareDiskSnapshot);
 
         // A refresh that arrives while the service is still locking the template waits and keeps the result.
-        SoftwareTemplateRecord saved = (await ConfigStore.GetTemplateAsync("tpl-disk-check", ct))!;
+        SoftwareTemplateRecord saved = (await ConfigStore.GetTemplateAsync(EditedTemplateId, ct))!;
         await ConfigStore.UpsertTemplateAsync(saved with { IsSealedReadOnly = false }, ct);
         Task<IpcResponse> waiting;
         using (await Orchestrator.RuntimeCoordinator.AcquireSandboxLockAsync(
-            SandboxRuntimeCoordinator.GetMaintenanceSandboxId("tpl-disk-check"),
+            SandboxRuntimeCoordinator.GetMaintenanceSandboxId(EditedTemplateId),
             ct))
         {
-            waiting = RefreshAsync(ct);
+            waiting = RefreshSoftwareAsync(ct);
             Assert.NotSame(waiting, await Task.WhenAny(waiting, Task.Delay(TimeSpan.FromMilliseconds(500), ct)));
             await ConfigStore.UpsertTemplateAsync(saved with { IsSealedReadOnly = true }, ct);
         }
 
         Assert.True((await waiting).Success);
-        Assert.True((await ConfigStore.GetTemplateAsync("tpl-disk-check", ct))!.IsSealedReadOnly);
+        Assert.True((await ConfigStore.GetTemplateAsync(EditedTemplateId, ct))!.IsSealedReadOnly);
+    }
 
-        Task<IpcResponse> RefreshAsync(CancellationToken cancellationToken) => Client.SendAsync(
-            new IpcRequest(
-                Guid.NewGuid().ToString("N"),
-                IpcCommandNames.RefreshTemplateSoftwareInventory,
-                TemplateId: "tpl-disk-check"),
+    [Fact]
+    public async Task UninstallingSoftwareRemovesItsSavedAppsForEveryUserAndNothingElse()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        IReadOnlyList<TemplateSoftwareEntry>? onDisk = null;
+        DiskScan = (_, _, _, _) => onDisk is null
+            ? Task.FromException<IReadOnlyList<TemplateSoftwareEntry>>(new InvalidDataException("damaged hive"))
+            : Task.FromResult(onDisk);
+        TemplateSoftwareEntry chat = new("Contoso Chat", "Contoso.Chat", Source: TemplateSoftwareSource.Store);
+        TemplateSoftwareEntry sdk6 = new("Contoso SDK 6.0.1", Source: TemplateSoftwareSource.Manual);
+        TemplateSoftwareEntry sdk8 = new("Contoso SDK 8.0.1", Source: TemplateSoftwareSource.Manual);
+        TemplateSoftwareEntry studio = new("Contoso Studio", Source: TemplateSoftwareSource.Manual);
+        await SeedEditedTemplateAsync([chat, sdk6, sdk8, studio], ct);
+
+        await SaveAppAsync("app-chat", chat);
+        await SaveAppAsync("app-chat-hidden", chat, ownerSid: "S-1-5-21-1-2-3-1002", isHidden: true);
+        await SaveAppAsync("app-studio-renamed", studio, displayName: "Contoso Chat");
+        await SaveAppAsync("app-sdk6-renamed", sdk6, displayName: "Old SDK");
+        await SaveAppAsync("app-sdk8", sdk8);
+        await SaveAppAsync("app-unknown", new TemplateSoftwareEntry("Never In The Inventory"));
+        await SaveAppAsync("app-chat-elsewhere", chat, templateId: "tpl-other");
+
+        // A failed check proves nothing, so every app stays.
+        _ = await SealTemplateViaPipeAsync(EditedTemplateId, ct);
+        Assert.Equal(7, (await ConfigStore.GetStateAsync(ct)).Apps!.Count);
+
+        // Chat is gone, and both SDKs were updated, which changes their names.
+        onDisk = [new("Contoso SDK 6.0.2", null), new("Contoso SDK 8.0.2", null), new("Contoso Studio", null)];
+        Assert.True((await RefreshSoftwareAsync(ct)).Success);
+        Assert.Equal(
+            ["app-chat-elsewhere", "app-sdk6-renamed", "app-sdk8", "app-studio-renamed", "app-unknown"],
+            (await ConfigStore.GetStateAsync(ct)).Apps!.Select(static app => app.Id).Order(StringComparer.Ordinal));
+
+        // The renamed tile follows its own software, and not the app whose name it has. One SDK was uninstalled and the
+        // other one updated. The names do not show which is which, so neither app is removed.
+        onDisk = [new("Contoso SDK 8.0.3", null)];
+        Assert.True((await RefreshSoftwareAsync(ct)).Success);
+        Assert.Equal(
+            ["app-chat-elsewhere", "app-sdk6-renamed", "app-sdk8", "app-unknown"],
+            (await ConfigStore.GetStateAsync(ct)).Apps!.Select(static app => app.Id).Order(StringComparer.Ordinal));
+
+        Task SaveAppAsync(
+            string id,
+            TemplateSoftwareEntry software,
+            string? displayName = null,
+            string ownerSid = "S-1-5-21-1-2-3-1001",
+            string templateId = EditedTemplateId,
+            bool isHidden = false) => ConfigStore.UpsertAppAsync(
+                new SandboxAppEntry(
+                    id,
+                    ownerSid,
+                    displayName ?? software.DisplayName,
+                    templateId,
+                    GuestAppLaunchTargetValidator.ResolveCanonicalAppKey(software.WingetId, software.DisplayName),
+                    software.WingetId,
+                    IsHidden: isHidden),
+                ct);
+    }
+
+    private async Task SeedEditedTemplateAsync(IReadOnlyList<TemplateSoftwareEntry> inventory, CancellationToken cancellationToken)
+    {
+        await StartServiceStackAsync(cancellationToken);
+        await DisableWarmStandbyAsync(cancellationToken);
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-disk-check", "Base", cancellationToken);
+
+        string vhdxPath = Path.Combine(ConfigStore.TemplatesDirectory, $"{EditedTemplateId}.vhdx");
+        VhdxManager.CreateDifferencingVhdx(vhdxPath, baseImage.VhdxPath);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        string[] names = [.. inventory.Select(static entry => entry.DisplayName)];
+        await ConfigStore.UpsertTemplateAsync(
+            new SoftwareTemplateRecord(
+                Id: EditedTemplateId,
+                Name: "Edited",
+                Description: string.Empty,
+                BaseImageId: baseImage.Id,
+                VhdxPath: vhdxPath,
+                InstalledSoftware: names,
+                IsSealedReadOnly: false,
+                CreatedAtUtc: now,
+                UpdatedAtUtc: now,
+                TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion,
+                SoftwareInventory: inventory,
+                SoftwareDiskSnapshot: names,
+                NeedsSoftwareCheck: true),
             cancellationToken);
     }
+
+    private Task<IpcResponse> RefreshSoftwareAsync(CancellationToken cancellationToken) => Client.SendAsync(
+        new IpcRequest(
+            Guid.NewGuid().ToString("N"),
+            IpcCommandNames.RefreshTemplateSoftwareInventory,
+            TemplateId: EditedTemplateId),
+        cancellationToken);
 }

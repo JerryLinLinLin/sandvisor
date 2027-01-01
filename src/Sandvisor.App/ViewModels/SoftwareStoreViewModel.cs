@@ -28,10 +28,12 @@ public enum SoftwareStoreUsage
 /// What the window that hosts the store does when the user leaves the normal pick-and-install path.
 /// </summary>
 /// <param name="OpenDesktopAsync">Lets the user install software by hand on the template's Windows desktop.</param>
-/// <param name="RunOperationAsync">Updates or removes one installed package. Only used when editing a template.</param>
+/// <param name="RunOperationAsync">Updates one installed package. Only used when editing a template.</param>
+/// <param name="RequestUninstall">Tells the user how to uninstall an app. Only used when editing a template.</param>
 public sealed record SoftwareStoreActions(
     Func<Task> OpenDesktopAsync,
-    Func<TemplateSoftwareOperationRequest, Task>? RunOperationAsync = null);
+    Func<TemplateSoftwareOperationRequest, Task>? RunOperationAsync = null,
+    Action<string>? RequestUninstall = null);
 
 public sealed partial class StoreCategoryTabItem : ObservableObject
 {
@@ -219,7 +221,7 @@ public sealed partial class SoftwareStoreViewModel : ObservableObject, IDisposab
 
     public string DesktopActionText => IsAddingApps
         ? Loc.Instance.SoftwareStoreManualInstallAction
-        : Loc.Instance.SoftwareStoreOpenDesktopAction;
+        : Loc.Instance.LibraryTemplateOpenDesktopButton;
 
     public string DesktopActionTooltip => IsAddingApps
         ? Loc.Instance.SoftwareStoreManualInstallTooltip
@@ -530,11 +532,12 @@ public sealed partial class SoftwareStoreViewModel : ObservableObject, IDisposab
     }
 
     [RelayCommand]
-    private Task UninstallDetailPackageAsync()
+    private void UninstallDetailApp()
     {
-        return DetailDrawer.ShowUninstallAction
-            ? RunOperationAsync(GetDetailPackage(), TemplateSoftwareOperationKind.Uninstall)
-            : Task.CompletedTask;
+        if (DetailDrawer.ShowUninstallAction)
+        {
+            _actions.RequestUninstall?.Invoke(DetailDrawer.DisplayName);
+        }
     }
 
     [RelayCommand]
@@ -1127,8 +1130,7 @@ public sealed partial class SoftwareStoreViewModel : ObservableObject, IDisposab
         string? availableUpdate = GetAvailableUpdate(wingetId, installed);
         bool isQueued = isPackage && _queuedIds.Contains(wingetId);
         bool isInstalled = !isPackage || installed is not null;
-        bool canChangeTemplate = isPackage
-            && installed is not null
+        bool canChangeTemplate = isInstalled
             && _usage == SoftwareStoreUsage.EditTemplate
             && !_isReadOnly
             && !isQueued;
@@ -1148,8 +1150,13 @@ public sealed partial class SoftwareStoreViewModel : ObservableObject, IDisposab
         DetailDrawer.ShowInstalledCheck = isInstalled && !isQueued && !DetailDrawer.ShowUpdateAction;
         DetailDrawer.ShowInstallAction = canSelect && !_selectedPackages.ContainsKey(wingetId);
         DetailDrawer.ShowSelectedAction = canSelect && _selectedPackages.ContainsKey(wingetId);
-        DetailDrawer.ShowUninstallAction = canChangeTemplate;
-        DetailDrawer.ShowManageInDesktopAction = DetailDrawer.IsManualApp && !DetailDrawer.IsBuiltInApp && CanOpenDesktop;
+        DetailDrawer.ShowUninstallAction = canChangeTemplate
+            && !DetailDrawer.IsBuiltInApp
+            && !string.Equals(installed?.Category, "builtin", StringComparison.OrdinalIgnoreCase)
+            && CanOpenDesktop;
+        DetailDrawer.QueuedTooltip = isInstalled
+            ? Loc.Instance.SoftwareStoreUpdatingStatus
+            : Loc.Instance.SoftwareStoreInstallingStatus;
         DetailDrawer.UpdateTooltip = FormatUpdateTooltip(installed?.Version, availableUpdate);
         DetailDrawer.InstalledTooltip = DetailDrawer.IsBuiltInApp
             ? Loc.Instance.SoftwareStoreDetailSourceBuiltIn

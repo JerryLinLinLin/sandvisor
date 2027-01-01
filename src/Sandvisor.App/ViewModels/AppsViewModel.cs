@@ -876,6 +876,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(SettingsGpuDisabledTooltip));
 
         ReconcileAppsFromState(state, _lastRunning);
+        RemoveShortcutsOfRemovedApps(previousState, state);
         ReportFinishedSoftwareChecks(previousState, state);
 
         if (TemplateBlockingDialog.IsOpen)
@@ -978,10 +979,24 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
         string trimmed = appId.Trim();
         AppLauncherTileViewModel? tile = FindTileById(trimmed);
+        bool isStateFresh = false;
         if (tile is null)
         {
+            SandvisorStateDocument? lastState = _lastState;
             await _refreshStateAsync();
+            isStateFresh = !ReferenceEquals(lastState, _lastState);
             tile = FindTileById(trimmed);
+        }
+
+        if (tile is null
+            && isStateFresh
+            && !HasSavedApp(_lastState, trimmed)
+            && _shortcutService.GetShortcutStatus(trimmed) is { HasDesktopShortcut: true } or { HasStartMenuShortcut: true }
+            && TryRemoveShortcuts(trimmed))
+        {
+            // The app was removed while this window was closed, so its shortcut was still there.
+            _ui.ShowInfoToast(Loc.GetApp("Apps.ToastShortcutRemoved"), Loc.GetApp("Apps.ToastShortcutRemovedBody"));
+            return;
         }
 
         if (tile is null)
@@ -2225,6 +2240,11 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         {
             if (!emittedIds.Contains(AllApps[i].Id))
             {
+                if (ReferenceEquals(AllApps[i], SettingsTargetApp))
+                {
+                    CloseAppSettingsModal();
+                }
+
                 AllApps.RemoveAt(i);
             }
         }
@@ -2933,36 +2953,13 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         string appKey,
         string displayName)
     {
-        if (template.SoftwareInventory is not { Count: > 0 } inv)
+        if (template.SoftwareInventory is not { Count: > 0 } inventory)
         {
             return null;
         }
 
-        for (int i = 0; i < inv.Count; i++)
-        {
-            TemplateSoftwareEntry e = inv[i];
-            if (!string.IsNullOrWhiteSpace(wingetId)
-                && string.Equals(e.WingetId, wingetId, StringComparison.OrdinalIgnoreCase))
-            {
-                return e;
-            }
-
-            if (string.Equals(ResolveCanonicalAppKey(e), appKey, StringComparison.OrdinalIgnoreCase))
-            {
-                return e;
-            }
-
-            if (string.Equals(e.DisplayName, displayName, StringComparison.OrdinalIgnoreCase))
-            {
-                return e;
-            }
-        }
-
-        // The app was upgraded inside the template, and its name carries the version.
-        int match = TemplateSoftwareMerger.MatchSameApps(
-            [new SoftwareIdentity(wingetId, displayName)],
-            ToIdentities(inv))[0];
-        return match < 0 ? null : inv[match];
+        int match = TemplateSoftwareMerger.FindAppEntry(inventory, wingetId, appKey, displayName);
+        return match < 0 ? null : inventory[match];
     }
 
     public static GuestLaunchDescriptor? BuildGuestLaunchDescriptor(GuestAppLaunchTarget? target)

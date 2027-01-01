@@ -182,7 +182,7 @@ public sealed partial class StoreDetailDrawerViewModel : ObservableObject, IDisp
     public partial bool ShowUninstallAction { get; set; }
 
     [ObservableProperty]
-    public partial bool ShowManageInDesktopAction { get; set; }
+    public partial string QueuedTooltip { get; set; } = string.Empty;
 
     [ObservableProperty]
     public partial string InstalledTooltip { get; set; } = string.Empty;

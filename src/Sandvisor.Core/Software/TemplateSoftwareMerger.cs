@@ -52,9 +52,20 @@ public static partial class TemplateSoftwareMerger
         ArgumentNullException.ThrowIfNull(items);
         ArgumentNullException.ThrowIfNull(candidates);
 
+        int[] matches = MatchIdsAndFullNames(items, candidates, out bool[] claimed);
+        MatchNamesWithoutVersion(items, candidates, matches, claimed, keepArchitecture: true, acceptFirst: false);
+        MatchNamesWithoutVersion(items, candidates, matches, claimed, keepArchitecture: false, acceptFirst: false);
+        return matches;
+    }
+
+    private static int[] MatchIdsAndFullNames(
+        IReadOnlyList<SoftwareIdentity> items,
+        IReadOnlyList<SoftwareIdentity> candidates,
+        out bool[] claimed)
+    {
         int[] matches = new int[items.Count];
         Array.Fill(matches, -1);
-        bool[] claimed = new bool[candidates.Count];
+        claimed = new bool[candidates.Count];
 
         for (int i = 0; i < items.Count; i++)
         {
@@ -73,8 +84,7 @@ public static partial class TemplateSoftwareMerger
         {
             for (int c = 0; c < candidates.Count && matches[i] < 0; c++)
             {
-                if (!HasConflictingWingetIds(items[i], candidates[c])
-                    && string.Equals(items[i].DisplayName.Trim(), candidates[c].DisplayName.Trim(), StringComparison.OrdinalIgnoreCase))
+                if (!HasConflictingWingetIds(items[i], candidates[c]) && HasSameFullName(items[i], candidates[c]))
                 {
                     matches[i] = c;
                     claimed[c] = true;
@@ -82,8 +92,6 @@ public static partial class TemplateSoftwareMerger
             }
         }
 
-        MatchNamesWithoutVersion(items, candidates, matches, claimed, keepArchitecture: true, acceptFirst: false);
-        MatchNamesWithoutVersion(items, candidates, matches, claimed, keepArchitecture: false, acceptFirst: false);
         return matches;
     }
 
@@ -293,6 +301,99 @@ public static partial class TemplateSoftwareMerger
     }
 
     /// <summary>
+    /// Finds the inventory entry that a saved app opens: by WinGet ID or app key, then by name. The saved name can
+    /// carry an older version when the app was upgraded inside the template. Returns -1 when there is no match.
+    /// </summary>
+    public static int FindAppEntry(
+        IReadOnlyList<TemplateSoftwareEntry> inventory,
+        string? wingetId,
+        string appKey,
+        string displayName)
+    {
+        ArgumentNullException.ThrowIfNull(inventory);
+
+        int match = FindAppEntryByKey(inventory, wingetId, appKey);
+        if (match >= 0)
+        {
+            return match;
+        }
+
+        // WinGet can list the same software under another ID than before, so an equal name is enough.
+        var app = new SoftwareIdentity(wingetId, displayName);
+        SoftwareIdentity[] identities = ToIdentities(inventory);
+        match = Array.FindIndex(identities, identity => HasSameFullName(app, identity));
+        return match >= 0 ? match : MatchSameApps([app], identities)[0];
+    }
+
+    /// <summary>
+    /// Finds the inventory entry with the WinGet ID or the app key of a saved app, or returns -1.
+    /// </summary>
+    public static int FindAppEntryByKey(
+        IReadOnlyList<TemplateSoftwareEntry> inventory,
+        string? wingetId,
+        string appKey)
+    {
+        ArgumentNullException.ThrowIfNull(inventory);
+
+        for (int i = 0; i < inventory.Count; i++)
+        {
+            TemplateSoftwareEntry entry = inventory[i];
+            bool hasSameWingetId = !string.IsNullOrWhiteSpace(wingetId)
+                && string.Equals(entry.WingetId, wingetId, StringComparison.OrdinalIgnoreCase);
+            if (hasSameWingetId
+                || string.Equals(
+                    GuestAppLaunchTargetValidator.ResolveCanonicalAppKey(entry.WingetId, entry.DisplayName),
+                    appKey,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    /// <summary>
+    /// Removes the saved apps of a template whose software was in the inventory before a check and is gone now. An
+    /// upgrade that changed the version in the name is not an uninstall. Apps that did not match the old inventory
+    /// stay, because nothing shows that their software was there.
+    /// </summary>
+    public static IReadOnlyList<SandboxAppEntry>? RemoveUninstalledApps(
+        IReadOnlyList<SandboxAppEntry>? savedApps,
+        string templateId,
+        IReadOnlyList<TemplateSoftwareEntry>? before,
+        IReadOnlyList<TemplateSoftwareEntry>? after)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(templateId);
+
+        if (savedApps is not { Count: > 0 } || before is not { Count: > 0 } || after is null)
+        {
+            return savedApps;
+        }
+
+        bool[] isStillInstalled = FindPossiblyInstalled(ToIdentities(before), ToIdentities(after));
+        if (Array.TrueForAll(isStillInstalled, static installed => installed))
+        {
+            return savedApps;
+        }
+
+        var kept = new List<SandboxAppEntry>(savedApps.Count);
+        for (int i = 0; i < savedApps.Count; i++)
+        {
+            SandboxAppEntry app = savedApps[i];
+            int match = string.Equals(app.TemplateId, templateId, StringComparison.OrdinalIgnoreCase)
+                ? FindAppEntry(before, app.WingetId, app.AppKey, app.DisplayName)
+                : -1;
+            if (match < 0 || isStillInstalled[match] || FindAppEntryByKey(after, app.WingetId, app.AppKey) >= 0)
+            {
+                kept.Add(app);
+            }
+        }
+
+        return kept;
+    }
+
+    /// <summary>
     /// Returns the names shown as installed software: everything except the apps that come with Windows.
     /// </summary>
     public static IReadOnlyList<string> GetInstalledSoftwareNames(IReadOnlyList<TemplateSoftwareEntry> inventory)
@@ -355,6 +456,9 @@ public static partial class TemplateSoftwareMerger
         return kept.Length == 0 ? trimmed : kept.ToString();
     }
 
+    private static bool HasSameFullName(SoftwareIdentity left, SoftwareIdentity right) =>
+        string.Equals(left.DisplayName.Trim(), right.DisplayName.Trim(), StringComparison.OrdinalIgnoreCase);
+
     private static bool HasSameWingetId(SoftwareIdentity left, SoftwareIdentity right) =>
         !string.IsNullOrWhiteSpace(left.WingetId)
         && !string.IsNullOrWhiteSpace(right.WingetId)
@@ -388,6 +492,31 @@ public static partial class TemplateSoftwareMerger
 
         MatchNamesWithoutVersion(items, candidates, matches, claimed, keepArchitecture: false, acceptFirst: true);
         return [.. matches.Select(static match => match >= 0)];
+    }
+
+    /// <summary>
+    /// Tells which apps are still installed or could be. When one of two versions was uninstalled and the other one
+    /// updated, the names do not show which is which. Both count as installed then, so no app in use is lost.
+    /// </summary>
+    private static bool[] FindPossiblyInstalled(SoftwareIdentity[] before, SoftwareIdentity[] after)
+    {
+        int[] matches = MatchIdsAndFullNames(before, after, out bool[] claimed);
+        string[] namesAfter = [.. after.Select(static app => RemoveVersion(app.DisplayName, keepArchitecture: false))];
+        bool[] isPossiblyInstalled = new bool[before.Length];
+        for (int b = 0; b < before.Length; b++)
+        {
+            string name = RemoveVersion(before[b].DisplayName, keepArchitecture: false);
+            isPossiblyInstalled[b] = matches[b] >= 0;
+            for (int a = 0; a < after.Length && !isPossiblyInstalled[b]; a++)
+            {
+                isPossiblyInstalled[b] = HasSameFullName(before[b], after[a])
+                    || (!claimed[a]
+                        && !HasConflictingWingetIds(before[b], after[a])
+                        && string.Equals(name, namesAfter[a], StringComparison.OrdinalIgnoreCase));
+            }
+        }
+
+        return isPossiblyInstalled;
     }
 
     private static bool IsInstalledByWindows(TemplateSoftwareEntry entry)

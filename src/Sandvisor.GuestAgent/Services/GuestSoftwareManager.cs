@@ -10,7 +10,7 @@ using Sandvisor.Core.Software;
 namespace Sandvisor.GuestAgent.Services;
 
 /// <summary>
-/// Manages WinGet readiness, elevated user-context package installation/upgrade/uninstall,
+/// Manages WinGet readiness, elevated user-context package installation/upgrade,
 /// and dual-source installed-software + native PE icon scanning inside the guest VM.
 /// </summary>
 internal sealed partial class GuestSoftwareManager
@@ -215,12 +215,7 @@ internal sealed partial class GuestSoftwareManager
                 DiagnosticTail: "winget.exe was not found in the guest user session.");
         }
 
-        string verb = request.Kind switch
-        {
-            TemplateSoftwareOperationKind.Upgrade => "upgrade",
-            TemplateSoftwareOperationKind.Uninstall => "uninstall",
-            _ => "install",
-        };
+        string verb = request.Kind == TemplateSoftwareOperationKind.Upgrade ? "upgrade" : "install";
 
         List<string> args =
         [
@@ -234,12 +229,8 @@ internal sealed partial class GuestSoftwareManager
             "--silent",
             "--disable-interactivity",
             "--accept-source-agreements",
+            "--accept-package-agreements",
         ];
-
-        if (request.Kind is TemplateSoftwareOperationKind.Install or TemplateSoftwareOperationKind.Upgrade)
-        {
-            args.Add("--accept-package-agreements");
-        }
 
         var sw = Stopwatch.StartNew();
         GuestCommandExecutor.BufferedExecResult exec = await _commandExecutor.RunBufferedAsync(
@@ -286,7 +277,7 @@ internal sealed partial class GuestSoftwareManager
             out bool requiresReboot);
 
         string? installedVersion = null;
-        if (succeeded && request.Kind != TemplateSoftwareOperationKind.Uninstall)
+        if (succeeded)
         {
             installedVersion = await TryQuerySingleWingetInstalledVersionAsync(
                 wingetExe,

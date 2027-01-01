@@ -57,13 +57,6 @@ public static class WingetExitCodes
             return true;
         }
 
-        if (kind == TemplateSoftwareOperationKind.Uninstall
-            && exitCode == NoApplicationsFound)
-        {
-            alreadyUpToDate = true;
-            return true;
-        }
-
         return false;
     }
 

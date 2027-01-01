@@ -13,6 +13,7 @@ namespace Sandvisor.App.ViewModels;
 public sealed partial class AppsViewModel
 {
     private readonly HashSet<string> _checkingTemplateIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _templatesWithUninstalledSoftware = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, IReadOnlyList<TemplateSoftwareEntry>> _newAppsByTemplate = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, TemplateEditorState> _lastEditorStates = new(StringComparer.OrdinalIgnoreCase);
 
@@ -219,7 +220,55 @@ public sealed partial class AppsViewModel
             || tile.TemplateName.Contains(query, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
+    /// Deletes the desktop and Start menu shortcuts of apps that went away with their software or template.
+    /// An answer from the service that is older than the last one can miss a new app, so the software must be gone too.
+    /// </summary>
+    private void RemoveShortcutsOfRemovedApps(SandvisorStateDocument? previous, SandvisorStateDocument current)
+    {
+        if (previous?.Apps is not { Count: > 0 } previousApps)
+        {
+            return;
+        }
+
+        for (int i = 0; i < previousApps.Count; i++)
+        {
+            SandboxAppEntry app = previousApps[i];
+            if (HasSavedApp(current, app.Id))
+            {
+                continue;
+            }
+
+            SoftwareTemplateRecord? template = current.Templates.FirstOrDefault(
+                candidate => string.Equals(candidate.Id, app.TemplateId, StringComparison.OrdinalIgnoreCase));
+            if (TemplateSoftwareMerger.FindAppEntryByKey(template?.SoftwareInventory ?? [], app.WingetId, app.AppKey) >= 0)
+            {
+                continue;
+            }
+
+            _ = TryRemoveShortcuts(app.Id);
+        }
+    }
+
+    private bool TryRemoveShortcuts(string appId)
+    {
+        try
+        {
+            _shortcutService.RemoveShortcuts(appId);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            AppDiagnostics.Warning("AppShortcuts", $"Failed to delete the shortcuts of '{appId}'.", ex);
+            return false;
+        }
+    }
+
+    private static bool HasSavedApp(SandvisorStateDocument? state, string appId) =>
+        state?.Apps?.Any(app => string.Equals(app.Id, appId, StringComparison.OrdinalIgnoreCase)) == true;
+
+    /// <summary>
     /// Tells the user what the check after an edit found. A failed check says nothing here, because its tile does.
+    /// An edit that removed software says nothing either, because the apps just disappear.
     /// </summary>
     private void ReportFinishedSoftwareChecks(SandvisorStateDocument? previous, SandvisorStateDocument current)
     {
@@ -233,27 +282,44 @@ public sealed partial class AppsViewModel
             SoftwareTemplateRecord template = current.Templates[i];
             SoftwareTemplateRecord? before = previous.Templates.FirstOrDefault(
                 candidate => string.Equals(candidate.Id, template.Id, StringComparison.OrdinalIgnoreCase));
-            if (before?.NeedsSoftwareCheck != true
-                || template.NeedsSoftwareCheck == true
-                || !template.IsSealedReadOnly)
+            if (before?.NeedsSoftwareCheck != true)
             {
                 continue;
             }
 
+            // The software can already be gone from the list before the template is locked.
+            if (!IsAllSoftwareKept(before, template))
+            {
+                _ = _templatesWithUninstalledSoftware.Add(template.Id);
+            }
+
+            if (template.NeedsSoftwareCheck == true || !template.IsSealedReadOnly)
+            {
+                continue;
+            }
+
+            bool hasUninstalledSoftware = _templatesWithUninstalledSoftware.Remove(template.Id);
             if (_newAppsByTemplate.TryGetValue(template.Id, out IReadOnlyList<TemplateSoftwareEntry>? newApps))
             {
                 _ui.ShowInfoToast(
                     Loc.FormatApp("Apps.NewAppsFoundFormat", newApps.Count),
                     Loc.FormatApp("Apps.ToastNewAppsBodyFormat", template.Name));
             }
-            else if (HasSameSoftware(before, template, current.Apps))
+            else if (!hasUninstalledSoftware && HasNoNewSoftware(before, template, current.Apps))
             {
                 _ui.ShowInfoToast(Loc.Instance.AppsToastNoNewApps, template.Name);
             }
         }
     }
 
-    private static bool HasSameSoftware(
+    private static bool IsAllSoftwareKept(SoftwareTemplateRecord before, SoftwareTemplateRecord after) =>
+        Array.TrueForAll(
+            TemplateSoftwareMerger.MatchSameApps(
+                ToIdentities(before.SoftwareInventory ?? []),
+                ToIdentities(after.SoftwareInventory ?? [])),
+            static match => match >= 0);
+
+    private static bool HasNoNewSoftware(
         SoftwareTemplateRecord before,
         SoftwareTemplateRecord after,
         IReadOnlyList<SandboxAppEntry>? savedApps)

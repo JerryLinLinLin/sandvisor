@@ -3,6 +3,7 @@ using System.Text.Json;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.Software;
 
 namespace Sandvisor.Core.Protocols;
 
@@ -586,6 +587,41 @@ public sealed class SandvisorConfigStore : IDisposable
                 SoftwareTemplateRecord updatedTemplate = updater(templates[index]);
                 templates[index] = updatedTemplate;
                 return (state with { Templates = templates }, updatedTemplate);
+            },
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Saves the result of a software check. The saved apps of every user whose software was uninstalled from the
+    /// template are removed in the same write.
+    /// </summary>
+    public Task<SoftwareTemplateRecord?> UpdateTemplateSoftwareAsync(
+        string templateId,
+        Func<SoftwareTemplateRecord, SoftwareTemplateRecord> updater,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(templateId);
+        ArgumentNullException.ThrowIfNull(updater);
+
+        return MutateStateAsync<SoftwareTemplateRecord?>(
+            state =>
+            {
+                List<SoftwareTemplateRecord> templates = [.. state.Templates];
+                int index = FindIndexById(templates, templateId, static item => item.Id);
+                if (index < 0)
+                {
+                    return (null, null);
+                }
+
+                SoftwareTemplateRecord before = templates[index];
+                SoftwareTemplateRecord after = updater(before);
+                templates[index] = after;
+                IReadOnlyList<SandboxAppEntry>? apps = TemplateSoftwareMerger.RemoveUninstalledApps(
+                    state.Apps,
+                    templateId,
+                    before.SoftwareInventory,
+                    after.SoftwareInventory);
+                return (state with { Templates = templates, Apps = apps }, after);
             },
             cancellationToken);
     }

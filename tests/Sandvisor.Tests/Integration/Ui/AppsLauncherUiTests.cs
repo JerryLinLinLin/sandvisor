@@ -1960,6 +1960,72 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             Assert.Contains(
                 backend.SentRequests,
                 request => request.Command == IpcCommands.RefreshTemplateSoftwareInventory && request.TemplateId == templateId);
+
+            // 7. Uninstalling Chrome happens on the Windows desktop, and a small window explains how.
+            SetTemplate(backend, templateId, static template => template with { NeedsSoftwareCheck = null });
+            await viewModel.RefreshStateAsync();
+            apps.OpenAppSettingsCommand.Execute(chrome);
+            apps.SettingsDesktopShortcut = true;
+            await apps.SaveAppSettingsCommand.ExecuteAsync(null);
+            string shortcutPath = viewModel.AppShortcuts.GetShortcutStatus(chrome.Id).DesktopShortcutPath!;
+            Assert.True(File.Exists(shortcutPath));
+            viewModel.OpenTemplateSoftwareModal(templateId, preferInventoryTab: true);
+            PumpUi(window);
+            TemplateSoftwareModalViewModel softwareModal = viewModel.TemplateSoftwareModal;
+            softwareModal.UninstallAppCommand.Execute(
+                softwareModal.FilteredInventoryApps.Single(static app => app.DisplayName == "Google Chrome"));
+            PumpUi(window);
+            Assert.Equal(2, viewModel.ActiveDialog!.Steps.Count);
+            CaptureInBothThemes(window, screenshotDir, "uninstall_dialog");
+            (window.Width, window.Height) = (820, 560);
+            CaptureIfRequested(window, screenshotDir, "uninstall_dialog_compact_light.png", minWidth: 800, minHeight: 540);
+            (window.Width, window.Height) = (1160, 700);
+            backend.SentRequests.Clear();
+            await viewModel.ActiveDialog.ExecutePrimaryCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.False(viewModel.IsTemplateSoftwareModalOpen);
+            Assert.Contains(backend.SentRequests, request => request.Command == IpcCommands.StartTemplateMaintenance && request.TemplateId == templateId);
+            Assert.DoesNotContain(backend.SentRequests, static request => request.Command == IpcCommands.StartTemplateSoftwareJob);
+
+            // 8. Once the template is locked, its tile, open settings, and shortcut go away without a message.
+            SetTemplate(backend, templateId, static template => template with { IsSealedReadOnly = false, NeedsSoftwareCheck = true });
+            await viewModel.RefreshStateAsync();
+            apps.OpenAppSettingsCommand.Execute(chrome);
+            Assert.True(apps.IsAppSettingsModalOpen);
+            viewModel.Notifications.Clear();
+            backend.SetRunningSandboxes([]);
+            SetTemplate(backend, templateId, static template => template with
+            {
+                SoftwareInventory = [.. template.SoftwareInventory!.Where(static entry => entry.WingetId != "Google.Chrome")],
+            });
+            backend.UpdateState(current => current with { Apps = [.. current.Apps!.Where(app => app.Id != chrome.Id)] });
+            await viewModel.RefreshStateAsync();
+            SetTemplate(backend, templateId, static template => template with { IsSealedReadOnly = true, NeedsSoftwareCheck = null });
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.DoesNotContain(apps.AllApps, static app => app.DisplayName == "Google Chrome");
+            Assert.False(apps.IsAppSettingsModalOpen);
+            Assert.False(File.Exists(shortcutPath));
+            Assert.Empty(viewModel.Notifications);
+            CaptureIfRequested(window, screenshotDir, "apps_after_uninstall_light.png");
+
+            // 9. A shortcut that was left behind while the window was closed goes away when it is used.
+            shortcutPath = viewModel.AppShortcuts.ApplyShortcuts("app-gone", "Gone", null, createDesktopShortcut: true, createStartMenuShortcut: false)
+                .DesktopShortcutPath!;
+            backend.UpdateState(static current => current with { Settings = current.Settings with { } });
+            await apps.HandleExternalAppLaunchAsync("app-gone");
+            Assert.False(File.Exists(shortcutPath));
+            Assert.Equal("快捷方式已移除", Assert.Single(viewModel.Notifications).Title);
+
+            // If the list of shortcuts cannot be saved, the user gets an error and the app keeps running.
+            _ = viewModel.AppShortcuts.ApplyShortcuts("app-gone", "Gone", null, createDesktopShortcut: true, createStartMenuShortcut: false);
+            string manifestPath = AppShortcutManifestStore.GetManifestPath(Path.Combine(_tempRoot, "shortcuts"));
+            File.SetAttributes(manifestPath, FileAttributes.ReadOnly);
+            viewModel.Notifications.Clear();
+            backend.UpdateState(static current => current with { Settings = current.Settings with { } });
+            await apps.HandleExternalAppLaunchAsync("app-gone");
+            File.SetAttributes(manifestPath, FileAttributes.Normal);
+            Assert.NotEqual("快捷方式已移除", Assert.Single(viewModel.Notifications).Title);
         }
         finally
         {

@@ -159,7 +159,7 @@
                       Command="{Binding OpenEditorDesktopCommand}">
                 <StackPanel Orientation="Horizontal" Spacing="5.5" VerticalAlignment="Center">
                   <controls:SvgIcon Kind="Monitor" IconSize="13.5" VerticalAlignment="Center" />
-                  <TextBlock Text="{Binding SoftwareStoreOpenDesktopAction, Source={x:Static loc:Loc.Instance}}"
+                  <TextBlock Text="{Binding LibraryTemplateOpenDesktopButton, Source={x:Static loc:Loc.Instance}}"
                              VerticalAlignment="Center" />
                   <controls:SvgIcon Kind="ExternalLink" IconSize="11.5" Opacity="0.72" VerticalAlignment="Center" />
                 </StackPanel>
@@ -464,19 +464,11 @@
                                   Width="26"
                                   Height="26"
                                   IsVisible="{Binding CanUninstall}"
+                                  IsEnabled="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).CanOpenEditorDesktop}"
                                   Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).UninstallAppCommand}"
                                   CommandParameter="{Binding}"
                                   ToolTip.Tip="{Binding SoftwareStoreUninstallTooltip, Source={x:Static loc:Loc.Instance}}">
                             <controls:SvgIcon Kind="Trash" IconSize="13.5" />
-                          </Button>
-
-                          <Button Classes="IconBtn"
-                                  Width="26"
-                                  Height="26"
-                                  IsVisible="{Binding CanRemoveInDesktop}"
-                                  Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).OpenEditorDesktopCommand}"
-                                  ToolTip.Tip="{Binding SoftwareStoreManageInDesktopAction, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="ExternalLink" IconSize="13.5" />
                           </Button>
                         </StackPanel>
                       </Grid>

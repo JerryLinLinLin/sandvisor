@@ -17,7 +17,6 @@ public enum TemplateSoftwareOperationKind
 {
     Install = 0,
     Upgrade = 1,
-    Uninstall = 2,
 }
 
 [JsonConverter(typeof(ResilientJsonStringEnumConverter<TemplateSoftwareJobItemStatus>))]
@@ -132,7 +131,14 @@ public sealed record TemplateSoftwareJobState(
     string? InitiatorSid = null,
     bool CanViewDetails = true,
     bool AutoSealed = false,
-    bool ReadyToOpenRdp = false);
+    bool ReadyToOpenRdp = false)
+{
+    /// <summary>
+    /// Gets whether the job installs nothing new, so the app can say that it is updating.
+    /// </summary>
+    [JsonIgnore]
+    public bool IsUpdateOnly => Items.Count > 0 && Items.All(static item => item.Kind == TemplateSoftwareOperationKind.Upgrade);
+}
 
 public sealed record TemplateSoftwareIconEntry(
     string IconKey,

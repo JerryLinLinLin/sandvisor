@@ -167,7 +167,7 @@
             </Grid>
 
             <StackPanel Grid.Row="1" Spacing="5" Margin="0,0,0,14" VerticalAlignment="Top">
-              <TextBlock Text="{Binding TemplateEditPathDesktopTitle, Source={x:Static loc:Loc.Instance}}"
+              <TextBlock Text="{Binding LibraryTemplateOpenDesktopButton, Source={x:Static loc:Loc.Instance}}"
                          FontSize="14.5"
                          FontWeight="SemiBold"
                          TextTrimming="CharacterEllipsis" />

@@ -805,7 +805,9 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
         if (_activeSoftwareJob is { IsRunning: true } swJob)
         {
-            title = Loc.Instance.SidebarBusyInstallingSoftware;
+            title = swJob.IsUpdateOnly
+                ? Loc.Instance.SidebarBusyUpdatingSoftware
+                : Loc.Instance.SidebarBusyInstallingSoftware;
             int done = 0;
             for (int i = 0; i < swJob.Items.Count; i++)
             {
@@ -2116,7 +2118,10 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
             item.HasActiveSoftwareJob = true;
             item.ActiveSoftwareJobSummary = job.Items.Count > 0
-                ? Loc.FormatApp("SoftwareStore.RowInstallingProgressFormat", done, job.Items.Count)
+                ? Loc.FormatApp(
+                    job.IsUpdateOnly ? "SoftwareStore.RowUpdatingProgressFormat" : "SoftwareStore.RowInstallingProgressFormat",
+                    done,
+                    job.Items.Count)
                 : Loc.Instance.SoftwareStoreInstallingStatus;
         }
         else

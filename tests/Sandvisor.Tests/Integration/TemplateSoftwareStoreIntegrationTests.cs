@@ -1012,6 +1012,22 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
                 new TemplateSoftwareEntry("Microsoft Teams", "Microsoft.Teams", "1.0.0.1", "Microsoft", "builtin", TemplateSoftwareSource.Store),
             ],
             ExtractedIcons: [new TemplateSoftwareIconEntry("guest-custom1", Convert.ToBase64String(s_validPngBytes), NeedsLightBackdrop: true)]);
+
+        // Chat comes from the Microsoft Store and was uninstalled on the desktop. Only the in-guest scan can notice that.
+        TemplateSoftwareEntry chat = new("Contoso Chat", "Contoso.Chat", Source: TemplateSoftwareSource.Store);
+        _ = await configStore.UpdateTemplateAsync(
+            template.Id,
+            latest => latest with { SoftwareInventory = [.. latest.SoftwareInventory!, chat] },
+            ct);
+        await configStore.UpsertAppAsync(
+            new SandboxAppEntry(
+                "app-chat",
+                adminCaller.Sid!,
+                chat.DisplayName,
+                template.Id,
+                GuestAppLaunchTargetValidator.ResolveCanonicalAppKey(chat.WingetId, chat.DisplayName),
+                chat.WingetId),
+            ct);
         IpcResponse cleanStart = await orchestrator.HandleRequestAsync(
             new IpcRequest(
                 "req-start-clean",
@@ -1040,6 +1056,7 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
 
         // The user picked 7-Zip in the store, so the disk check at locking must not offer it as a new app.
         SandvisorStateDocument installedState = await configStore.GetStateAsync(ct);
+        Assert.DoesNotContain(installedState.Apps!, static app => app.Id == "app-chat");
         IReadOnlyList<TemplateSoftwareEntry> installedInventory = installedState.Templates.Single(t => t.Id == template.Id).SoftwareInventory!;
         Assert.False(installedInventory.Single(static entry => entry.WingetId == "7zip.7zip").IsNewlyFound);
         Assert.Null(installedInventory.Single(static entry => entry.DisplayName == "Custom Tool").IsNewlyFound);

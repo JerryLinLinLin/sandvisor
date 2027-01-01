@@ -66,7 +66,6 @@ public sealed partial class InventoryAppItemViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanUpdate))]
     [NotifyPropertyChangedFor(nameof(CanUninstall))]
-    [NotifyPropertyChangedFor(nameof(CanRemoveInDesktop))]
     public partial bool IsReadOnly { get; set; }
 
     [ObservableProperty]
@@ -81,9 +80,7 @@ public sealed partial class InventoryAppItemViewModel : ObservableObject
 
     public bool CanUpdate => HasUpdate && IsStoreManaged && !IsReadOnly;
 
-    public bool CanUninstall => IsStoreManaged && !IsReadOnly && !IsSystemBuiltIn;
-
-    public bool CanRemoveInDesktop => IsManual && !IsReadOnly && !IsSystemBuiltIn;
+    public bool CanUninstall => !IsReadOnly && !IsSystemBuiltIn;
 
     public void RefreshLocalizedText()
     {
@@ -114,12 +111,9 @@ public sealed partial class SoftwareQueueItemViewModel : ObservableObject
 
     public bool ShowKindLabel => Kind != TemplateSoftwareOperationKind.Install;
 
-    public string KindLabel => Kind switch
-    {
-        TemplateSoftwareOperationKind.Upgrade => Loc.Instance.SoftwareStoreOpUpgrade,
-        TemplateSoftwareOperationKind.Uninstall => Loc.Instance.SoftwareStoreOpUninstall,
-        _ => Loc.Instance.SoftwareStoreOpInstall,
-    };
+    public string KindLabel => Kind == TemplateSoftwareOperationKind.Upgrade
+        ? Loc.Instance.SoftwareStoreOpUpgrade
+        : Loc.Instance.SoftwareStoreOpInstall;
 
     [ObservableProperty]
     public partial IImage? IconBitmap { get; set; }
@@ -203,6 +197,8 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     private readonly Func<string, string, Task> _sealTemplateAsync;
     private readonly Action<string, string, ToastSeverity> _showToast;
     private readonly Action<string> _showErrorDialog;
+    private readonly Action<ModalDialogViewModel> _showDialog;
+    private readonly Action _closeDialog;
     private readonly Action _closeModal;
 
     private readonly Dictionary<string, string> _availableUpdatesByWingetId = new(StringComparer.OrdinalIgnoreCase);
@@ -216,6 +212,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     private int _openGeneration;
     private List<TemplateSoftwareOperationRequest>? _pendingRestartOps;
     private bool _pendingRestartAutoSeal;
+    private bool _isUpdateOnlyJob;
     private bool _disposed;
 
     public TemplateSoftwareModalViewModel(
@@ -238,12 +235,17 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         _sealTemplateAsync = sealTemplateAsync;
         _showToast = ui.ShowToast;
         _showErrorDialog = ui.ShowErrorDialog;
+        _showDialog = ui.ShowDialog;
+        _closeDialog = ui.CloseDialog;
         _closeModal = closeModal;
         _inventorySkeletonGate = new DelayedSkeletonGate(NotifyInventorySkeletonChanged);
         Store = new SoftwareStoreViewModel(
             catalog,
             SoftwareStoreUsage.EditTemplate,
-            new SoftwareStoreActions(OpenEditorDesktopAsync, operation => SubmitOrAppendOperationsAsync([operation])));
+            new SoftwareStoreActions(
+                OpenEditorDesktopAsync,
+                operation => SubmitOrAppendOperationsAsync([operation]),
+                ShowUninstallDialog));
         Store.SelectionChanged += OnStoreSelectionChanged;
         _catalog.IconsUpdated += OnIconsUpdated;
     }
@@ -442,7 +444,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     public bool ShowHeaderStatusText => IsQueueMode;
 
     public string HeaderStatusText => IsQueueMode
-        ? Loc.Instance.SoftwareStoreHeaderInstalling
+        ? _isUpdateOnlyJob ? Loc.Instance.SoftwareStoreHeaderUpdating : Loc.Instance.SoftwareStoreHeaderInstalling
         : string.Empty;
 
     public bool IsEditable => !IsReadOnlyTemplate;
@@ -1042,19 +1044,35 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     }
 
     [RelayCommand]
-    private async Task UninstallAppAsync(InventoryAppItemViewModel? item)
+    private void UninstallApp(InventoryAppItemViewModel? item)
     {
-        if (item is null || !item.CanUninstall || string.IsNullOrWhiteSpace(item.WingetId))
+        if (item is { CanUninstall: true })
         {
-            return;
+            ShowUninstallDialog(item.DisplayName);
         }
+    }
 
-        var op = new TemplateSoftwareOperationRequest(
-            WingetId: item.WingetId,
-            DisplayName: item.DisplayName,
-            Kind: TemplateSoftwareOperationKind.Uninstall,
-            IconKey: item.Entry.IconKey);
-        await SubmitOrAppendOperationsAsync([op]);
+    /// <summary>
+    /// Sends the user to the template's Windows desktop. Many uninstallers ask questions even when they are told to
+    /// run silently, so Sandvisor cannot run them in the background.
+    /// </summary>
+    private void ShowUninstallDialog(string displayName)
+    {
+        bool isPortable = _template?.SoftwareInventory?.Any(entry => entry.Source == TemplateSoftwareSource.Shortcut
+            && string.Equals(entry.DisplayName, displayName, StringComparison.OrdinalIgnoreCase)) == true;
+        _showDialog(new ModalDialogViewModel(
+            kind: ModalDialogKind.Confirm,
+            title: Loc.FormatApp("SoftwareStore.UninstallTitleFormat", displayName),
+            message: string.Empty,
+            primaryLabel: Loc.Instance.LibraryTemplateOpenDesktopButton,
+            close: _closeDialog,
+            cancelLabel: Loc.Instance.CommonCancel,
+            onPrimaryAsync: OpenEditorDesktopAsync,
+            steps:
+            [
+                isPortable ? Loc.Instance.SoftwareStoreUninstallStepDelete : Loc.Instance.SoftwareStoreUninstallStepRemove,
+                Loc.Instance.SoftwareStoreUninstallStepLock,
+            ]));
     }
 
     [RelayCommand]
@@ -1505,6 +1523,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         }
 
         IsJobActiveForCurrentTemplate = job.IsRunning;
+        _isUpdateOnlyJob = job.IsUpdateOnly;
 
         QueuePrepStatusText = job.Phase switch
         {

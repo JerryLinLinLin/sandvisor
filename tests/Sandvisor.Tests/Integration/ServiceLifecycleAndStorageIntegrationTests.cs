@@ -721,7 +721,7 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
                 ClientLanguage: SandvisorLocalizer.EnglishLanguageCode),
             ct);
         Assert.False(launchDuringMaintResp.Success);
-        Assert.Contains("editor", launchDuringMaintResp.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("being edited", launchDuringMaintResp.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
 
         // 7. Caller SID enforcement: a different non-admin caller SID must be rejected with ElevationRequired on running sandbox operations.
         var foreignCaller = new CallerIdentityInfo(ProcessId: 0, Sid: "S-1-5-21-1111111111-2222222222-3333333333-1099");

@@ -1212,12 +1212,40 @@
                      FontSize="15"
                      FontWeight="SemiBold"
                      TextWrapping="Wrap" />
-          <TextBlock Text="{Binding Message}"
+          <TextBlock IsVisible="{Binding HasMessage}"
+                     Text="{Binding Message}"
                      FontSize="13"
                      LineHeight="20"
                      Foreground="{DynamicResource InkSecondaryBrush}"
                      TextWrapping="Wrap"
                      Margin="0,0,0,4" />
+          <ItemsControl x:Name="DialogSteps"
+                        IsVisible="{Binding HasSteps}"
+                        ItemsSource="{Binding Steps}"
+                        Margin="0,2,0,4">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate>
+                <StackPanel Spacing="10" />
+              </ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:DialogStep">
+                <Grid ColumnDefinitions="18,*">
+                  <TextBlock Grid.Column="0"
+                             Text="{Binding Number}"
+                             FontSize="13"
+                             LineHeight="20"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource InkMutedBrush}" />
+                  <TextBlock Grid.Column="1"
+                             Text="{Binding Text}"
+                             FontSize="13"
+                             LineHeight="20"
+                             TextWrapping="Wrap" />
+                </Grid>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
           <CheckBox x:Name="DialogOptionCheckBox"
                     IsVisible="{Binding HasCheckbox}"
                     IsChecked="{Binding IsCheckboxChecked, Mode=TwoWay}"

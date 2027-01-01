@@ -1518,7 +1518,14 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.TemplateSoftwareModal.Store.DetailDrawer.IsManualApp);
             Assert.False(viewModel.TemplateSoftwareModal.Store.DetailDrawer.IsLoading);
             Assert.False(viewModel.TemplateSoftwareModal.Store.DetailDrawer.HasManifestWebUrl);
-            Assert.True(viewModel.TemplateSoftwareModal.Store.DetailDrawer.ShowManageInDesktopAction);
+            Assert.True(viewModel.TemplateSoftwareModal.Store.DetailDrawer.ShowUninstallAction);
+
+            // Uninstalling works the same for every app: the user is sent to the Windows desktop.
+            viewModel.TemplateSoftwareModal.Store.UninstallDetailAppCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal($"卸载“{manualInventoryRow.DisplayName}”", viewModel.ActiveDialog!.Title);
+            viewModel.ActiveDialog.ExecuteCancelCommand.Execute(null);
+            PumpUi(window);
 
             // Switching tabs (Store -> Inventory) must automatically close the open Detail Drawer.
             viewModel.TemplateSoftwareModal.SelectInventoryTabCommand.Execute(null);
@@ -1533,9 +1540,21 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.TemplateSoftwareModal.Store.DetailDrawer.IsBuiltInApp);
             Assert.False(viewModel.TemplateSoftwareModal.Store.DetailDrawer.IsLoading);
             Assert.False(viewModel.TemplateSoftwareModal.Store.DetailDrawer.HasManifestWebUrl);
+            Assert.False(viewModel.TemplateSoftwareModal.Store.DetailDrawer.ShowUninstallAction);
             viewModel.TemplateSoftwareModal.SelectStoreTabCommand.Execute(null);
             PumpUi(window);
             Assert.False(viewModel.TemplateSoftwareModal.Store.IsDetailDrawerOpen);
+
+            // The same app found through the search cannot be uninstalled either.
+            store.SearchQuery = builtInRow.WingetId!;
+            PumpUi(window);
+            store.OpenCardDetailCommand.Execute(store.TypedPackage);
+            Assert.True(store.DetailDrawer.ShowInstalledCheck);
+            Assert.False(store.DetailDrawer.ShowUninstallAction);
+            store.SearchQuery = string.Empty;
+            viewModel.TemplateSoftwareModal.SelectInventoryTabCommand.Execute(null);
+            viewModel.TemplateSoftwareModal.SelectStoreTabCommand.Execute(null);
+            PumpUi(window);
 
             // Picking an app must not rebuild the rows, or the list would jump.
             StoreFeedRow[] rowsBeforeSelect = [.. store.Rows];
@@ -1785,7 +1804,22 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             Assert.Equal("136.0.2", viewModel.TemplateSoftwareModal.QueueItems[0].DisplayDetailText);
             Assert.True(viewModel.TemplateSoftwareModal.QueueItems[1].ShowKindLabel);
             Assert.False(viewModel.TemplateSoftwareModal.QueueItems[2].ShowDetailText);
+            Assert.Equal("正在安装软件", viewModel.TemplateSoftwareModal.HeaderStatusText);
             CaptureIfRequested(window, captureDir, "software-store-modal-queue-light.png");
+
+            // A job that only updates software says so everywhere.
+            TemplateSoftwareJobState updateJob = runningJob with { Items = [runningJob.Items[1]] };
+            viewModel.TemplateSoftwareModal.ApplyJobStateForTesting(updateJob, switchToQueueIfRunning: true);
+            viewModel.Library.SyncTemplateSoftwareJob(updateJob);
+            PumpUi(window);
+            Assert.Equal("正在更新软件", viewModel.TemplateSoftwareModal.HeaderStatusText);
+            Assert.Equal("正在更新 0/1", viewModel.Library.Templates.Single(item => item.Id == editableTemplate.Id).BusyStatusText);
+            Assert.True(viewModel.Library.TryGetActiveStatus(out string busyTitle, out _, out _));
+            Assert.Equal("正在更新软件", busyTitle);
+            CaptureIfRequested(window, captureDir, "software-store-modal-queue-update-light.png");
+            viewModel.Library.SyncTemplateSoftwareJob(null);
+            viewModel.TemplateSoftwareModal.ApplyJobStateForTesting(runningJob, switchToQueueIfRunning: true);
+            PumpUi(window);
 
             // Returning to Store while a job is active shows View Progress, hides Editor Desktop, and clears selection on queued cards.
             viewModel.TemplateSoftwareModal.OpenStoreToAppendMoreCommand.Execute(null);
@@ -2216,7 +2250,7 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
 
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
             PumpUi(window);
-            Assert.Equal("Desktop window open", viewModel.TemplateEditPathModal.DesktopMetaText);
+            Assert.Equal("Desktop open", viewModel.TemplateEditPathModal.DesktopMetaText);
             CaptureIfRequested(window, captureDir, "edit-path-modal-active-english-light.png");
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
             PumpUi(window);

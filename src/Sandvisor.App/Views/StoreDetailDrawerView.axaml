@@ -177,7 +177,7 @@
                          Height="26"
                          Background="Transparent"
                          IsVisible="{Binding ShowQueuedSpinner}"
-                         ToolTip.Tip="{Binding SoftwareStoreInstallingStatus, Source={x:Static loc:Loc.Instance}}">
+                         ToolTip.Tip="{Binding QueuedTooltip}">
                     <Ellipse Width="14" Height="14" Stroke="{DynamicResource LineStrongBrush}" StrokeThickness="1.8" />
                     <Arc Classes="OnboardingSpinner"
                          Width="14" Height="14"
@@ -213,18 +213,10 @@
                           Width="28"
                           Height="28"
                           IsVisible="{Binding ShowUninstallAction}"
-                          Command="{Binding #DetailDrawerRoot.((vm:SoftwareStoreViewModel)DataContext).UninstallDetailPackageCommand}"
+                          Command="{Binding #DetailDrawerRoot.((vm:SoftwareStoreViewModel)DataContext).UninstallDetailAppCommand}"
                           ToolTip.Tip="{Binding SoftwareStoreUninstallTooltip, Source={x:Static loc:Loc.Instance}}">
                     <controls:SvgIcon Kind="Trash" IconSize="13.5" />
                   </Button>
-
-                  <Button Classes="BtnSecondary Compact"
-                          Height="28"
-                          Padding="10,0"
-                          FontSize="12"
-                          IsVisible="{Binding ShowManageInDesktopAction}"
-                          Command="{Binding #DetailDrawerRoot.((vm:SoftwareStoreViewModel)DataContext).OpenDesktopCommand}"
-                          Content="{Binding SoftwareStoreManageInDesktopAction, Source={x:Static loc:Loc.Instance}}" />
                 </StackPanel>
               </Grid>
 

@@ -67,7 +67,7 @@ internal interface ITemplateSoftwareExecutionDriver
 }
 
 /// <summary>
-/// Coordinates headless serial WinGet install/upgrade/uninstall queues on software templates.
+/// Coordinates headless serial WinGet install/upgrade queues on software templates.
 /// Holds per-template locks strictly for atomic state transitions (never across long-running
 /// package installs), prevents mid-install <c>SealTemplate</c>/<c>DeleteTemplate</c> races,
 /// performs Host Bounce for 3010/1641 reboots before inventory scanning, and executes autonomous
@@ -863,7 +863,9 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
         }
 
         updated = updated with { UpdatedAtUtc = DateTimeOffset.UtcNow };
-        await _configStore.UpsertTemplateAsync(updated, cancellationToken).ConfigureAwait(false);
+        _ = await _configStore
+            .UpdateTemplateSoftwareAsync(updated.Id, _ => updated, cancellationToken)
+            .ConfigureAwait(false);
         return new IpcResponse(
             RequestId: requestId,
             Success: true,
@@ -895,7 +897,7 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
 
             IReadOnlyList<TemplateSoftwareEntry> sanitizedEntries = SanitizeGuestInventoryEntries(scan.Entries);
             DateTimeOffset scannedAtUtc = DateTimeOffset.UtcNow;
-            SoftwareTemplateRecord? updated = await _configStore.UpdateTemplateAsync(
+            SoftwareTemplateRecord? updated = await _configStore.UpdateTemplateSoftwareAsync(
                 template.Id,
                 latest =>
                 {
@@ -1107,9 +1109,7 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                     {
                         nextItem.Status = TemplateSoftwareJobItemStatus.Downloading;
                         nextItem.PercentComplete = 15;
-                        nextItem.DetailKey = nextItem.Kind == TemplateSoftwareOperationKind.Uninstall
-                            ? "SoftwareJob.StepUninstalling"
-                            : "SoftwareJob.StepInstalling";
+                        nextItem.DetailKey = "SoftwareJob.StepInstalling";
                         nextItem.Detail = SandvisorLocalizer.Get(nextItem.DetailKey);
                         job.CurrentItemWingetId = nextItem.WingetId;
                         job.CurrentItemCts?.Dispose();

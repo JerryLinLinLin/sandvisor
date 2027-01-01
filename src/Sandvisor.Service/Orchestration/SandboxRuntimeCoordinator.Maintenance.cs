@@ -785,7 +785,9 @@ internal sealed partial class SandboxRuntimeCoordinator
             UpdatedAtUtc = DateTimeOffset.UtcNow,
         };
 
-        await _configStore.UpsertTemplateAsync(sealedTemplate, cancellationToken).ConfigureAwait(false);
+        _ = await _configStore
+            .UpdateTemplateSoftwareAsync(sealedTemplate.Id, _ => sealedTemplate, cancellationToken)
+            .ConfigureAwait(false);
         return sealedTemplate;
     }
 
