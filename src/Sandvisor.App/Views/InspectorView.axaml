@@ -938,7 +938,7 @@
                       HorizontalContentAlignment="Stretch" />
     </Border>
 
-    <!-- END ANALYSIS & OFFLINE FORENSICS CONFIRMATION MODAL -->
+    <!-- END ANALYSIS MODAL: END & SCAN vs END ONLY -->
     <Border x:Name="EndAnalysisConfirmBackdrop"
             Classes="ModalBackdrop"
             IsVisible="{Binding IsEndAnalysisConfirmOpen}"
@@ -984,40 +984,48 @@
               </StackPanel>
             </Grid>
 
-            <Border Background="{DynamicResource SubtleBgBrush}"
-                    BorderBrush="{DynamicResource LineBrush}"
-                    BorderThickness="1"
-                    CornerRadius="8"
-                    Padding="12,10">
-              <StackPanel Spacing="8">
-                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="9">
-                  <controls:SvgIcon Grid.Column="0"
-                                    Kind="Power"
-                                    IconSize="14"
-                                    Foreground="{DynamicResource InkSecondaryBrush}"
-                                    VerticalAlignment="Top"
-                                    Margin="0,2,0,0" />
-                  <TextBlock Grid.Column="1"
-                             Text="{Binding InspectorEndAnalysisModalStepStop, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="12"
+            <Grid ColumnDefinitions="*,10,*">
+              <Button x:Name="EndAnalysisScanTile"
+                      Grid.Column="0"
+                      Classes="ChoiceCard"
+                      Classes.Selected="{Binding IsEndAnalysisScanSelected}"
+                      Command="{Binding SelectEndAnalysisScanCommand}">
+                <StackPanel Spacing="5">
+                  <StackPanel Orientation="Horizontal" Spacing="7">
+                    <controls:SvgIcon Kind="HardDrive" IconSize="15" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding InspectorEndAnalysisScanTitle, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="13"
+                               FontWeight="Medium"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                  <TextBlock Text="{Binding InspectorEndAnalysisScanDesc, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="11.5"
                              Foreground="{DynamicResource InkSecondaryBrush}"
                              TextWrapping="Wrap" />
-                </Grid>
-                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="9">
-                  <controls:SvgIcon Grid.Column="0"
-                                    Kind="HardDrive"
-                                    IconSize="14"
-                                    Foreground="{DynamicResource InkSecondaryBrush}"
-                                    VerticalAlignment="Top"
-                                    Margin="0,2,0,0" />
-                  <TextBlock Grid.Column="1"
-                             Text="{Binding InspectorEndAnalysisModalStepForensics, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="12"
+                </StackPanel>
+              </Button>
+
+              <Button x:Name="EndAnalysisStopOnlyTile"
+                      Grid.Column="2"
+                      Classes="ChoiceCard"
+                      Classes.Selected="{Binding IsEndAnalysisStopOnlySelected}"
+                      IsEnabled="{Binding CanEndAnalysisWithoutScan}"
+                      Command="{Binding SelectEndAnalysisStopOnlyCommand}">
+                <StackPanel Spacing="5">
+                  <StackPanel Orientation="Horizontal" Spacing="7">
+                    <controls:SvgIcon Kind="Power" IconSize="15" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding InspectorEndAnalysisStopOnlyTitle, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="13"
+                               FontWeight="Medium"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                  <TextBlock Text="{Binding EndAnalysisStopOnlyDescription}"
+                             FontSize="11.5"
                              Foreground="{DynamicResource InkSecondaryBrush}"
                              TextWrapping="Wrap" />
-                </Grid>
-              </StackPanel>
-            </Border>
+                </StackPanel>
+              </Button>
+            </Grid>
           </StackPanel>
 
           <Border Grid.Row="1"
@@ -1035,13 +1043,8 @@
                       Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
               <Button x:Name="EndAnalysisConfirmButton"
                       Classes="BtnDanger"
-                      Command="{Binding ConfirmEndAnalysisCommand}">
-                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                  <controls:SvgIcon Kind="Stop" IconSize="13" VerticalAlignment="Center" />
-                  <TextBlock Text="{Binding InspectorEndAnalysisConfirmButton, Source={x:Static loc:Loc.Instance}}"
-                             VerticalAlignment="Center" />
-                </StackPanel>
-              </Button>
+                      Command="{Binding ConfirmEndAnalysisCommand}"
+                      Content="{Binding AppsConfirmAction, Source={x:Static loc:Loc.Instance}}" />
             </StackPanel>
           </Border>
         </Grid>

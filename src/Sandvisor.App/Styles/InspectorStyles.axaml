@@ -849,12 +849,12 @@
     <Setter Property="BorderThickness" Value="1" />
     <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
     <Setter Property="FontSize" Value="12.5" />
-    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="FontWeight" Value="Medium" />
     <Setter Property="Cursor" Value="Hand" />
   </Style>
   <Style Selector="Button.BtnEndAnalysis TextBlock">
     <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
-    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="FontWeight" Value="Medium" />
   </Style>
   <Style Selector="Button.BtnEndAnalysis controls|SvgIcon">
     <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />

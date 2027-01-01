@@ -396,6 +396,8 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
 
             IpcCommands.EndSandboxAnalysis => HandleEndSandboxAnalysis(request),
 
+            IpcCommands.StopSandbox => HandleStopSandbox(request),
+
             IpcCommands.ExtractArtifacts => new IpcResponse(
                 request.RequestId,
                 Success: true,
@@ -1051,6 +1053,8 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             : null;
 
         bool isArchived = !isRunning && snap.IsArchived;
+        RunningSandboxInfo? running = _running.FirstOrDefault(
+            r => string.Equals(r.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase));
         long storageBytes = snap.DatabaseSizeBytes > 0
             ? snap.DatabaseSizeBytes
             : (_telemetryBySandboxId.ContainsKey(sandboxId) ? 512 * 1024 : 0);
@@ -1073,9 +1077,10 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             IsForensicHoldActive: !string.IsNullOrWhiteSpace(forensicHoldReason),
             SandboxName: snap.SandboxName,
             IsArchived: isArchived,
-            LifecycleMode: sandboxId.StartsWith("eph-", StringComparison.OrdinalIgnoreCase)
-                ? LifecycleMode.Ephemeral
-                : LifecycleMode.Persistent,
+            LifecycleMode: running?.LifecycleMode
+                ?? (sandboxId.StartsWith("eph-", StringComparison.OrdinalIgnoreCase)
+                    ? LifecycleMode.Ephemeral
+                    : LifecycleMode.Persistent),
             HasDisk: snap.HasDisk,
             StorageSizeBytes: storageBytes,
             ArchivedAtUtc: snap.ArchivedAtUtc);
@@ -3531,6 +3536,39 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             Success: true,
             Telemetry: updated,
             TelemetrySummary: BuildSummary(updated));
+    }
+
+    private IpcResponse HandleStopSandbox(IpcRequest request)
+    {
+        string sandboxId = request.SandboxId ?? string.Empty;
+        RunningSandboxInfo? stopped = _running.Find(
+            r => string.Equals(r.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase));
+        if (stopped is not null)
+        {
+            // Mirrors the service: an auto-clean sandbox loses its disk and keeps only its archived record.
+            bool isEphemeral = stopped.LifecycleMode == LifecycleMode.Ephemeral;
+            SandboxTelemetrySnapshot snapshot = ResolveSnapshot(sandboxId);
+            _running.Remove(stopped);
+            _telemetryBySandboxId[sandboxId] = snapshot with
+            {
+                IsRunning = false,
+                CanOfflineScan = !isEphemeral,
+                HasDisk = !isEphemeral,
+                IsArchived = isEphemeral,
+                ArchivedAtUtc = isEphemeral ? DateTimeOffset.UtcNow : null,
+            };
+            if (isEphemeral)
+            {
+                _state = _state with
+                {
+                    Sandboxes = _state.Sandboxes
+                        .Where(s => !string.Equals(s.Id, sandboxId, StringComparison.OrdinalIgnoreCase))
+                        .ToList(),
+                };
+            }
+        }
+
+        return new IpcResponse(request.RequestId, Success: true);
     }
 
     private IpcResponse HandleEndSandboxAnalysis(IpcRequest request)
