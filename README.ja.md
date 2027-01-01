@@ -23,7 +23,7 @@
   &nbsp;
   <a href="https://apps.microsoft.com/detail/xp8bgk9l2r99vn"><picture><source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/ja%20light.svg"><img src="https://get.microsoft.com/images/ja%20dark.svg" height="48" alt="Microsoft Store からダウンロード"></picture></a>
   &nbsp;
-  <a href="#インストール"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/download-winget-ja-light.svg"><img src="docs/images/download-winget-ja-dark.svg" height="48" alt="WinGet（Windows パッケージ管理）からインストール"></picture></a>
+  <a href="https://github.com/JerryLinLinLin/sandvisor/wiki/Getting-Started#install-sandvisor"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/download-winget-ja-light.svg"><img src="docs/images/download-winget-ja-dark.svg" height="48" alt="WinGet（Windows パッケージ管理）からインストール"></picture></a>
 </p>
 
 </div>
@@ -64,7 +64,7 @@
         <img src="docs/images/feature-behavior-monitor-light.png" alt="実行中のサンドボックスの安全スコア、動作プロファイル、スコア推移、MITRE ATT&amp;CK 手法を表示する Sandvisor のリアルタイム分析画面">
       </picture>
       <p><strong>リアルタイム脅威検出と動作監視</strong></p>
-      <p>信頼できないソフトウェアの実行中の挙動をリアルタイムに追跡します。内蔵の検出ルールが挙動を MITRE ATT&amp;CK に対応付け、安全スコアと判定を常に更新します。自分の AI モデルを接続しない限り、すべてオフラインで完結します。各検出結果に関係するプロセス、ファイル変更、レジストリ操作、ネットワーク接続は、一覧や関係図で調べられます。必要に応じて詳細 API トレースを有効にすると、復号後の内容やメモリ内のプログラムも確認できます。終了後は分析レポートを読み、ディスク変更を精査し、生成されたアーティファクトだけを安全にローカル PC へ取り出せます。</p>
+      <p>信頼できないソフトウェアの実行中の挙動をリアルタイムに追跡します。内蔵の検出ルールが挙動を MITRE ATT&amp;CK に対応付け、安全スコアと判定を常に更新します。各検出結果に関係するプロセス、ファイル変更、レジストリ操作、ネットワーク接続は、一覧や関係図で調べられます。必要に応じて詳細 API トレースを有効にすると、復号後の内容やメモリ内のプログラムも確認できます。終了後は分析レポートを読み、ディスク変更を精査し、生成されたアーティファクトだけを安全にローカル PC へ取り出せます。</p>
     </td>
   </tr>
   <tr>
@@ -89,44 +89,41 @@
 
 ## 比較
 
-| 機能 | Sandvisor | Windows Sandbox | Sandboxie-Plus | 従来の VM（Hyper-V / VMware） |
-| :--- | :---: | :---: | :---: | :---: |
-| ハードウェアレベルの隔離とセキュリティ | ✅ | ✅ | ❌ | ✅ |
-| フル Windows OS とカーネルモードドライバー対応 | ✅ | ⚠️¹ | ❌ | ✅ |
-| Windows 11 Home に対応 | ✅ | ❌ | ✅ | ⚠️² |
-| 数秒で起動 | ✅ | ⚠️³ | ✅ | ❌ |
-| 自動消去の一時モードと永続ワークスペースの両立 | ✅ | ⚠️⁴ | ✅ | ⚠️⁵ |
-| 右クリックメニューとドラッグ＆ドロップによるワンクリック起動 | ✅ | ❌ | ✅ | ❌ |
-| 隔離枠付きのネイティブデスクトップウィンドウ | ✅ | ❌ | ✅ | ⚠️⁶ |
-| 隔離された GPU アクセラレーションとマルチ GPU 選択 | ✅ | ⚠️⁷ | ❌ | ⚠️⁸ |
-| リアルタイム動作監視、脅威検出、安全スコア | ✅ | ❌ | ❌ | ❌ |
-| 終了後のディスク変更確認と安全なアーティファクト抽出 | ✅ | ❌ | ⚠️⁹ | ❌ |
-| オフライン / インターネットのみ / ブリッジ / カスタムネットワーク | ✅ | ⚠️¹⁰ | ⚠️¹¹ | ✅ |
-| ローカル PC の VPN アダプター経由通信と自動キルスイッチ | ✅ | ❌ | ⚠️¹² | ❌ |
-| サンドボックス単位の共有フォルダー・クリップボード・実行中変更 | ✅ | ⚠️¹³ | ⚠️¹⁴ | ⚠️¹⁵ |
-| 再利用可能なソフトウェアテンプレートと共有ベース OS | ✅ | ❌ | ❌ | ⚠️¹⁶ |
-| テンプレート内蔵ソフトウェアストアとワンクリック更新 | ✅ | ❌ | ❌ | ❌ |
-| ディスクスナップショットと休止状態の保存 | ✅ | ❌ | ❌ | ✅ |
-| スクリプト対応 CLI・ヘッドレス実行・AI GUI 自動化 | ✅ | ❌ | ⚠️¹⁷ | ⚠️¹⁸ |
+### ネイティブウィンドウの操作感と仮想マシンの隔離
 
-¹ Windows Sandbox は Microsoft Store や一部のシステム機能を省いた最小構成の Windows を実行し、終了時にインストール済みドライバーや OS 変更をすべて破棄します。<br>
-² Hyper-V は Windows 11 Pro 以上が必要ですが、VMware などのサードパーティ製仮想マシンは Home でも動作します。<br>
-³ Windows Sandbox は毎回新規起動するため、通常 5〜15 秒かかります。<br>
-⁴ Windows Sandbox は使い捨て実行のみに対応しており、終了時にすべての変更が消去され、永続ワークスペースは保持できません。<br>
-⁵ 従来の VM は既定で永続保存されるため、使い捨て運用には毎回手動でのスナップショット作成と復元が必要です。<br>
-⁶ 従来の VM は既定で独立したデスクトップウィンドウで起動し、個別アプリウィンドウ表示には追加のゲストツールと手動設定が必要で、視認性の高い隔離枠も備えていません。<br>
-⁷ Windows Sandbox は既定の仮想グラフィックスのオン・オフのみで、サンドボックス単位の切り替えやマルチ GPU 選択には対応していません。<br>
-⁸ 従来の VM は既定で仮想 3D グラフィックスに依存することが多く、PC の専用 GPU を利用するには煩雑な手動設定が必要です。<br>
-⁹ Sandboxie-Plus はサンドボックスフォルダーの閲覧や一部ユーザーファイルの取り出しに対応していますが、システム全体のディスク変更確認は備えていません。<br>
-¹⁰ Windows Sandbox はネットワーク全体のオン・オフのみで、インターネット接続を維持しながらローカル PC や LAN を隔離できません。<br>
-¹¹ Sandboxie-Plus はローカル PC の既存ネットワーク上でルールによる通信制御を行うため、独立した隔離ネットワークは提供しません。<br>
-¹² Sandboxie-Plus はアプリ単位でアダプターを関連付けるため、通常の通信経路を迂回するソフトウェアを完全に防げず、システム全体の自動キルスイッチもありません。<br>
-¹³ Windows Sandbox は単一の使い捨てセッションのみでクリップボードも単純なオン・オフのみ（片方向制限なし）。実行中の変更（Windows 11 24H2 以降のみ）も基本的な共有フォルダーや入出力に限られ、ネットワーク・VPN・監視のリアルタイム制御はありません。<br>
-¹⁴ Sandboxie-Plus はローカル PC 上のファイルやアクセス規則で制御するため、独立した周辺機器や環境の完全な隔離は行いません。<br>
-¹⁵ 従来の VM は共有フォルダーやクリップボードに対応していますが、ネットワーク隔離や VPN 経路、デバイス権限の切り替えには再設定や再起動を伴うことが一般的です。<br>
-¹⁶ 従来の VM はテンプレート作成に対応していますが、ベース OS イメージの準備と継続的な保守を手動で行う必要があります。<br>
-¹⁷ Sandboxie-Plus は基本的なコマンドライン起動オプションを備えていますが、ヘッドレス VM 実行、構造化 JSON 出力、内蔵 GUI 自動化には対応していません。<br>
-¹⁸ 従来の VM にはライフサイクル管理コマンドがありますが、ヘッドレス実行、双方向ファイル転送、GUI や AI 自動化には外部ゲストツールと手動設定が必要です。
+| 機能 | Sandvisor | Windows Sandbox | Sandboxie-Plus | App Sandbox | 仮想マシン（VMware / VirtualBox / Hyper&#8209;V） |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| デスクトップに開くネイティブウィンドウ | ✅ | ❌ | ✅ | ❌ | ⚠️[^vm-windows] |
+| ハードウェアレベルの隔離 | ✅ | ✅ | ❌ | ✅ | ✅ |
+| 一時サンドボックスが数秒で起動 | ✅ | ✅ | ✅ | ⚠️[^app-start] | ⚠️[^vm-start] |
+| 同じアプリを別々のアカウントで同時に実行 | ✅ | ❌[^wsb-one] | ✅ | ✅ | ✅ |
+| ドロップか右クリックでファイルを開く | ✅ | ⚠️[^wsb-open] | ✅ | ⚠️[^vm-open] | ⚠️[^vm-open] |
+| 一時サンドボックスと永続サンドボックス | ✅ | ⚠️[^wsb-keep] | ✅ | ⚠️[^vm-keep] | ⚠️[^vm-keep] |
+| Windows 11 Home に対応 | ✅ | ❌ | ✅ | ✅ | ⚠️[^vm-home] |
+| カーネルドライバー対応の完全な Windows 11 | ✅ | ⚠️[^wsb-system] | ❌ | ✅ | ✅ |
+| 隔離された GPU アクセラレーションと GPU 選択 | ✅ | ⚠️[^wsb-gpu] | ⚠️[^sbie-gpu] | ✅ | ⚠️[^vm-gpu] |
+| ソフトウェアテンプレートと内蔵ストア | ✅ | ❌ | ⚠️[^sbie-template] | ⚠️[^vm-template] | ⚠️[^vm-template] |
+| スナップショットと休止状態 | ✅ | ❌ | ⚠️[^sbie-snapshot] | ⚠️[^app-start] | ✅ |
+| コマンドラインと AI エージェントによる操作 | ✅ | ⚠️[^wsb-cli] | ⚠️[^sbie-cli] | ✅ | ⚠️[^vm-cli] |
+| LAN を守るインターネットのみモード | ✅ | ❌ | ⚠️[^sbie-network] | ⚠️[^vm-network] | ⚠️[^vm-network] |
+| サンドボックスごとの VPN 選択と自動遮断 | ✅ | ❌ | ⚠️[^sbie-network] | ⚠️[^vm-network] | ⚠️[^vm-network] |
+| 動作監視と安全スコア | ✅ | ❌ | ⚠️[^sbie-monitor] | ❌ | ❌ |
+| 無料のオープンソース、商用利用可 | ✅ | ⚠️[^wsb-free] | ⚠️[^sbie-free] | ✅ | ⚠️[^vm-free] |
+
+### 不審なファイルを調べる
+
+| 機能 | Sandvisor | ANY.RUN（オンラインサービス） | CAPE Sandbox（自前のサーバー） |
+| :--- | :---: | :---: | :---: |
+| 有料プランなしでファイルは非公開 | ✅ | ❌[^anyrun] | ✅ |
+| 有料プランなしで Windows 11 を利用 | ✅ | ❌[^anyrun] | ✅ |
+| 実行時間の制限なし | ✅ | ❌[^anyrun] | ⚠️[^cape] |
+| サーバー構築が不要 | ✅ | ✅ | ❌[^cape] |
+| リアルタイムの脅威検出と安全スコア | ✅ | ✅ | ⚠️[^cape] |
+| アプリウィンドウをデスクトップに表示 | ✅ | ❌ | ❌ |
+| サンドボックスを保存して後で再開 | ✅ | ❌[^anyrun] | ❌[^cape] |
+| 無料のオープンソース、商用利用可 | ✅ | ❌[^anyrun] | ✅ |
+
+2026 年 12 月時点の各製品の公式ドキュメントに基づく比較です。
 
 ## システム要件
 
@@ -138,15 +135,9 @@
 | ストレージ | 20 GB 以上の空き容量がある SSD |
 | Windows 11 ISO | 初回セットアップ用の公式 Windows 11 マルチエディション x64 ISO（Pro / Enterprise / Education を含む）。現在の PC が Windows 11 Home の場合も公式マルチエディション ISO を使用してください（Home のみの ISO にはデスクトップウィンドウのストリーミングに必要なコンポーネントが含まれていません） |
 
-## インストール
+## ユーザーガイド
 
-[WinGet](https://learn.microsoft.com/windows/package-manager/winget/) で Sandvisor をインストールするか、[GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest) または [Microsoft Store](https://apps.microsoft.com/detail/xp8bgk9l2r99vn) からスタンドアロンインストーラーをダウンロードしてください。
-
-```powershell
-winget install JerryLinLinLin.Sandvisor
-```
-
-更新はいつでも `winget upgrade JerryLinLinLin.Sandvisor` で実行でき、アプリ内蔵の自動アップデートにも対応しています。
+インストール手順と各機能の使い方は [ユーザーガイド（英語）](https://github.com/JerryLinLinLin/sandvisor/wiki) をご覧ください。
 
 ## CLI と AI エージェントスキル
 
@@ -201,3 +192,31 @@ Copyright © 2026 Hai Lin. Sandvisor は [Apache License 2.0](LICENSE) の下で
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=JerryLinLinLin/sandvisor&type=Date)](https://star-history.com/#JerryLinLinLin/sandvisor&Date)
+
+[^vm-windows]: VirtualBox はアプリウィンドウをデスクトップに表示できますが、色付きの枠はありません。VMware はバージョン 17.6 でこの機能を廃止しました。
+[^app-start]: [App Sandbox](https://github.com/jamesstringer90/appsandbox) にはスナップショットがありますが、休止状態はありません。毎回 Windows デスクトップ全体を起動します。
+[^vm-start]: 仮想マシンは、保存した状態から再開する場合を除き、Windows 全体を起動します。
+[^wsb-one]: Windows Sandbox で同時に実行できるサンドボックスは 1 つだけです。
+[^wsb-open]: Windows Sandbox では、自分でファイルをコピーして開くか、事前に構成ファイルを書く必要があります。
+[^vm-open]: App Sandbox などの仮想マシンでは、自分でファイルをコピーして開く必要があります。
+[^wsb-keep]: Windows Sandbox を閉じると、すべての内容が削除されます。永続モードはありません。
+[^vm-keep]: App Sandbox などの仮想マシンは既定ですべての内容を保持します。元の状態に戻すには、スナップショットなどを自分で設定します。
+[^vm-home]: Hyper-V には Windows 11 Pro 以上が必要です。VMware と VirtualBox は Home でも動作します。
+[^wsb-system]: Windows Sandbox には Microsoft Store と Windows のオプション機能がありません。インストールしたドライバーも終了時に消えます。
+[^wsb-gpu]: Windows Sandbox のグラフィックスアクセラレーションはオンとオフの切り替えのみです。
+[^sbie-gpu]: Sandboxie-Plus のプログラムはローカル PC の Windows 上で動作し、GPU を隔離なしで直接使います。
+[^vm-gpu]: 仮想マシンはアプリに仮想グラフィックスカードを提供し、3D 描画にローカル PC の GPU を利用できます。アプリに GPU を直接使わせるには手動設定が必要か、対応していません。
+[^sbie-template]: Sandboxie-Plus はサンドボックスを準備済みのスナップショットに戻せますが、ソフトウェアストアはありません。
+[^vm-template]: App Sandbox のテンプレートに含まれるのは Windows だけです。ほかの仮想マシンでは、テンプレートのアプリを自分でインストールし、更新します。いずれにもソフトウェアストアはありません。
+[^sbie-snapshot]: Sandboxie-Plus はサンドボックス内のファイルを保存できますが、実行中のプログラムは保存できません。
+[^wsb-cli]: Windows Sandbox のコマンドラインには Windows 11 24H2 以降が必要です。プログラムの出力は取得できません。
+[^sbie-cli]: Sandboxie-Plus のコマンドラインはプログラムの起動と停止に使います。AI 接続は問題調査用の機能です。
+[^vm-cli]: 仮想マシンのコマンドは製品ごとに異なります。AI エージェントがアプリを操作するには追加のツールが必要です。
+[^sbie-network]: Sandboxie-Plus はローカル PC のネットワーク上で通信を制限します。VPN アダプターへの関連付けは、一部のプログラムに回避されることがあります。
+[^vm-network]: App Sandbox などの仮想マシンでは、ネットワーク、VPN、ファイアウォールの規則を自分で設定します。
+[^sbie-monitor]: Sandboxie-Plus のトレースログは問題調査用の生のアクセス記録です。安全スコアはありません。
+[^wsb-free]: Windows Sandbox は Windows 11 Pro 以上に含まれますが、オープンソースではありません。
+[^sbie-free]: Sandboxie-Plus の商用利用には有料の証明書が必要です。一部の機能にも証明書が必要です。
+[^vm-free]: VirtualBox は無料のオープンソースです。VMware は無料ですが、オープンソースではありません。Hyper-V は Windows 11 Pro に含まれます。
+[^anyrun]: ANY.RUN の無料プランでは、すべての分析が公開され、Windows 11 は使えず、1 回の実行は最長 60 秒です。商用利用には有料プランが必要で、1 回の実行は最長 11 分または 20 分です。
+[^cape]: CAPE は Linux サーバー上に自分で構築します。分析は毎回同じスナップショットから始まり、設定した時間だけ実行されます。結果は終了後に表示されます。

@@ -23,7 +23,7 @@
   &nbsp;
   <a href="https://apps.microsoft.com/detail/xp8bgk9l2r99vn"><picture><source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/zh-cn%20light.svg"><img src="https://get.microsoft.com/images/zh-cn%20dark.svg" height="48" alt="从 Microsoft Store 下载"></picture></a>
   &nbsp;
-  <a href="#安装"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/download-winget-zh-cn-light.svg"><img src="docs/images/download-winget-zh-cn-dark.svg" height="48" alt="通过 WinGet（Windows 程序包管理器）安装"></picture></a>
+  <a href="https://github.com/JerryLinLinLin/sandvisor/wiki/%E5%AE%89%E8%A3%85%E4%B8%8E%E9%A6%96%E6%AC%A1%E8%AE%BE%E7%BD%AE#%E5%AE%89%E8%A3%85-sandvisor"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/download-winget-zh-cn-light.svg"><img src="docs/images/download-winget-zh-cn-dark.svg" height="48" alt="通过 WinGet（Windows 程序包管理器）安装"></picture></a>
 </p>
 
 </div>
@@ -64,7 +64,7 @@
         <img src="docs/images/feature-behavior-monitor-light.png" alt="Sandvisor 实时分析页面：运行中沙盒的安全评分、行为画像、评分曲线与 MITRE ATT&amp;CK 技术">
       </picture>
       <p><strong>实时威胁检测与行为监视</strong></p>
-      <p>实时追踪不可信软件在运行期间的操作。内置检测规则将行为对应到 MITRE ATT&amp;CK，并持续给出安全评分与结论。除非你接入自己的 AI 模型，全程离线完成。每条检测结果都可以在表格或关系图中查到相关的进程、文件改动、注册表修改与网络连接。按需开启深度 API 追踪后，还能查看解密后的内容和内存中的程序。沙盒关闭后可阅读分析报告、复查磁盘变更，并安全提取衍生物回本机。</p>
+      <p>实时追踪不可信软件在运行期间的操作。内置检测规则将行为对应到 MITRE ATT&amp;CK，并持续给出安全评分与结论。每条检测结果都可以在表格或关系图中查到相关的进程、文件改动、注册表修改与网络连接。按需开启深度 API 追踪后，还能查看解密后的内容和内存中的程序。沙盒关闭后可阅读分析报告、复查磁盘变更，并安全提取衍生物回本机。</p>
     </td>
   </tr>
   <tr>
@@ -89,44 +89,41 @@
 
 ## 方案对比
 
-| 功能特性 | Sandvisor | Windows Sandbox | Sandboxie-Plus | 传统虚拟机（Hyper-V / VMware） |
-| :--- | :---: | :---: | :---: | :---: |
-| 硬件级隔离与安全性 | ✅ | ✅ | ❌ | ✅ |
-| 完整 Windows 环境与内核驱动支持 | ✅ | ⚠️¹ | ❌ | ✅ |
-| 支持 Windows 11 家庭版 | ✅ | ❌ | ✅ | ⚠️² |
-| 秒级启动 | ✅ | ⚠️³ | ✅ | ❌ |
-| 用完自动清理与持久化工作区双模式 | ✅ | ⚠️⁴ | ✅ | ⚠️⁵ |
-| 右键菜单与拖放一键启动 | ✅ | ❌ | ✅ | ❌ |
-| 带隔离边框的原生桌面窗口 | ✅ | ❌ | ✅ | ⚠️⁶ |
-| 隔离 GPU 硬件加速与多显卡选择 | ✅ | ⚠️⁷ | ❌ | ⚠️⁸ |
-| 实时行为监视、威胁检测与安全评分 | ✅ | ❌ | ❌ | ❌ |
-| 关机磁盘变更核验与安全衍生物提取 | ✅ | ❌ | ⚠️⁹ | ❌ |
-| 断网 / 仅外网 / 局域网桥接 / 自定义网络 | ✅ | ⚠️¹⁰ | ⚠️¹¹ | ✅ |
-| 指定本机 VPN 网卡转发与断线阻断 | ✅ | ❌ | ⚠️¹² | ❌ |
-| 单沙盒共享目录、剪贴板与运行中实时调整 | ✅ | ⚠️¹³ | ⚠️¹⁴ | ⚠️¹⁵ |
-| 可复用软件模板与共享基础系统 | ✅ | ❌ | ❌ | ⚠️¹⁶ |
-| 模板内置软件商店与一键应用更新 | ✅ | ❌ | ❌ | ❌ |
-| 磁盘快照与休眠状态保存 | ✅ | ❌ | ❌ | ✅ |
-| 脚本化 CLI、无头执行与 AI 图形界面自动化 | ✅ | ❌ | ⚠️¹⁷ | ⚠️¹⁸ |
+### 原生窗口体验，虚拟化隔离
 
-¹ Windows Sandbox 运行精简版系统镜像，缺少 Microsoft Store 与多项系统可选组件，且关闭后所有已安装的驱动与系统改动都会清空。<br>
-² Hyper-V 仅支持 Windows 11 专业版及以上版本，VMware 等第三方虚拟机支持家庭版。<br>
-³ Windows Sandbox 每次都需要全新冷启动，通常耗时 5 至 15 秒。<br>
-⁴ Windows Sandbox 仅支持一次性运行，关闭后所有改动都会清空，无法长期保留工作区。<br>
-⁵ 传统虚拟机默认长期保留数据，想要用完即清需要每次手动创建并恢复快照。<br>
-⁶ 传统虚拟机默认在独立桌面窗口中运行，实现单应用原生窗口需要额外安装增强工具并手动配置，且不提供醒目的隔离色边框。<br>
-⁷ Windows Sandbox 仅提供单一默认显卡开关，不支持按沙盒按需切换或选择多显卡设备。<br>
-⁸ 传统虚拟机默认多采用模拟 3D 加速，调用本机独立显卡通常需要繁琐的手动配置。<br>
-⁹ Sandboxie-Plus 支持查看沙盒目录并取回部分用户文件，但不提供完整的系统级磁盘变更核验。<br>
-¹⁰ Windows Sandbox 只能整体开关网络，无法在允许上网的同时隔离本机与局域网。<br>
-¹¹ Sandboxie-Plus 在本机现有网络上按规则过滤连接，不提供独立的隔离网络环境。<br>
-¹² Sandboxie-Plus 仅在单个应用层面绑定网卡，绕过常规网络方式的程序仍可能泄露，且缺少整机级断线阻断。<br>
-¹³ Windows Sandbox 仅支持单一临时会话且剪贴板仅能整体开关（无单向隔离）；运行中调整（仅限 Windows 11 24H2 及以上）也仅覆盖基础共享目录与音视频，不支持实时调整网络、VPN 与监控策略。<br>
-¹⁴ Sandboxie-Plus 基于本机文件与访问规则控制目录和剪贴板，缺少完整的独立外设与环境隔离。<br>
-¹⁵ 传统虚拟机支持共享目录与剪贴板，但切换网络隔离、VPN 转发或外设权限通常需要重新配置甚至重启。<br>
-¹⁶ 传统虚拟机支持自建模板，但需要手动维护基础系统镜像并逐个管理更新。<br>
-¹⁷ Sandboxie-Plus 仅提供基础命令行启动参数，不包含无头虚拟机命令执行、结构化 JSON 输出或内置图形界面自动化。<br>
-¹⁸ 传统虚拟机提供基础生命周期管理命令，但无头脚本执行、双向文件传输以及图形界面或 AI 自动化需要借助第三方工具并手动配置。
+| 功能特性 | Sandvisor | Windows Sandbox | Sandboxie-Plus | App Sandbox | 虚拟机（VMware / VirtualBox / Hyper&#8209;V） |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 应用以原生窗口显示在本机桌面 | ✅ | ❌ | ✅ | ❌ | ⚠️[^vm-windows] |
+| 硬件级隔离 | ✅ | ✅ | ❌ | ✅ | ✅ |
+| 临时沙盒数秒启动 | ✅ | ✅ | ✅ | ⚠️[^app-start] | ⚠️[^vm-start] |
+| 应用多开，每份使用独立账号 | ✅ | ❌[^wsb-one] | ✅ | ✅ | ✅ |
+| 拖入或右键即可打开文件 | ✅ | ⚠️[^wsb-open] | ✅ | ⚠️[^vm-open] | ⚠️[^vm-open] |
+| 可选自动清理或保留数据 | ✅ | ⚠️[^wsb-keep] | ✅ | ⚠️[^vm-keep] | ⚠️[^vm-keep] |
+| 支持 Windows 11 家庭版 | ✅ | ❌ | ✅ | ✅ | ⚠️[^vm-home] |
+| 完整 Windows 11，支持内核驱动 | ✅ | ⚠️[^wsb-system] | ❌ | ✅ | ✅ |
+| 隔离的显卡加速，可选显卡 | ✅ | ⚠️[^wsb-gpu] | ⚠️[^sbie-gpu] | ✅ | ⚠️[^vm-gpu] |
+| 软件模板与内置软件商店 | ✅ | ❌ | ⚠️[^sbie-template] | ⚠️[^vm-template] | ⚠️[^vm-template] |
+| 快照与休眠 | ✅ | ❌ | ⚠️[^sbie-snapshot] | ⚠️[^app-start] | ✅ |
+| 命令行与 AI Agent 操作 | ✅ | ⚠️[^wsb-cli] | ⚠️[^sbie-cli] | ✅ | ⚠️[^vm-cli] |
+| 仅外网模式，保护本机局域网 | ✅ | ❌ | ⚠️[^sbie-network] | ⚠️[^vm-network] | ⚠️[^vm-network] |
+| 每个沙盒自选 VPN，断开即断网 | ✅ | ❌ | ⚠️[^sbie-network] | ⚠️[^vm-network] | ⚠️[^vm-network] |
+| 行为监视与安全评分 | ✅ | ❌ | ⚠️[^sbie-monitor] | ❌ | ❌ |
+| 免费开源，可商用 | ✅ | ⚠️[^wsb-free] | ⚠️[^sbie-free] | ✅ | ⚠️[^vm-free] |
+
+### 检查可疑文件
+
+| 功能特性 | Sandvisor | ANY.RUN（在线服务） | CAPE Sandbox（自建服务器） |
+| :--- | :---: | :---: | :---: |
+| 无需付费版，文件也不公开 | ✅ | ❌[^anyrun] | ✅ |
+| 无需付费版，也能用 Windows 11 | ✅ | ❌[^anyrun] | ✅ |
+| 运行时间不受限制 | ✅ | ❌[^anyrun] | ⚠️[^cape] |
+| 无需搭建服务器 | ✅ | ✅ | ❌[^cape] |
+| 实时威胁检测与安全评分 | ✅ | ✅ | ⚠️[^cape] |
+| 应用窗口直接显示在本机桌面 | ✅ | ❌ | ❌ |
+| 保留沙盒，下次继续使用 | ✅ | ❌[^anyrun] | ❌[^cape] |
+| 免费开源，可商用 | ✅ | ❌[^anyrun] | ✅ |
+
+对比时间为 2026 年 12 月，依据各产品的官方文档。
 
 ## 系统要求
 
@@ -138,15 +135,9 @@
 | 存储空间 | 固态硬盘，至少预留 20 GB 可用空间 |
 | Windows 11 ISO | 微软官方 Windows 11 多版本 x64 ISO（内含专业版、企业版或教育版），仅首次初始化需要。即使当前电脑为 Windows 11 家庭版，也请使用含专业版的官方多版本 ISO（家庭版镜像不包含桌面窗口串流所需组件） |
 
-## 安装
+## 用户指南
 
-使用 [WinGet](https://learn.microsoft.com/windows/package-manager/winget/) 一键安装 Sandvisor，或从 [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest) / [Microsoft Store](https://apps.microsoft.com/detail/xp8bgk9l2r99vn) 下载独立安装包：
-
-```powershell
-winget install JerryLinLinLin.Sandvisor
-```
-
-后续可通过 `winget upgrade JerryLinLinLin.Sandvisor` 升级，或使用应用内置自动更新保持最新版。
+安装步骤和各项功能的用法，请参阅 [用户指南](https://github.com/JerryLinLinLin/sandvisor/wiki#%E4%B8%AD%E6%96%87)。
 
 ## 命令行与 AI Agent Skills
 
@@ -201,3 +192,31 @@ Copyright © 2026 Hai Lin。Sandvisor 基于 [Apache License 2.0](LICENSE) 协�
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=JerryLinLinLin/sandvisor&type=Date)](https://star-history.com/#JerryLinLinLin/sandvisor&Date)
+
+[^vm-windows]: VirtualBox 可以把应用窗口显示在本机桌面，但没有彩色边框。VMware 已在 17.6 版移除这项功能。
+[^app-start]: [App Sandbox](https://github.com/jamesstringer90/appsandbox) 有快照，但没有休眠，每次都要完整启动 Windows 桌面。
+[^vm-start]: 虚拟机需要完整启动 Windows，除非恢复之前保存的状态。
+[^wsb-one]: Windows Sandbox 同一时间只能运行一个沙盒。
+[^wsb-open]: 使用 Windows Sandbox 时，需要自己复制文件并打开，或者提前写好配置文件。
+[^vm-open]: 使用 App Sandbox 和其他虚拟机时，需要自己复制文件并打开。
+[^wsb-keep]: Windows Sandbox 关闭后，所有内容都会删除，没有保留数据的模式。
+[^vm-keep]: App Sandbox 和其他虚拟机默认保留所有内容。想恢复到干净状态，需要自己设置快照或类似选项。
+[^vm-home]: Hyper-V 需要 Windows 11 专业版或更高版本。VMware 和 VirtualBox 也能在家庭版上运行。
+[^wsb-system]: Windows Sandbox 不含 Microsoft Store 和 Windows 可选功能。关闭后，已安装的驱动也会一并删除。
+[^wsb-gpu]: Windows Sandbox 的显卡加速只能开启或关闭。
+[^sbie-gpu]: Sandboxie-Plus 中的程序运行在本机 Windows 上，直接使用本机显卡，没有隔离。
+[^vm-gpu]: 虚拟机为应用提供虚拟显卡，它可以借用本机显卡处理 3D 画面。想让应用直接使用本机显卡，需要手动设置，或者无法实现。
+[^sbie-template]: Sandboxie-Plus 可以把沙盒恢复到准备好的快照，但没有软件商店。
+[^vm-template]: App Sandbox 的模板只包含 Windows。其他虚拟机需要自己在模板中安装并更新应用。它们都没有软件商店。
+[^sbie-snapshot]: Sandboxie-Plus 可以保存沙盒中的文件，但不能保存正在运行的程序。
+[^wsb-cli]: Windows Sandbox 的命令行需要 Windows 11 24H2 或更高版本，并且无法返回程序的输出内容。
+[^sbie-cli]: Sandboxie-Plus 的命令行用于启动和停止程序，AI 连接功能用于排查问题。
+[^vm-cli]: 每款虚拟机的命令各不相同。AI Agent 需要额外工具才能操作应用。
+[^sbie-network]: Sandboxie-Plus 在本机现有网络上过滤连接。部分程序可以绕过绑定 VPN 网卡的设置。
+[^vm-network]: App Sandbox 和其他虚拟机的网络、VPN 和防火墙规则都需要自己设置。
+[^sbie-monitor]: Sandboxie-Plus 的跟踪日志列出原始访问记录，用于排查问题，没有安全评分。
+[^wsb-free]: Windows Sandbox 包含在 Windows 11 专业版及更高版本中，但不开源。
+[^sbie-free]: Sandboxie-Plus 用于商业用途时，需要购买证书。部分功能也需要证书。
+[^vm-free]: VirtualBox 免费开源。VMware 免费但不开源。Hyper-V 包含在 Windows 11 专业版中。
+[^anyrun]: ANY.RUN 免费版的所有分析都会公开，不提供 Windows 11，每次最长运行 60 秒。商业用途需要付费版，付费版每次最长运行 11 或 20 分钟。
+[^cape]: CAPE 需要自己在 Linux 服务器上搭建。每次分析都从同一个快照开始，按设定的时间运行，结束后才显示结果。
