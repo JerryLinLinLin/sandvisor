@@ -149,7 +149,8 @@ internal sealed partial class TrayDaemonHost
                 running: runningList,
                 standby: statusResp.StandbyStatus,
                 hostEnvironmentReady: statusResp.IsHostEnvironmentReady,
-                hostGpus: statusResp.HostGpus);
+                hostGpus: statusResp.HostGpus,
+                softwareJob: statusResp.TemplateSoftwareJob);
 
             if (!statusResp.IsHostEnvironmentReady
                 || !GuestEnvironmentCompatibility.HasAnyCompatibleSealedTemplate(state))
@@ -549,7 +550,8 @@ internal sealed partial class TrayDaemonHost
                 running: statusResp.RunningSandboxes,
                 standby: statusResp.StandbyStatus,
                 hostEnvironmentReady: statusResp.IsHostEnvironmentReady,
-                hostGpus: statusResp.HostGpus);
+                hostGpus: statusResp.HostGpus,
+                softwareJob: statusResp.TemplateSoftwareJob);
 
             // If host virtualization is not ready, onboarding is incomplete, or no compatible sealed template exists,
             // open UI for guidance instead of starting a doomed background launch toast.
@@ -879,7 +881,8 @@ internal sealed partial class TrayDaemonHost
                     running: response.RunningSandboxes,
                     standby: response.StandbyStatus,
                     hostEnvironmentReady: response.IsHostEnvironmentReady,
-                    hostGpus: response.HostGpus);
+                    hostGpus: response.HostGpus,
+                    softwareJob: response.TemplateSoftwareJob);
 
                 IReadOnlyList<RunningSandboxInfo> running = response.RunningSandboxes ?? [];
                 Volatile.Write(ref _lastKnownRunningCount, running.Count);
@@ -974,7 +977,8 @@ internal sealed partial class TrayDaemonHost
                 running: response.RunningSandboxes,
                 standby: response.StandbyStatus,
                 hostEnvironmentReady: response.IsHostEnvironmentReady,
-                hostGpus: response.HostGpus);
+                hostGpus: response.HostGpus,
+                softwareJob: response.TemplateSoftwareJob);
 
             ObserveBackgroundSoftwareJob(response.TemplateSoftwareJob);
             UpdateBackgroundWatchdogSchedule();

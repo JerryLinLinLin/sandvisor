@@ -713,15 +713,6 @@ internal sealed partial class SandboxStorageCoordinator
                     ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
-            if (_runtime.IsTemplateInMaintenance(sourceTemplate.Id))
-            {
-                return new IpcResponse(
-                    requestId,
-                    Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", sourceTemplate.Name),
-                    ErrorCode: IpcErrorCodes.PreconditionFailed);
-            }
-
             if (_hasActiveSoftwareJob?.Invoke(sourceTemplate.Id) == true)
             {
                 return new IpcResponse(
@@ -729,6 +720,15 @@ internal sealed partial class SandboxStorageCoordinator
                     Success: false,
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", sourceTemplate.Name),
                     ErrorCode: IpcErrorCodes.Conflict);
+            }
+
+            if (_runtime.IsTemplateInMaintenance(sourceTemplate.Id))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", sourceTemplate.Name),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
             if (!sourceTemplate.IsSealedReadOnly)
@@ -1518,15 +1518,11 @@ internal sealed partial class SandboxStorageCoordinator
                     SoftwareTemplateRecord? template = ServiceRequestHelpers.ResolveTemplate(state, incomingProfile.TemplateId, caller.Sid);
                     if (template is null)
                     {
-                        bool hasExplicitTemplate = !string.IsNullOrWhiteSpace(incomingProfile.TemplateId);
-                        string errorMessage = hasExplicitTemplate
-                            ? SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", incomingProfile.TemplateId!)
-                            : SandvisorLocalizer.Get("ServiceErr.NoCompatibleTemplate");
-                        return new IpcResponse(
+                        return ServiceRequestHelpers.TemplateNotResolvedResponse(
                             requestId,
-                            Success: false,
-                            ErrorMessage: errorMessage,
-                            ErrorCode: hasExplicitTemplate ? IpcErrorCodes.NotFound : IpcErrorCodes.PreconditionFailed);
+                            state,
+                            incomingProfile.TemplateId,
+                            _hasActiveSoftwareJob);
                     }
 
                     if (!string.Equals(template.Id, lockedTemplateId, StringComparison.OrdinalIgnoreCase))
@@ -1555,15 +1551,6 @@ internal sealed partial class SandboxStorageCoordinator
                             ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
-                    if ((existing is null || templateChanged) && _runtime.IsTemplateInMaintenance(template.Id))
-                    {
-                        return new IpcResponse(
-                            requestId,
-                            Success: false,
-                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name),
-                            ErrorCode: IpcErrorCodes.PreconditionFailed);
-                    }
-
                     if ((existing is null || templateChanged) && _hasActiveSoftwareJob?.Invoke(template.Id) == true)
                     {
                         return new IpcResponse(
@@ -1571,6 +1558,15 @@ internal sealed partial class SandboxStorageCoordinator
                             Success: false,
                             ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", template.Name),
                             ErrorCode: IpcErrorCodes.Conflict);
+                    }
+
+                    if ((existing is null || templateChanged) && _runtime.IsTemplateInMaintenance(template.Id))
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name),
+                            ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
                     if ((existing is null || templateChanged) && !template.IsSealedReadOnly)

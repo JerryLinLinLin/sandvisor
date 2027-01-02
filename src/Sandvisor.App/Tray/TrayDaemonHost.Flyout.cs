@@ -200,7 +200,8 @@ internal sealed partial class TrayDaemonHost
             running: response.RunningSandboxes,
             standby: response.StandbyStatus,
             hostEnvironmentReady: response.IsHostEnvironmentReady,
-            hostGpus: response.HostGpus);
+            hostGpus: response.HostGpus,
+            softwareJob: response.TemplateSoftwareJob);
 
         int runningCount = response.RunningSandboxes?.Count ?? 0;
         Volatile.Write(ref _lastKnownRunningCount, runningCount);
@@ -223,7 +224,8 @@ internal sealed partial class TrayDaemonHost
         IReadOnlyList<RunningSandboxInfo>? running,
         WarmStandbyStatus? standby,
         bool hostEnvironmentReady = true,
-        IReadOnlyList<HostGpuDeviceInfo>? hostGpus = null)
+        IReadOnlyList<HostGpuDeviceInfo>? hostGpus = null,
+        TemplateSoftwareJobState? softwareJob = null)
     {
         bool shouldSyncProxyMirror = false;
         lock (_flyoutStateLock)
@@ -241,6 +243,7 @@ internal sealed partial class TrayDaemonHost
 
                 _lastKnownRunningSandboxes = running ?? [];
                 _lastKnownStandbyStatus = standby;
+                _lastKnownSoftwareJobRunning = softwareJob is { IsRunning: true };
                 if (hostGpus is not null)
                 {
                     _lastKnownHostGpus = hostGpus;
@@ -250,6 +253,7 @@ internal sealed partial class TrayDaemonHost
             {
                 _lastKnownRunningSandboxes = [];
                 _lastKnownStandbyStatus = null;
+                _lastKnownSoftwareJobRunning = false;
             }
         }
 
@@ -363,6 +367,7 @@ internal sealed partial class TrayDaemonHost
         SandvisorStateDocument? state;
         IReadOnlyList<RunningSandboxInfo> running;
         WarmStandbyStatus? standby;
+        bool softwareJobRunning;
 
         lock (_flyoutStateLock)
         {
@@ -372,6 +377,7 @@ internal sealed partial class TrayDaemonHost
             state = _lastKnownState;
             running = _lastKnownRunningSandboxes;
             standby = _lastKnownStandbyStatus;
+            softwareJobRunning = _lastKnownSoftwareJobRunning;
         }
 
         Dictionary<string, int> trackedWindowCounts = _railController.GetTrackedWindowCountsSnapshot();
@@ -428,7 +434,11 @@ internal sealed partial class TrayDaemonHost
             IsLaunchingNewSandbox: Volatile.Read(ref _trayQuickLaunchInFlight) != 0,
             ReadyUpdateVersion: readyUpdateVersion,
             RunningSandboxes: items,
-            IsHostEnvironmentReady: hostEnvironmentReady);
+            IsHostEnvironmentReady: hostEnvironmentReady,
+            IsOnlyTemplateUpdating: !canQuickLaunchNew && softwareJobRunning,
+            IsOnlyTemplateNotFinalized: !canQuickLaunchNew
+                && !softwareJobRunning
+                && GuestEnvironmentCompatibility.HasAnyCompatibleTemplate(state));
     }
 
     private void OnFlyoutSandboxActionRequested(string sandboxId, TraySandboxActionKind action)
@@ -756,7 +766,8 @@ internal sealed partial class TrayDaemonHost
                 running: statusResp.RunningSandboxes,
                 standby: statusResp.StandbyStatus,
                 hostEnvironmentReady: statusResp.IsHostEnvironmentReady,
-                hostGpus: statusResp.HostGpus);
+                hostGpus: statusResp.HostGpus,
+                softwareJob: statusResp.TemplateSoftwareJob);
 
             if (!statusResp.IsHostEnvironmentReady
                 || (state.BaseImages.Count == 0 && !state.Settings.OnboardingCompleted)

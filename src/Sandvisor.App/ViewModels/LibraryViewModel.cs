@@ -224,6 +224,8 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     public bool HasActiveSoftwareJob => _activeSoftwareJob is { IsRunning: true };
 
+    public bool IsActiveSoftwareJobUpdateOnly => _activeSoftwareJob is { IsRunning: true, IsUpdateOnly: true };
+
     public bool HasActiveSoftwareJobForTemplate(string? templateId) =>
         _activeSoftwareJob is { IsRunning: true }
         && !string.IsNullOrWhiteSpace(templateId)

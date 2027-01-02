@@ -1610,6 +1610,38 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
             Assert.Contains(noTemplateZones, static z => z.Kind == "FooterQuickLaunch" && !z.Enabled && !string.IsNullOrWhiteSpace(z.Tooltip));
 
             _ = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                idleSnapshot with { CanQuickLaunchNew = false, IsOnlyTemplateUpdating = true },
+                isDarkMode: false,
+                dpi: 96,
+                simulatedHoverRowIndex: -1,
+                simulatedHoverActionOffset: -1,
+                out _,
+                out _,
+                out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> updatingTemplateZones);
+            string expectedUpdatingTip = global::Sandvisor.App.Localization.AppStrings.Get("Sandboxes.NewSandboxTemplateUpdatingTooltip");
+            Assert.Contains(
+                updatingTemplateZones,
+                z => z.Kind == "FooterQuickLaunch"
+                    && !z.Enabled
+                    && string.Equals(z.Tooltip, expectedUpdatingTip, StringComparison.Ordinal));
+
+            _ = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                idleSnapshot with { CanQuickLaunchNew = false, IsOnlyTemplateNotFinalized = true },
+                isDarkMode: false,
+                dpi: 96,
+                simulatedHoverRowIndex: -1,
+                simulatedHoverActionOffset: -1,
+                out _,
+                out _,
+                out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> notFinalizedZones);
+            string expectedNotFinalizedTip = global::Sandvisor.App.Localization.AppStrings.Get("Home.TemplateNotLockedOverlayTitle");
+            Assert.Contains(
+                notFinalizedZones,
+                z => z.Kind == "FooterQuickLaunch"
+                    && !z.Enabled
+                    && string.Equals(z.Tooltip, expectedNotFinalizedTip, StringComparison.Ordinal));
+
+            _ = Win32TrayStatusFlyout.RenderSnapshotToBgra(
                 idleSnapshot with
                 {
                     QuickLaunchStatus = TrayQuickLaunchStatus.StandingBy,

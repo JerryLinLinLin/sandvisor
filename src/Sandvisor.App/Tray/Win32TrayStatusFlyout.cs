@@ -1018,7 +1018,11 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                 : !_snapshot.IsHostEnvironmentReady
                     ? AppStrings.Get("Home.EnvBlockedTooltip")
                     : !_snapshot.CanQuickLaunchNew
-                        ? AppStrings.Get("Sandboxes.NewSandboxNoCompatibleTemplateTooltip")
+                        ? AppStrings.Get(_snapshot.IsOnlyTemplateUpdating
+                            ? "Sandboxes.NewSandboxTemplateUpdatingTooltip"
+                            : _snapshot.IsOnlyTemplateNotFinalized
+                                ? "Home.TemplateNotLockedOverlayTitle"
+                                : "Sandboxes.NewSandboxNoCompatibleTemplateTooltip")
                         : AppStrings.Get("Tray.QuickLaunchTooltip");
 
         hitZones.Add(new HitZone(

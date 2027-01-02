@@ -72,6 +72,40 @@ internal static class ServiceRequestHelpers
         return compatibleSealed[0];
     }
 
+    /// <summary>
+    /// Explains why <see cref="ResolveTemplate"/> found nothing. A running software job unlocks its template, so it is
+    /// named as the reason instead of reporting that no template exists.
+    /// </summary>
+    public static IpcResponse TemplateNotResolvedResponse(
+        string requestId,
+        SandvisorStateDocument state,
+        string? requestedTemplateId,
+        Func<string, bool>? hasActiveSoftwareJob)
+    {
+        if (!string.IsNullOrWhiteSpace(requestedTemplateId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", requestedTemplateId),
+                ErrorCode: IpcErrorCodes.NotFound);
+        }
+
+        SoftwareTemplateRecord? updating = state.Templates.FirstOrDefault(
+            template => hasActiveSoftwareJob?.Invoke(template.Id) == true);
+        return updating is not null
+            ? new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", updating.Name),
+                ErrorCode: IpcErrorCodes.Conflict)
+            : new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.NoCompatibleTemplate"),
+                ErrorCode: IpcErrorCodes.PreconditionFailed);
+    }
+
     public static SandboxProfile? FindSandbox(SandvisorStateDocument state, string sandboxId)
     {
         for (int i = 0; i < state.Sandboxes.Count; i++)

@@ -756,18 +756,12 @@ public sealed partial class MainViewModel
             return;
         }
 
-        TemplateOptionItem? restored = TemplateOptions.Count > 0 ? TemplateOptions[0] : null;
-        if (currentTemplateId is not null)
-        {
-            for (int i = 0; i < TemplateOptions.Count; i++)
-            {
-                if (string.Equals(TemplateOptions[i].TemplateId, currentTemplateId, StringComparison.OrdinalIgnoreCase))
-                {
-                    restored = TemplateOptions[i];
-                    break;
-                }
-            }
-        }
+        // The saved default goes first: it drops out of the list while software installs into it, and must be selected
+        // again when it returns. A choice made on Home is saved as the default, so it is not lost here.
+        string? savedTemplateId = Settings.HasPendingSave ? null : state.Settings.DefaultTemplateId;
+        TemplateOptionItem? restored =
+            TemplateOptions.FirstOrDefault(option => string.Equals(option.TemplateId, savedTemplateId, StringComparison.OrdinalIgnoreCase))
+            ?? FindHomeTemplateOption(currentTemplateId);
 
         if (!ReferenceEquals(SelectedTemplateOption, restored))
         {

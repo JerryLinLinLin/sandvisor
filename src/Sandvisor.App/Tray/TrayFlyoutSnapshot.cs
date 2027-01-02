@@ -83,7 +83,9 @@ internal sealed record TrayFlyoutSnapshot(
     bool IsLaunchingNewSandbox,
     string? ReadyUpdateVersion,
     IReadOnlyList<TrayFlyoutSandboxItem> RunningSandboxes,
-    bool IsHostEnvironmentReady = true)
+    bool IsHostEnvironmentReady = true,
+    bool IsOnlyTemplateUpdating = false,
+    bool IsOnlyTemplateNotFinalized = false)
 {
     public static TrayFlyoutSnapshot CreateInitial(string? readyUpdateVersion = null) =>
         new(
