@@ -475,7 +475,8 @@ public sealed record SandvisorGlobalSettings(
     bool KeepSandboxWindowsInBackground = false,
     HostProxyMode HostProxyMode = HostProxyMode.System,
     string? HostCustomProxyUrl = null,
-    bool AllowPrivateLanHostProxy = false);
+    bool AllowPrivateLanHostProxy = false,
+    string TemplateGuestUsername = SandvisorConstants.DefaultGuestUsername);
 
 public sealed record UserSettingsOverride(
     string? DefaultTemplateId = null,

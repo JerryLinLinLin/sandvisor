@@ -52,6 +52,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         bool UpdateCustomProxyUrl);
 
     private SandvisorGlobalSettings _loadedSettings = new(SandvisorConstants.DefaultDataRoot);
+    private string _committedTemplateGuestUsername = SandvisorConstants.DefaultGuestUsername;
     private PendingHostProxyCommit? _pendingProxyCommit;
     private string _homeTargetMode = "new";
     private string? _homeSelectedSandboxId;
@@ -506,6 +507,19 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     public partial ClipboardOptionItem? SelectedTemplateClipboard { get; set; }
 
+    /// <summary>Username text as typed. It is saved only when the user applies it.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsTemplateGuestUsernameDirty))]
+    public partial string TemplateGuestUsername { get; set; } = SandvisorConstants.DefaultGuestUsername;
+
+    [ObservableProperty]
+    public partial bool HasTemplateGuestUsernameError { get; set; }
+
+    public bool IsTemplateGuestUsernameDirty => !string.Equals(
+        TemplateGuestUsername?.Trim(),
+        _loadedSettings.TemplateGuestUsername,
+        StringComparison.Ordinal);
+
     [ObservableProperty]
     public partial bool TemplateTrimBackgroundServices { get; set; }
 
@@ -661,10 +675,14 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             }
 
             bool preserveProxyDraft = IsCustomProxyDirty;
+            bool preserveUsernameDraft = IsTemplateGuestUsernameDirty;
             _loadedSettings = settings;
             _hasSyncedSettings = true;
             _syncHostProxyMirror(new HostProxySettingsSnapshot(settings.HostProxyMode, settings.HostCustomProxyUrl));
-            ApplyLoadedSettingsToProperties(settings, preserveProxyDraft: preserveProxyDraft);
+            ApplyLoadedSettingsToProperties(
+                settings,
+                preserveProxyDraft: preserveProxyDraft,
+                preserveUsernameDraft: preserveUsernameDraft);
         }
         finally
         {
@@ -1430,6 +1448,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         TriggerAutoSave(debounce: false);
     }
 
+    partial void OnTemplateGuestUsernameChanged(string value)
+    {
+        HasTemplateGuestUsernameError = false;
+    }
+
     partial void OnTemplateTrimBackgroundServicesChanged(bool value)
     {
         if (_suppressAutoSave)
@@ -1747,6 +1770,26 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         HostProxyErrorMessage = string.Empty;
         HostCustomProxyUrl = normalized;
         CommitHostProxySetting(new PendingHostProxyCommit(HostProxyMode.Custom, normalized, UpdateCustomProxyUrl: true));
+    }
+
+    [RelayCommand]
+    private void SaveTemplateGuestUsername()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (!GuestUsernamePolicy.TryNormalize(TemplateGuestUsername, out string username))
+        {
+            HasTemplateGuestUsernameError = true;
+            return;
+        }
+
+        TemplateGuestUsername = username;
+        _committedTemplateGuestUsername = username;
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.TemplateGuestUsername));
+        TriggerAutoSave(debounce: false);
     }
 
     private void CommitHostProxySetting(PendingHostProxyCommit commit)
@@ -2090,6 +2133,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
             OnPropertyChanged(nameof(IsCustomProxyDirty));
             OnPropertyChanged(nameof(CanSaveCustomHostProxy));
+            OnPropertyChanged(nameof(IsTemplateGuestUsernameDirty));
         });
         SettingsPersisted?.Invoke(effectiveSettings);
 
@@ -2139,7 +2183,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private void ApplyLoadedSettingsToProperties(
         SandvisorGlobalSettings settings,
         bool notifyPreferenceListeners = true,
-        bool preserveProxyDraft = false)
+        bool preserveProxyDraft = false,
+        bool preserveUsernameDraft = false)
     {
         ClearUserEditedAdminFields();
 
@@ -2177,6 +2222,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         TemplateCustomNetworkProfile = settings.TemplateCustomNetworkProfile;
         TemplateNetworkMode = settings.TemplateNetworkMode;
         SelectedTemplateClipboard = FindClipboardOption(settings.TemplateClipboardMode);
+        if (!preserveUsernameDraft)
+        {
+            TemplateGuestUsername = settings.TemplateGuestUsername;
+            HasTemplateGuestUsernameError = false;
+        }
+
+        OnPropertyChanged(nameof(IsTemplateGuestUsernameDirty));
         TemplateTrimBackgroundServices = settings.TemplateTrimBackgroundServices;
         TemplateDisableSmartAppControl = settings.TemplateDisableSmartAppControl;
 
@@ -2326,6 +2378,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             TemplateClipboardMode = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateClipboardMode))
                 ? (SelectedTemplateClipboard?.Value ?? ClipboardMode.Bidirectional)
                 : _loadedSettings.TemplateClipboardMode,
+            TemplateGuestUsername = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateGuestUsername))
+                ? _committedTemplateGuestUsername
+                : _loadedSettings.TemplateGuestUsername,
             TemplateTrimBackgroundServices = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateTrimBackgroundServices))
                 ? TemplateTrimBackgroundServices
                 : _loadedSettings.TemplateTrimBackgroundServices,
@@ -2392,6 +2447,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             && left.TemplateNetworkMode == right.TemplateNetworkMode
             && SandboxesViewModel.AreNetworksEquivalent(left.TemplateCustomNetworkProfile, right.TemplateCustomNetworkProfile)
             && left.TemplateClipboardMode == right.TemplateClipboardMode
+            && string.Equals(left.TemplateGuestUsername, right.TemplateGuestUsername, StringComparison.Ordinal)
             && left.TemplateTrimBackgroundServices == right.TemplateTrimBackgroundServices
             && left.TemplateDisableSmartAppControl == right.TemplateDisableSmartAppControl
             && left.DefaultDisableWindowsSecurity == right.DefaultDisableWindowsSecurity

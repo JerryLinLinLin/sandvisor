@@ -882,6 +882,25 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.DoesNotContain("a\\\"b", escapedQuoteJson, StringComparison.Ordinal);
         Assert.DoesNotContain("c\\\"d", escapedQuoteJson, StringComparison.Ordinal);
 
+        // The chosen sandbox account name gets the same token in settings, guest log lines, and JSON-escaped errors.
+        string guestAccountToken = Regex.Match(redactor.RedactText("UserName=Casey.dev-01"), "<USER-[^>]+>").Value;
+        Assert.NotEmpty(guestAccountToken);
+        foreach (string guestAccountLine in new[]
+        {
+            "{\"templateGuestUsername\": \"Casey.dev-01\"}",
+            "{\"guestUsername\": \"Casey.dev-01\"}",
+            "Initialized local user profile for 'Casey.dev-01' at 'D:\\x'.",
+            "Failed to resolve local user SID for 'Casey.dev-01' (Win32 error 1332).",
+            "CreateProfile failed for user 'Casey.dev-01' (HRESULT=0x80070005).",
+            "Guest account 'Casey.dev-01' does not have an elevated administrator token available for --elevated.",
+            "{\"error\":\"Failed to sign in as sandbox user \\u0027Casey.dev-01\\u0027 (Win32 error 1326).\"}",
+        })
+        {
+            string redactedLine = redactor.RedactText(guestAccountLine);
+            Assert.DoesNotContain("Casey", redactedLine, StringComparison.Ordinal);
+            Assert.Contains(guestAccountToken, redactedLine, StringComparison.Ordinal);
+        }
+
         // Verify \uXXXX-escaped non-ASCII usernames/hosts in single-serialized JSON, real double-serialized
         // System.Text.Json nested strings, and unquoted JSON-embedded key=value pairs all redact cleanly,
         // keep valid JSON, and produce the exact same HMAC tokens as plain UTF-8 logs.

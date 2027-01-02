@@ -47,7 +47,7 @@ internal static class Program
         {
             GuestBackgroundHardening.RunOneShotTemplateBaselineBestEffort(
                 options.ServiceName,
-                SandvisorConstants.DefaultGuestUsername);
+                options.GuestUsername);
             return 0;
         }
 
@@ -236,15 +236,16 @@ internal static class Program
                 serviceName: options.ServiceName,
                 rdpTargetPort: options.RdpTargetPort,
                 apiHookManager: apiHookManager,
-                ownsApiHookManager: false);
+                ownsApiHookManager: false,
+                guestUsername: options.GuestUsername);
     }
 
     private static void PrintUsage()
     {
         Console.WriteLine("Host Session Service");
         Console.WriteLine("Usage:");
-        Console.WriteLine("  --service [--service-name <name>] [--pipe <name>] [--etw-session <name>] [--vpn-exe <path>] [--vpn-adapter <name>]");
-        Console.WriteLine("  --init-policy --service-name <name>");
+        Console.WriteLine("  --service [--service-name <name>] [--pipe <name>] [--etw-session <name>] [--vpn-exe <path>] [--vpn-adapter <name>] [--user-name <name>]");
+        Console.WriteLine("  --init-policy --service-name <name> [--user-name <name>]");
         Console.WriteLine("  --console [--control-port <port>] [--rdp-listen-port <port>] [--rdp-target-port <port>]");
         Console.WriteLine("  --rail-exec [--workdir <dir>] [--file <path> | --exe <path>] [--args <args>] [--pipe <name>] [--grace-seconds <n>]");
     }
@@ -265,7 +266,8 @@ internal sealed record GuestAgentOptions(
     bool InitPolicy = false,
     GuiHelperOptions? GuiHelper = null,
     GuiLaunchOptions? GuiLaunch = null,
-    GuiUacWorkerOptions? GuiUacWorker = null)
+    GuiUacWorkerOptions? GuiUacWorker = null,
+    string GuestUsername = SandvisorConstants.DefaultGuestUsername)
 {
     public static GuestAgentOptions Parse(string[] args)
     {
@@ -287,6 +289,7 @@ internal sealed record GuestAgentOptions(
         string? etwSessionName = null;
         string? vpnTunnelExecutablePath = null;
         string? vpnAdapterName = null;
+        string? guestUsername = null;
         string? railExe = null;
         string? railFile = null;
         string? railWorkDir = null;
@@ -364,6 +367,12 @@ internal sealed record GuestAgentOptions(
             if (TryConsumeOptionValue(args, ref i, "--vpn-adapter", out string? vpnAdapterValue))
             {
                 vpnAdapterName = vpnAdapterValue;
+                continue;
+            }
+
+            if (TryConsumeOptionValue(args, ref i, "--user-name", out string? userNameValue))
+            {
+                guestUsername = userNameValue;
                 continue;
             }
 
@@ -470,7 +479,12 @@ internal sealed record GuestAgentOptions(
             InitPolicy: initPolicyMode,
             GuiHelper: guiHelper,
             GuiLaunch: guiLaunch,
-            GuiUacWorker: guiUacWorker);
+            GuiUacWorker: guiUacWorker,
+            // Services registered by templates created before the username became configurable have no
+            // --user-name argument, and those templates always use the built-in default account.
+            GuestUsername: string.IsNullOrWhiteSpace(guestUsername)
+                ? SandvisorConstants.DefaultGuestUsername
+                : guestUsername.Trim());
     }
 
     private static bool TryConsumeOptionValue(

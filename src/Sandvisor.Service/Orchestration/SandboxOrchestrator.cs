@@ -1918,6 +1918,10 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             || current.TemplateClipboardMode != incoming.TemplateClipboardMode
             || current.TemplateTrimBackgroundServices != incoming.TemplateTrimBackgroundServices
             || current.TemplateDisableSmartAppControl != incoming.TemplateDisableSmartAppControl
+            || !string.Equals(
+                current.TemplateGuestUsername,
+                incoming.TemplateGuestUsername,
+                StringComparison.Ordinal)
             || !SandboxRuntimeCoordinator.AreNetworkConfigsEqual(
                 current.TemplateCustomNetworkProfile,
                 incoming.TemplateCustomNetworkProfile);
