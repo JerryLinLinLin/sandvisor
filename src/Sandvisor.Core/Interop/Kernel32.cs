@@ -89,6 +89,7 @@ internal static partial class Kernel32
     internal const uint FileFlagOverlapped = 0x40000000u;
     internal const uint FileTypeDisk = 0x0001u;
     internal const uint VolumeNameDos = 0x00000000u;
+    internal const int ComputerNameDnsFullyQualified = 3;
     internal const int FileRenameInfoClass = 3;
     internal const int FileDispositionInfoClass = 4;
     internal const int FileAttributeTagInfoClass = 9;
@@ -167,6 +168,14 @@ internal static partial class Kernel32
         uint dwFlags,
         char* lpExeName,
         ref uint lpdwSize);
+
+    [LibraryImport(Kernel32Dll, EntryPoint = "GetComputerNameExW", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static unsafe partial bool GetComputerNameExW(
+        int nameType,
+        char* lpBuffer,
+        ref uint nSize);
 
     [LibraryImport(Kernel32Dll, EntryPoint = "CreateFileW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
