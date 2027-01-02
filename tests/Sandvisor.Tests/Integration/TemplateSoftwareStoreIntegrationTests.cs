@@ -897,6 +897,26 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
         Assert.False(maintBlocked.Success);
         Assert.Equal(IpcErrorCodes.Conflict, maintBlocked.ErrorCode);
 
+        // A launch without a template names the install that keeps the only template unlocked.
+        await configStore.UpdateTemplateAsync(template.Id, static latest => latest with { IsSealedReadOnly = false }, ct);
+        IpcResponse launchBlocked = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                "req-launch-mid",
+                IpcCommandNames.LaunchSandbox,
+                Launch: new LaunchSandboxRequest(
+                    TargetPath: null,
+                    Arguments: null,
+                    LifecycleMode: LifecycleMode.Ephemeral,
+                    SandboxId: null,
+                    TemplateId: null,
+                    NetworkOverride: null,
+                    ForceHostInstalledRun: false)),
+            adminCaller,
+            ct);
+        Assert.False(launchBlocked.Success);
+        Assert.Equal(IpcErrorCodes.Conflict, launchBlocked.ErrorCode);
+        await configStore.UpdateTemplateAsync(template.Id, static latest => latest with { IsSealedReadOnly = true }, ct);
+
         // 2a-ii. Atomic batch validation on ModifyTemplateSoftwareJob(Append): invalid second ID must NOT partially append first ID.
         IpcResponse badBatchAppend = await orchestrator.HandleRequestAsync(
             new IpcRequest(

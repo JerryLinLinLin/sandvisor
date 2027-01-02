@@ -832,6 +832,7 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SandboxesOutdatedDetailBanner => GetApp("Sandboxes.OutdatedDetailBanner");
     public string SandboxesOutdatedActionBlockedTooltip => GetApp("Sandboxes.OutdatedActionBlockedTooltip");
     public string SandboxesNewSandboxNoCompatibleTemplateTooltip => GetApp("Sandboxes.NewSandboxNoCompatibleTemplateTooltip");
+    public string SandboxesNewSandboxTemplateUpdatingTooltip => GetApp("Sandboxes.NewSandboxTemplateUpdatingTooltip");
 
     public string NotifyStartingTitle => GetApp("Notify.StartingTitle");
     public string NotifyStartedTitle => GetApp("Notify.StartedTitle");
@@ -841,6 +842,10 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string HomeNoTemplateOverlayTitle => GetApp("Home.NoTemplateOverlayTitle");
     public string HomeNoTemplateOverlayDesc => GetApp("Home.NoTemplateOverlayDesc");
     public string HomeNoTemplateOverlayAction => GetApp("Home.NoTemplateOverlayAction");
+    public string HomeSoftwareJobOverlayDesc => GetApp("Home.SoftwareJobOverlayDesc");
+    public string HomeSoftwareJobOverlayAction => GetApp("Home.SoftwareJobOverlayAction");
+    public string HomeTemplateNotLockedOverlayTitle => GetApp("Home.TemplateNotLockedOverlayTitle");
+    public string HomeTemplateNotLockedOverlayDesc => GetApp("Home.TemplateNotLockedOverlayDesc");
     public string HomeBuildingBaseImageOverlayTitle => GetApp("Home.BuildingBaseImageOverlayTitle");
     public string HomeBuildingBaseImageOverlayDesc => GetApp("Home.BuildingBaseImageOverlayDesc");
     public string HomeBuildingBaseImageOverlayAction => GetApp("Home.BuildingBaseImageOverlayAction");

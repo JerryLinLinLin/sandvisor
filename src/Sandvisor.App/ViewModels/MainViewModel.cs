@@ -912,6 +912,69 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public bool HasAnyCompatibleSealedTemplate =>
         GuestEnvironmentCompatibility.HasAnyCompatibleSealedTemplate(_lastState);
 
+    private enum TemplateLockReason
+    {
+        None,
+        InstallingApps,
+        InstallingSoftware,
+        UpdatingSoftware,
+        Finalizing,
+        Editing,
+        NotFinalized,
+    }
+
+    /// <summary>
+    /// Gets why the user has a template but none is ready to use. A software job or an edit unlocks its template until
+    /// it is finalized again, so with a single template this must not read as "no template".
+    /// </summary>
+    private TemplateLockReason UnavailableTemplateReason
+    {
+        get
+        {
+            if (_lastState is null
+                || HasAnyCompatibleSealedTemplate
+                || !GuestEnvironmentCompatibility.HasAnyCompatibleTemplate(_lastState)
+                || Library.IsTemplateBuilding)
+            {
+                return TemplateLockReason.None;
+            }
+
+            if (Apps.IsBackgroundAppInstallActive)
+            {
+                return TemplateLockReason.InstallingApps;
+            }
+
+            if (Library.HasActiveSoftwareJob)
+            {
+                return Library.IsActiveSoftwareJobUpdateOnly
+                    ? TemplateLockReason.UpdatingSoftware
+                    : TemplateLockReason.InstallingSoftware;
+            }
+
+            TemplateLockReason reason = TemplateLockReason.NotFinalized;
+            for (int i = 0; i < _lastState.Templates.Count; i++)
+            {
+                switch (Library.GetEditorState(_lastState.Templates[i].Id))
+                {
+                    case TemplateEditorState.Locking:
+                        return TemplateLockReason.Finalizing;
+                    case TemplateEditorState.Opening:
+                    case TemplateEditorState.DesktopOpen:
+                    case TemplateEditorState.DesktopClosed:
+                        reason = TemplateLockReason.Editing;
+                        break;
+                }
+            }
+
+            return reason;
+        }
+    }
+
+    private bool IsOnlyTemplateUpdating => UnavailableTemplateReason
+        is TemplateLockReason.InstallingApps
+        or TemplateLockReason.InstallingSoftware
+        or TemplateLockReason.UpdatingSoftware;
+
     public bool IsHomeComposerLockedOutdated => HasAllBaseImagesOutdated || HasAllTemplatesOutdated;
 
     public bool IsHomeComposerLocked => IsHostEnvironmentDegraded
@@ -947,7 +1010,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             && _lastState is not null
             && !HasAllBaseImagesOutdated
             && ((!HasBaseImageInstalled && Library.IsBuilding)
-                || (HasBaseImageInstalled && !HasAnyCompatibleSealedTemplate && Library.IsTemplateBuilding)));
+                || (HasBaseImageInstalled && !HasAnyCompatibleSealedTemplate && Library.IsTemplateBuilding)
+                || IsOnlyTemplateUpdating
+                || UnavailableTemplateReason == TemplateLockReason.Finalizing));
 
     public bool ShowHomeOverlayNoTemplateIcon =>
         !IsHostEnvironmentDegraded
@@ -956,7 +1021,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         && !HasAllBaseImagesOutdated
         && !HasAllTemplatesOutdated
         && !HasAnyCompatibleSealedTemplate
-        && !Library.IsTemplateBuilding;
+        && !Library.IsTemplateBuilding
+        && !IsOnlyTemplateUpdating
+        && UnavailableTemplateReason != TemplateLockReason.Finalizing;
 
     public string HomeOutdatedOverlayTitle => IsHostEnvironmentDegraded
         ? (IsHostRemediationInProgress
@@ -976,7 +1043,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                         ? Loc.Instance.HomeBuildingTemplateOverlayTitle
                         : HasAllTemplatesOutdated
                             ? Loc.Instance.HomeOutdatedTemplatesOverlayTitle
-                            : Loc.Instance.HomeNoTemplateOverlayTitle;
+                            : UnavailableTemplateReason switch
+                            {
+                                TemplateLockReason.InstallingApps => Loc.Instance.AppsWizardProgressTitle,
+                                TemplateLockReason.InstallingSoftware => Loc.Instance.SidebarBusyInstallingSoftware,
+                                TemplateLockReason.UpdatingSoftware => Loc.Instance.SidebarBusyUpdatingSoftware,
+                                TemplateLockReason.Finalizing => Loc.Instance.SidebarBusyFinalizingTemplate,
+                                TemplateLockReason.Editing => Loc.Instance.SidebarBusyEditingTemplate,
+                                TemplateLockReason.NotFinalized => Loc.Instance.HomeTemplateNotLockedOverlayTitle,
+                                _ => Loc.Instance.HomeNoTemplateOverlayTitle,
+                            };
 
     public string HomeOutdatedOverlaySubtitle => IsHostEnvironmentDegraded
         ? (IsHostRemediationInProgress
@@ -996,7 +1072,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                         ? Loc.Instance.HomeBuildingTemplateOverlayDesc
                         : HasAllTemplatesOutdated
                             ? Loc.Instance.HomeOutdatedTemplatesOverlayDesc
-                            : Loc.Instance.HomeNoTemplateOverlayDesc;
+                            : IsOnlyTemplateUpdating
+                                ? Loc.Instance.HomeSoftwareJobOverlayDesc
+                                : UnavailableTemplateReason != TemplateLockReason.None
+                                    ? Loc.Instance.HomeTemplateNotLockedOverlayDesc
+                                    : Loc.Instance.HomeNoTemplateOverlayDesc;
 
     public string HomeOutdatedOverlayActionText => IsHostEnvironmentDegraded
         ? (IsHostRemediationInProgress
@@ -1014,7 +1094,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                         ? Loc.Instance.HomeBuildingTemplateOverlayAction
                         : HasAllTemplatesOutdated
                             ? Loc.Instance.HomeOutdatedTemplatesOverlayAction
-                            : Loc.Instance.HomeNoTemplateOverlayAction;
+                            : IsOnlyTemplateUpdating
+                                ? Loc.Instance.HomeSoftwareJobOverlayAction
+                                : Loc.Instance.HomeNoTemplateOverlayAction;
 
     internal void CloseIdleBackendConnections()
     {
@@ -1502,7 +1584,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             bool needsOnboardingBaseImage = state.BaseImages.Count == 0;
             bool needsOnboardingTemplate = HasAnyCompatibleBaseImage
                 && !HasAnyCompatibleSealedTemplate
-                && !HasAllTemplatesOutdated;
+                && !HasAllTemplatesOutdated
+                && response.TemplateSoftwareJob is not { IsRunning: true }
+                && !_hasActiveTemplateMaintenance;
             bool hasActiveOnboardingBuild = response.BuildProgress is { IsCompleted: false }
                 || response.TemplateBuildProgress is { IsCompleted: false };
 

@@ -306,7 +306,9 @@ public sealed partial class MainViewModel
 
             if (_lastState is not null && !HasAnyCompatibleSealedTemplate)
             {
-                return Loc.Instance.StandbyNoTemplates;
+                return UnavailableTemplateReason == TemplateLockReason.None
+                    ? Loc.Instance.StandbyNoTemplates
+                    : Loc.Instance.HomeTemplateNotLockedOverlayTitle;
             }
 
             if (!WarmStandbyStatus.Enabled)
@@ -373,7 +375,9 @@ public sealed partial class MainViewModel
 
             if (_lastState is not null && !HasAnyCompatibleSealedTemplate)
             {
-                return Loc.Instance.HomeNoTemplateOverlayDesc;
+                return UnavailableTemplateReason == TemplateLockReason.None
+                    ? Loc.Instance.HomeNoTemplateOverlayDesc
+                    : Loc.Instance.HomeTemplateNotLockedOverlayDesc;
             }
 
             if (HasWarmStandbyFailure)
@@ -405,9 +409,31 @@ public sealed partial class MainViewModel
             return;
         }
 
+        if (IsOnlyTemplateUpdating)
+        {
+            OpenSoftwareInstallProgress();
+            return;
+        }
+
         CurrentSection = HasAllBaseImagesOutdated || (_lastState is not null && !HasBaseImageInstalled)
             ? NavigationSection.BaseImages
             : NavigationSection.Templates;
+    }
+
+    private void OpenSoftwareInstallProgress()
+    {
+        if (Apps.IsBackgroundAppInstallActive)
+        {
+            CurrentSection = NavigationSection.Apps;
+            Apps.OpenActiveInstallProgress();
+            return;
+        }
+
+        CurrentSection = NavigationSection.Templates;
+        if (!string.IsNullOrWhiteSpace(Library.ActiveSoftwareJobTemplateId))
+        {
+            OpenTemplateSoftwareModal(Library.ActiveSoftwareJobTemplateId, preferInventoryTab: false);
+        }
     }
 
     [RelayCommand]
@@ -474,18 +500,14 @@ public sealed partial class MainViewModel
                 IsHomeLaunchBackgrounded = false;
             }
 
+            if (target == NavigationSection.Apps
+                || (target == NavigationSection.Templates && Library.HasActiveSoftwareJob))
+            {
+                OpenSoftwareInstallProgress();
+                return;
+            }
+
             CurrentSection = target;
-
-            if (target == NavigationSection.Templates
-                && !string.IsNullOrWhiteSpace(Library.ActiveSoftwareJobTemplateId))
-            {
-                OpenTemplateSoftwareModal(Library.ActiveSoftwareJobTemplateId, preferInventoryTab: false);
-            }
-            else if (target == NavigationSection.Apps && Apps.IsBackgroundAppInstallActive)
-            {
-                Apps.OpenActiveInstallProgress();
-            }
-
             return;
         }
 
@@ -713,6 +735,7 @@ public sealed partial class MainViewModel
 
     private void NotifySidebarStatusChanged(bool forceNotify = false)
     {
+        Sandboxes.IsOnlyTemplateUpdating = IsOnlyTemplateUpdating;
         SidebarStatusSnapshot nextSidebar = CaptureSidebarStatusSnapshot();
         SidebarStatusSnapshot? prevSidebar = _lastSidebarStatusSnapshot;
         bool sidebarChanged = forceNotify || prevSidebar is null || nextSidebar != prevSidebar;

@@ -243,6 +243,16 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public partial bool HasCompatibleSealedTemplates { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NewSandboxButtonTooltip))]
+    [NotifyPropertyChangedFor(nameof(NewSandboxButtonDisabledTooltip))]
+    public partial bool IsOnlyTemplateUpdating { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NewSandboxButtonTooltip))]
+    [NotifyPropertyChangedFor(nameof(NewSandboxButtonDisabledTooltip))]
+    public partial bool HasCompatibleTemplates { get; set; }
+
+    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanCreateNewSandbox))]
     [NotifyPropertyChangedFor(nameof(NewSandboxButtonTooltip))]
     [NotifyPropertyChangedFor(nameof(NewSandboxButtonDisabledTooltip))]
@@ -263,12 +273,18 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         ? Loc.Instance.HomeEnvBlockedTooltip
         : HasCompatibleSealedTemplates
             ? Loc.Instance.TopbarNewSandbox
-            : Loc.Instance.SandboxesNewSandboxNoCompatibleTemplateTooltip;
+            : NoReadyTemplateTooltip;
 
     public string? NewSandboxButtonDisabledTooltip => !IsHostEnvironmentReady
         ? Loc.Instance.HomeEnvBlockedTooltip
         : HasCompatibleSealedTemplates
             ? null
+            : NoReadyTemplateTooltip;
+
+    private string NoReadyTemplateTooltip => IsOnlyTemplateUpdating
+        ? Loc.Instance.SandboxesNewSandboxTemplateUpdatingTooltip
+        : HasCompatibleTemplates
+            ? Loc.Instance.HomeTemplateNotLockedOverlayTitle
             : Loc.Instance.SandboxesNewSandboxNoCompatibleTemplateTooltip;
 
     [ObservableProperty]
@@ -876,6 +892,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         IndexBaseImageVirtualSizes(state);
         PruneStaleMetricHistories(activeRunningIds);
 
+        HasCompatibleTemplates = GuestEnvironmentCompatibility.HasAnyCompatibleTemplate(state);
         HasCompatibleSealedTemplates = GuestEnvironmentCompatibility.HasAnyCompatibleSealedTemplate(state);
         SyncTemplateOptionsInPlace(GuestEnvironmentCompatibility.GetCompatibleSealedTemplates(state));
         SyncHostGpusInPlace(hostGpus);

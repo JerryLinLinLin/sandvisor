@@ -2481,6 +2481,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         string autoId = SandboxAppIdentity.BuildAutoAppId("tpl-run", "Notepad++.Notepad++");
         List<IpcRequest> requests = [];
         SandboxAppEntry? savedDuringLaunch = null;
+        TemplateSoftwareJobState? softwareJob = null;
 
         IpcResponse Respond(IpcRequest request, int index)
         {
@@ -2516,7 +2517,12 @@ public sealed class CliIntegrationTests : IAsyncDisposable
                     state = state with { Apps = [saved] };
                     return new IpcResponse(request.RequestId, Success: true, AppEntry: saved);
                 default:
-                    return new IpcResponse(request.RequestId, Success: true, State: state, RunningSandboxes: []);
+                    return new IpcResponse(
+                        request.RequestId,
+                        Success: true,
+                        State: state,
+                        RunningSandboxes: [],
+                        TemplateSoftwareJob: softwareJob);
             }
         }
 
@@ -2547,7 +2553,42 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         Assert.Equal("sbx-run-01", bound.BoundPersistentSandboxId);
         Assert.Equal(NetworkIsolationMode.AirGapped, bound.Network?.Mode);
 
+        // An install or an edit unlocks the template. The app still exists, so the error says why it cannot start.
+        state = state with { Templates = [state.Templates[0] with { IsSealedReadOnly = false }] };
+        softwareJob = new TemplateSoftwareJobState(
+            OperationId: "job-run",
+            TemplateId: "tpl-run",
+            TemplateName: "Daily Apps",
+            Phase: TemplateSoftwareJobPhase.RunningQueue,
+            IsRunning: true,
+            IsCompleted: false,
+            AutoSeal: true,
+            OpenRdpAfter: false,
+            PendingReboot: false,
+            WinGetReady: true,
+            Items: [],
+            LogTail: null,
+            StartedAtUtc: now);
+        (int installingExit, string installingError) = await InvokeAppRunAsync("Notepad++", expectedRequests: 1);
+        Assert.Equal(CliExitCodes.PreconditionFailed, installingExit);
+        Assert.Contains("software is being installed", installingError, StringComparison.Ordinal);
+
+        softwareJob = null;
+        (int unfinalizedExit, string unfinalizedError) = await InvokeAppRunAsync("Notepad++", expectedRequests: 1);
+        Assert.Equal(CliExitCodes.PreconditionFailed, unfinalizedExit);
+        Assert.Contains("is not finalized", unfinalizedError, StringComparison.Ordinal);
+
+        (int missingExit, _) = await InvokeAppRunAsync("Not Installed", expectedRequests: 1);
+        Assert.Equal(CliExitCodes.NotFound, missingExit);
+
         async Task RunAppAsync(string app, int expectedRequests)
+        {
+            (int exitCode, string error) = await InvokeAppRunAsync(app, expectedRequests);
+            Assert.True(exitCode == CliExitCodes.Success, error);
+            Assert.True(string.IsNullOrWhiteSpace(error), error);
+        }
+
+        async Task<(int ExitCode, string Error)> InvokeAppRunAsync(string app, int expectedRequests)
         {
             string pipeName = $"sv-cli-app-run-{Guid.NewGuid():N}";
             (int exitCode, _, string error) = await InvokeCliWithScriptedPipeAsync(
@@ -2567,8 +2608,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
                     currentDirectory: _tempRoot,
                     getEnvironmentVariable: static _ => null),
                 cancellationToken: ct);
-            Assert.True(exitCode == CliExitCodes.Success, error);
-            Assert.True(string.IsNullOrWhiteSpace(error), error);
+            return (exitCode, error);
         }
     }
 

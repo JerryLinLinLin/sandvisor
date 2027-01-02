@@ -847,7 +847,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             DefaultLifecycleMode = lifecycleMode;
             DefaultCustomNetworkProfile = customNetworkProfile;
             DefaultNetworkMode = networkMode;
-            DefaultTemplateOption = FindTemplateOption(templateId);
+            if (templateEdited)
+            {
+                DefaultTemplateOption = FindTemplateOption(templateId);
+            }
+
             if (clipboardMode.HasValue)
             {
                 SelectedDefaultClipboard = FindClipboardOption(clipboardMode.Value);
@@ -2604,9 +2608,16 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     private void SyncTemplateOptions(SandvisorStateDocument state)
     {
-        IReadOnlyList<SoftwareTemplateRecord> compatibleTemplates =
-            GuestEnvironmentCompatibility.GetCompatibleSealedTemplates(state);
-        List<TemplateOptionItem> desired = TemplateOptionItem.BuildDeduplicatedList(compatibleTemplates);
+        // The saved default stays listed while an edit or a software install unlocks it, so this row never shows
+        // another template as the default.
+        List<SoftwareTemplateRecord> templates =
+        [
+            .. state.Templates.Where(template =>
+                (template.IsSealedReadOnly
+                    || string.Equals(template.Id, state.Settings.DefaultTemplateId, StringComparison.OrdinalIgnoreCase))
+                && !GuestEnvironmentCompatibility.IsTemplateOutdated(template, state.BaseImages)),
+        ];
+        List<TemplateOptionItem> desired = TemplateOptionItem.BuildDeduplicatedList(templates, sealedOnly: false);
         string? keepId = _hasSyncedSettings ? DefaultTemplateOption?.TemplateId : state.Settings.DefaultTemplateId;
 
         bool listChanged = TemplateOptionItem.ReconcileInPlace(TemplateOptions, desired);

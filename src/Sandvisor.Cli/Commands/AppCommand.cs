@@ -128,7 +128,12 @@ internal static class AppCommand
         CliAppDto? matched = ResolveApp(apps, query);
         if (matched is null)
         {
-            throw CliException.NotFound($"No app matched '{query}'.", command: "app run");
+            CliAppDto? locked = ResolveApp(
+                BuildMergedAppsList(state, status.RunningSandboxes ?? [], includeUnfinalizedTemplates: true),
+                query);
+            throw locked is null
+                ? CliException.NotFound($"No app matched '{query}'.", command: "app run")
+                : CreateTemplateNotReadyError(locked, status.TemplateSoftwareJob);
         }
 
         string? resolvedSandboxId = null;
@@ -310,9 +315,30 @@ internal static class AppCommand
                 EnableBehaviorMonitoring: app.EnableBehaviorMonitoring);
     }
 
+    /// <summary>
+    /// Describes an app that exists but cannot start, because a software install or an edit unlocked its template.
+    /// </summary>
+    private static CliException CreateTemplateNotReadyError(CliAppDto app, TemplateSoftwareJobState? softwareJob)
+    {
+        bool isInstalling = softwareJob is { IsRunning: true }
+            && string.Equals(softwareJob.TemplateId, app.TemplateId, StringComparison.OrdinalIgnoreCase);
+        return isInstalling
+            ? CliException.PreconditionFailed(
+                IpcErrorCodes.Conflict,
+                $"'{app.DisplayName}' cannot start while software is being installed in template '{app.TemplateName}'.",
+                hint: "Try again when the installation is finished and the template is finalized.",
+                command: "app run")
+            : CliException.PreconditionFailed(
+                IpcErrorCodes.PreconditionFailed,
+                $"'{app.DisplayName}' cannot start because template '{app.TemplateName}' is not finalized.",
+                hint: "Finalize the template on the Templates page, then try again.",
+                command: "app run");
+    }
+
     private static List<CliAppDto> BuildMergedAppsList(
         SandvisorStateDocument? state,
-        IReadOnlyList<RunningSandboxInfo> running)
+        IReadOnlyList<RunningSandboxInfo> running,
+        bool includeUnfinalizedTemplates = false)
     {
         var list = new List<CliAppDto>();
         if (state is null)
@@ -335,7 +361,7 @@ internal static class AppCommand
             {
                 SandboxAppEntry saved = state.Apps[i];
                 if (!templatesById.TryGetValue(saved.TemplateId, out SoftwareTemplateRecord? tpl)
-                    || !tpl.IsSealedReadOnly
+                    || (!tpl.IsSealedReadOnly && !includeUnfinalizedTemplates)
                     || GuestEnvironmentCompatibility.IsTemplateOutdated(state, tpl))
                 {
                     continue;
@@ -370,7 +396,7 @@ internal static class AppCommand
         for (int t = 0; t < state.Templates.Count; t++)
         {
             SoftwareTemplateRecord tpl = state.Templates[t];
-            if (!tpl.IsSealedReadOnly
+            if ((!tpl.IsSealedReadOnly && !includeUnfinalizedTemplates)
                 || GuestEnvironmentCompatibility.IsTemplateOutdated(state, tpl)
                 || tpl.SoftwareInventory is not { Count: > 0 } inv)
             {

@@ -1184,15 +1184,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                             ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
-                    if (IsTemplateInMaintenance(template.Id))
-                    {
-                        return new IpcResponse(
-                            requestId,
-                            Success: false,
-                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name),
-                            ErrorCode: IpcErrorCodes.PreconditionFailed);
-                    }
-
                     if (_hasActiveSoftwareJobForTemplate?.Invoke(template.Id) == true)
                     {
                         return new IpcResponse(
@@ -1200,6 +1191,15 @@ internal sealed partial class SandboxRuntimeCoordinator
                             Success: false,
                             ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", template.Name),
                             ErrorCode: IpcErrorCodes.Conflict);
+                    }
+
+                    if (IsTemplateInMaintenance(template.Id))
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name),
+                            ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
                     if (runningSession is not null)
@@ -1900,15 +1900,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                             ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
-                    if (IsTemplateInMaintenance(template.Id))
-                    {
-                        return new IpcResponse(
-                            requestId,
-                            Success: false,
-                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name),
-                            ErrorCode: IpcErrorCodes.PreconditionFailed);
-                    }
-
                     if (_hasActiveSoftwareJobForTemplate?.Invoke(template.Id) == true)
                     {
                         return new IpcResponse(
@@ -1916,6 +1907,15 @@ internal sealed partial class SandboxRuntimeCoordinator
                             Success: false,
                             ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", template.Name),
                             ErrorCode: IpcErrorCodes.Conflict);
+                    }
+
+                    if (IsTemplateInMaintenance(template.Id))
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name),
+                            ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
                     if (string.IsNullOrWhiteSpace(persisted.ActiveVhdxPath)
@@ -2119,15 +2119,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                 SoftwareTemplateRecord? peekTemplate = ServiceRequestHelpers.ResolveTemplate(peekState, launchRequest.TemplateId, caller.Sid);
                 if (peekTemplate is null)
                 {
-                    bool hasExplicitTemplate = !string.IsNullOrWhiteSpace(launchRequest.TemplateId);
-                    string errorMessage = hasExplicitTemplate
-                        ? SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", launchRequest.TemplateId!)
-                        : SandvisorLocalizer.Get("ServiceErr.NoCompatibleTemplate");
-                    return new IpcResponse(
+                    return ServiceRequestHelpers.TemplateNotResolvedResponse(
                         requestId,
-                        Success: false,
-                        ErrorMessage: errorMessage,
-                        ErrorCode: hasExplicitTemplate ? IpcErrorCodes.NotFound : IpcErrorCodes.PreconditionFailed);
+                        peekState,
+                        launchRequest.TemplateId,
+                        _hasActiveSoftwareJobForTemplate);
                 }
 
                 WarmStandbyPool.StandbyReservation pendingReservation = default;
@@ -2160,15 +2156,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                             ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
-                    if (IsTemplateInMaintenance(template.Id))
-                    {
-                        return new IpcResponse(
-                            requestId,
-                            Success: false,
-                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name),
-                            ErrorCode: IpcErrorCodes.PreconditionFailed);
-                    }
-
                     if (_hasActiveSoftwareJobForTemplate?.Invoke(template.Id) == true)
                     {
                         return new IpcResponse(
@@ -2176,6 +2163,15 @@ internal sealed partial class SandboxRuntimeCoordinator
                             Success: false,
                             ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", template.Name),
                             ErrorCode: IpcErrorCodes.Conflict);
+                    }
+
+                    if (IsTemplateInMaintenance(template.Id))
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name),
+                            ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
                     if (!template.IsSealedReadOnly)
@@ -2495,14 +2491,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateOutdated", recheckedTemplate.Name),
                                     ErrorCode: IpcErrorCodes.PreconditionFailed);
                             }
-                            else if (IsTemplateInMaintenance(recheckedTemplate.Id))
-                            {
-                                validationError = new IpcResponse(
-                                    requestId,
-                                    Success: false,
-                                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", recheckedTemplate.Name),
-                                    ErrorCode: IpcErrorCodes.PreconditionFailed);
-                            }
                             else if (_hasActiveSoftwareJobForTemplate?.Invoke(recheckedTemplate.Id) == true)
                             {
                                 validationError = new IpcResponse(
@@ -2510,6 +2498,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                                     Success: false,
                                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", recheckedTemplate.Name),
                                     ErrorCode: IpcErrorCodes.Conflict);
+                            }
+                            else if (IsTemplateInMaintenance(recheckedTemplate.Id))
+                            {
+                                validationError = new IpcResponse(
+                                    requestId,
+                                    Success: false,
+                                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", recheckedTemplate.Name),
+                                    ErrorCode: IpcErrorCodes.PreconditionFailed);
                             }
                             else if (!recheckedTemplate.IsSealedReadOnly)
                             {

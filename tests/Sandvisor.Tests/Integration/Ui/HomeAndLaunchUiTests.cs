@@ -1400,7 +1400,7 @@ public sealed class HomeAndLaunchUiTests : AvaloniaUiTestBase
             viewModel.NewSandboxWizard.CancelCommand.Execute(null);
             PumpUi(window);
 
-            // 2. Compatible base image + 0 sealed templates (only an unsealed draft) locks Home with NoTemplate overlay.
+            // 2. Compatible base image + 0 sealed templates (only an unsealed draft) locks Home and asks to finalize the draft.
             backend.UpdateState(state => state with
             {
                 Settings = state.Settings with { DefaultTemplateId = null },
@@ -1419,7 +1419,7 @@ public sealed class HomeAndLaunchUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.ShowHomeOutdatedComposerOverlay);
             Assert.False(viewModel.IsHomeComposerEnabled);
             Assert.True(viewModel.HomeComposerOpacity < 0.5);
-            Assert.Equal(Loc.Instance.HomeNoTemplateOverlayTitle, viewModel.HomeOutdatedOverlayTitle);
+            Assert.Equal(Loc.Instance.HomeTemplateNotLockedOverlayTitle, viewModel.HomeOutdatedOverlayTitle);
             Assert.True(viewModel.ShowHomeOverlayNoTemplateIcon);
             Assert.False(viewModel.ShowHomeOverlayBuildingIcon);
             Assert.False(viewModel.ShowHomeOverlayNoBaseImageIcon);
@@ -1510,6 +1510,198 @@ public sealed class HomeAndLaunchUiTests : AvaloniaUiTestBase
         finally
         {
             activeTemplateBuildProgress = null;
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task InstallingIntoTheOnlyTemplateIsReportedAsProgressInsteadOfMissingTemplate()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        SandvisorStateDocument seed = CreateSeedState(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        SoftwareTemplateRecord ready = seed.Templates[0] with { IsSealedReadOnly = true };
+        SoftwareTemplateRecord other = seed.Templates[1] with { IsSealedReadOnly = true };
+        SoftwareTemplateRecord unlocked = ready with { IsSealedReadOnly = false };
+        var backend = new RecordingBackendClient(
+            seed with
+            {
+                Settings = seed.Settings with { DefaultTemplateId = ready.Id, OnboardingCompleted = false },
+                Templates = [other, ready],
+                Sandboxes = [],
+            },
+            []);
+
+        TemplateSoftwareJobState? job = null;
+        IReadOnlyList<string> editingTemplateIds = [];
+        backend.CustomHandler = (request, _) => Task.FromResult<IpcResponse?>(request.Command == IpcCommands.GetStatus
+            ? new IpcResponse(
+                request.RequestId,
+                Success: true,
+                State: backend.CurrentState,
+                RunningSandboxes: [],
+                StandbyStatus: new WarmStandbyStatus(true, false, null, null, null, 0),
+                TemplateSoftwareJob: job,
+                EditingTemplateIds: editingTemplateIds)
+            : null);
+
+        TemplateSoftwareJobState CreateJob(TemplateSoftwareOperationKind kind) => new(
+            OperationId: "job-only-template",
+            TemplateId: ready.Id,
+            TemplateName: ready.Name,
+            Phase: TemplateSoftwareJobPhase.RunningQueue,
+            IsRunning: true,
+            IsCompleted: false,
+            AutoSeal: true,
+            OpenRdpAfter: false,
+            PendingReboot: false,
+            WinGetReady: true,
+            Items: [new TemplateSoftwareJobItemState("7zip.7zip", "7-Zip", kind, TemplateSoftwareJobItemStatus.Installing, 40)],
+            LogTail: null,
+            StartedAtUtc: DateTimeOffset.UtcNow);
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+
+        async Task ShowStateAsync(params SoftwareTemplateRecord[] templates)
+        {
+            backend.UpdateState(state => state with { Templates = [.. templates] });
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+        }
+
+        try
+        {
+            window.Show();
+            await ShowStateAsync(other, ready);
+            Assert.Equal(ready.Id, viewModel.SelectedTemplateId);
+
+            // 1. With a second template Home stays usable, and the saved default comes back after the install.
+            job = CreateJob(TemplateSoftwareOperationKind.Install);
+            await ShowStateAsync(other, unlocked);
+            Assert.False(viewModel.ShowHomeOutdatedComposerOverlay);
+            Assert.Equal(other.Id, viewModel.SelectedTemplateId);
+            Assert.Equal(ready.Id, viewModel.Settings.DefaultTemplateOption?.TemplateId);
+
+            viewModel.SetNetworkOfflineCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.Equal(ready.Id, viewModel.Settings.DefaultTemplateOption?.TemplateId);
+            Assert.Equal(ready.Id, backend.CurrentState.Settings.DefaultTemplateId);
+
+            job = null;
+            await ShowStateAsync(other, ready);
+            Assert.Equal(ready.Id, viewModel.SelectedTemplateId);
+
+            // 2. With one template Home reports the install, and setup does not start over.
+            job = CreateJob(TemplateSoftwareOperationKind.Install);
+            await ShowStateAsync(unlocked);
+            Assert.False(viewModel.IsOnboardingActive);
+            Assert.True(viewModel.ShowHomeOutdatedComposerOverlay);
+            Assert.True(viewModel.ShowHomeOverlayBuildingIcon);
+            Assert.False(viewModel.ShowHomeOverlayNoTemplateIcon);
+            Assert.Equal(Loc.Instance.SidebarBusyInstallingSoftware, viewModel.HomeOutdatedOverlayTitle);
+            Assert.Equal(viewModel.StandbyStatusText, viewModel.HomeOutdatedOverlayTitle);
+            Assert.Equal(Loc.Instance.HomeSoftwareJobOverlayDesc, viewModel.HomeOutdatedOverlaySubtitle);
+            Assert.False(viewModel.Sandboxes.CanCreateNewSandbox);
+            Assert.Equal(
+                Loc.Instance.SandboxesNewSandboxTemplateUpdatingTooltip,
+                viewModel.Sandboxes.NewSandboxButtonDisabledTooltip);
+            CaptureIfRequested(window, screenshotDir, "home-installing-zh-light.png");
+
+            viewModel.NavigateFromHomeOutdatedOverlayCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(NavigationSection.Templates, viewModel.CurrentSection);
+            Assert.True(viewModel.IsTemplateSoftwareModalOpen);
+            Assert.Equal(ready.Id, viewModel.TemplateSoftwareModal.CurrentTemplateId);
+            CaptureIfRequested(window, screenshotDir, "home-installing-view-progress-zh-light.png");
+            viewModel.CloseTemplateSoftwareModal();
+            viewModel.NavigateHomeCommand.Execute(null);
+
+            job = CreateJob(TemplateSoftwareOperationKind.Upgrade);
+            await ShowStateAsync(unlocked);
+            Assert.Equal(Loc.Instance.SidebarBusyUpdatingSoftware, viewModel.HomeOutdatedOverlayTitle);
+
+            // An install started from the Add App wizard is named as an app, and its progress opens on the Apps page.
+            job = CreateJob(TemplateSoftwareOperationKind.Install);
+            viewModel.Apps.IsWizardInstallInFlight = true;
+            viewModel.Apps.RunWizardInBackgroundCommand.Execute(null);
+            await ShowStateAsync(unlocked);
+            Assert.Equal(Loc.Instance.AppsWizardProgressTitle, viewModel.HomeOutdatedOverlayTitle);
+            Assert.Equal(Loc.Instance.HomeSoftwareJobOverlayDesc, viewModel.HomeOutdatedOverlaySubtitle);
+            Assert.True(viewModel.ShowHomeOverlayBuildingIcon);
+            CaptureIfRequested(window, screenshotDir, "home-installing-app-zh-light.png");
+
+            viewModel.NavigateFromHomeOutdatedOverlayCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(NavigationSection.Apps, viewModel.CurrentSection);
+            Assert.True(viewModel.Apps.IsAddAppWizardOpen);
+            Assert.Equal(3, viewModel.Apps.WizardStep);
+            await viewModel.Apps.CancelAddAppWizardCommand.ExecuteAsync(null);
+            viewModel.NavigateHomeCommand.Execute(null);
+
+            // 3. An open edit and a template that was left unlocked each name their own reason.
+            job = null;
+            backend.UpdateState(state => state with { Settings = state.Settings with { OnboardingCompleted = true } });
+            editingTemplateIds = [ready.Id];
+            await ShowStateAsync(unlocked);
+            Assert.Equal(Loc.Instance.SidebarBusyEditingTemplate, viewModel.HomeOutdatedOverlayTitle);
+            Assert.True(viewModel.ShowHomeOverlayNoTemplateIcon);
+            Assert.False(viewModel.ShowHomeOverlayBuildingIcon);
+            CaptureIfRequested(window, screenshotDir, "home-editing-zh-light.png");
+
+            editingTemplateIds = [];
+            await ShowStateAsync(unlocked);
+            viewModel.Library.Templates[0].BusyAction = TemplateBusyAction.Finalizing;
+            await ShowStateAsync(unlocked);
+            Assert.Equal(Loc.Instance.SidebarBusyFinalizingTemplate, viewModel.HomeOutdatedOverlayTitle);
+            Assert.True(viewModel.ShowHomeOverlayBuildingIcon);
+            CaptureIfRequested(window, screenshotDir, "home-finalizing-zh-light.png");
+
+            viewModel.Library.Templates[0].BusyAction = TemplateBusyAction.None;
+            await ShowStateAsync(unlocked);
+            Assert.Equal(Loc.Instance.HomeTemplateNotLockedOverlayTitle, viewModel.HomeOutdatedOverlayTitle);
+            Assert.Equal(Loc.Instance.HomeTemplateNotLockedOverlayTitle, viewModel.StandbyStatusText);
+            Assert.Equal(
+                Loc.Instance.HomeTemplateNotLockedOverlayTitle,
+                viewModel.Sandboxes.NewSandboxButtonDisabledTooltip);
+            CaptureIfRequested(window, screenshotDir, "home-not-finalized-zh-light.png");
+
+            // 4. No template at all keeps the original guidance.
+            await ShowStateAsync();
+            Assert.Equal(Loc.Instance.HomeNoTemplateOverlayTitle, viewModel.HomeOutdatedOverlayTitle);
+            Assert.Equal(
+                Loc.Instance.SandboxesNewSandboxNoCompatibleTemplateTooltip,
+                viewModel.Sandboxes.NewSandboxButtonDisabledTooltip);
+
+            if (!string.IsNullOrWhiteSpace(screenshotDir))
+            {
+                job = CreateJob(TemplateSoftwareOperationKind.Install);
+                backend.UpdateState(state => state with
+                {
+                    Settings = state.Settings with { UiTheme = "dark", UiLanguage = SandvisorLocalizer.EnglishLanguageCode },
+                });
+                await ShowStateAsync(unlocked);
+                CaptureIfRequested(window, screenshotDir, "home-installing-en-dark.png");
+                window.Width = 820;
+                window.Height = 560;
+                CaptureIfRequested(window, screenshotDir, "home-installing-en-dark-compact.png", minWidth: 800, minHeight: 500);
+                job = null;
+                await ShowStateAsync(unlocked);
+                CaptureIfRequested(window, screenshotDir, "home-not-finalized-en-dark-compact.png", minWidth: 800, minHeight: 500);
+            }
+
+            // 5. The locked template opens Home again.
+            job = null;
+            await ShowStateAsync(ready);
+            Assert.False(viewModel.ShowHomeOutdatedComposerOverlay);
+            Assert.True(viewModel.Sandboxes.CanCreateNewSandbox);
+        }
+        finally
+        {
             window.AllowExit = true;
             window.Close();
         }

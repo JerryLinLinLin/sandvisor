@@ -82,6 +82,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private IReadOnlyList<RunningSandboxInfo> _lastKnownRunningSandboxes = [];
     private IReadOnlyList<HostGpuDeviceInfo> _lastKnownHostGpus = [];
     private WarmStandbyStatus? _lastKnownStandbyStatus;
+    private bool _lastKnownSoftwareJobRunning;
     private bool _hasServiceSnapshot;
     private bool _lastKnownServiceConnected;
     private bool _lastKnownHostEnvironmentReady = true;
@@ -404,7 +405,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 running: response.RunningSandboxes,
                 standby: response.StandbyStatus,
                 hostEnvironmentReady: response.IsHostEnvironmentReady,
-                hostGpus: response.HostGpus);
+                hostGpus: response.HostGpus,
+                softwareJob: response.TemplateSoftwareJob);
 
             int runningCount = response.RunningSandboxes?.Count ?? 0;
             Volatile.Write(ref _lastKnownRunningCount, runningCount);
