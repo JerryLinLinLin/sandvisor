@@ -1515,10 +1515,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         long lastQueryTs = Volatile.Read(ref _lastMemoryQueryTimestamp);
         if (lastQueryTs == 0 || Stopwatch.GetElapsedTime(lastQueryTs) >= s_liveMemoryQueryTtl)
         {
-            int? liveMemoryMb = await TryQueryLiveMemoryMbAsync(
-                current.Handle.SystemHandle,
-                cancellationToken).ConfigureAwait(false);
-
+            int? liveMemoryMb = VmMemoryProcess.TryGetWorkingSetMb(current.Handle.RuntimeVmId);
             if (liveMemoryMb.HasValue)
             {
                 Volatile.Write(ref _estimatedMemoryMb, liveMemoryMb.Value);
@@ -2294,28 +2291,6 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         }
     }
 
-    private async Task<int?> TryQueryLiveMemoryMbAsync(
-        SafeHcsSystemHandle systemHandle,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            HcsSystemProperties properties = await _hcsComputeManager
-                .QueryPropertiesAsync(systemHandle, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
-
-            return ExtractMemoryMb(properties.Memory);
-        }
-        catch (HcsOperationException)
-        {
-            return null;
-        }
-        catch (ObjectDisposedException)
-        {
-            return null;
-        }
-    }
-
     internal static SandboxProfile BuildStandbyProfile(
         string templateId,
         string vhdxPath,
@@ -2530,25 +2505,6 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         }
 
         return (null, null);
-    }
-
-    private static int ExtractMemoryMb(HcsMemoryStats? stats)
-    {
-        if (stats is null)
-        {
-            return 0;
-        }
-
-        ulong bytes = stats.MemoryUsagePrivateWorkingSetBytes
-            ?? stats.MemoryUsageCommitBytes
-            ?? 0UL;
-
-        if (bytes == 0UL)
-        {
-            return 0;
-        }
-
-        return (int)Math.Clamp(bytes / (1024UL * 1024UL), 1UL, (ulong)int.MaxValue);
     }
 
     [LoggerMessage(

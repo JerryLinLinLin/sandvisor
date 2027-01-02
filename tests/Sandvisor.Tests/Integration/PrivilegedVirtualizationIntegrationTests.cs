@@ -2567,6 +2567,10 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             await hcsManager.PauseVmAsync(activeVm, suspensionLevel: "Suspend", reason: null, ct);
             await Task.Delay(TimeSpan.FromSeconds(32), ct);
 
+            int? pausedMemoryMb = VmMemoryProcess.TryGetWorkingSetMb(activeRuntimeVmId);
+            reportLines.Add(string.Create(CultureInfo.InvariantCulture, $"PRIMED_PAUSED_MEMORY_MB={pausedMemoryMb}"));
+            Assert.True(pausedMemoryMb > 0, "Host memory of the paused standby VM could not be read from its vmmem process.");
+
             long resumeStart = Stopwatch.GetTimestamp();
             await hcsManager.ResumeVmAsync(activeVm, ct);
             double resumeMs = Stopwatch.GetElapsedTime(resumeStart).TotalMilliseconds;
