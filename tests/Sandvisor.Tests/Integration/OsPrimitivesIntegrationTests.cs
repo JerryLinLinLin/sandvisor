@@ -5,6 +5,8 @@ using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Diagnostics;
@@ -532,6 +534,57 @@ public sealed class OsPrimitivesIntegrationTests
             Assert.True(Volatile.Read(ref flapCallbackCount) > 0);
             Assert.False(Volatile.Read(ref lastFlapValue));
         }
+    }
+
+    [Theory]
+    [InlineData("DESKTOP-ABC1234", true)]
+    [InlineData("小明的电脑", false)]
+    public void VmmsCertificateIsReusedOnlyWhenWindowsAcceptsItsNameAndSandvisorCreatedIt(
+        string computerName,
+        bool isOlderCertificateAccepted)
+    {
+        DateTimeOffset utcNow = DateTimeOffset.UtcNow;
+        TimeSpan minimumValidity = TimeSpan.FromDays(30);
+
+        using X509Certificate2 created = VmmsCertificate.CreateSelfSignedCertificate(computerName, utcNow);
+
+        // A certificate from another source, such as one that a company issued for this computer, has the right name too.
+        Assert.False(VmmsCertificate.IsValidVmmsCertificate(created, computerName, utcNow, minimumValidity));
+
+        created.FriendlyName = VmmsCertificate.CertificateFriendlyName;
+        Assert.True(VmmsCertificate.IsValidVmmsCertificate(created, computerName, utcNow, minimumValidity));
+
+        // Older versions also wrote a subject alternative name, which Windows reads first and which encodes Chinese names.
+        using X509Certificate2 older = CreateOlderVmmsCertificate(computerName, utcNow);
+        Assert.Equal(
+            isOlderCertificateAccepted,
+            VmmsCertificate.IsValidVmmsCertificate(older, computerName, utcNow, minimumValidity));
+    }
+
+    [Fact]
+    public void VmmsCertificateUsesTheFullDnsNameOfThisComputer()
+    {
+        string hostLabel = VmmsCertificate.GetFullComputerName().Split('.')[0];
+
+        Assert.Equal(Dns.GetHostName(), hostLabel, ignoreCase: true);
+    }
+
+    private static X509Certificate2 CreateOlderVmmsCertificate(string computerName, DateTimeOffset utcNow)
+    {
+        using RSA key = RSA.Create(2048);
+        var request = new CertificateRequest($"CN={computerName}", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(
+            new X509EnhancedKeyUsageExtension(
+                [new Oid(VmmsCertificate.ServerAuthOid), new Oid(VmmsCertificate.ClientAuthOid)],
+                critical: false));
+
+        var alternativeNames = new SubjectAlternativeNameBuilder();
+        alternativeNames.AddDnsName(computerName);
+        request.CertificateExtensions.Add(alternativeNames.Build());
+
+        X509Certificate2 certificate = request.CreateSelfSigned(utcNow.AddDays(-1), utcNow.AddYears(10));
+        certificate.FriendlyName = VmmsCertificate.CertificateFriendlyName;
+        return certificate;
     }
 
     private static byte[] CreatePayload(int length)
