@@ -6,6 +6,7 @@ using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 using Sandvisor.App.Localization;
 using Sandvisor.App.ViewModels;
+using Sandvisor.Core.Detection;
 
 namespace Sandvisor.App.Views;
 
@@ -73,6 +74,22 @@ public sealed partial class SettingsView : UserControl
         {
             SettingsScrollViewer.Offset = Vector.Zero;
         }
+    }
+
+    private void OnAiModelPickerAddClick(object? sender, RoutedEventArgs e)
+    {
+        // The scroll bar buttons of the list are Buttons too, and their clicks also bubble up to the ComboBox.
+        if (e.Source is not Button source
+            || !source.Classes.Contains("AiModelPickerAdd")
+            || sender is not ComboBox { Tag: ModelRoleKind role } picker
+            || DataContext is not SettingsViewModel viewModel)
+        {
+            return;
+        }
+
+        picker.IsDropDownOpen = false;
+        viewModel.AddAiModelCommand.Execute(role);
+        e.Handled = true;
     }
 
     private async void OnBrowseDataRootClick(object? sender, RoutedEventArgs e)

@@ -2264,7 +2264,7 @@ internal static class TelemetryCommand
         {
             string candidates = string.Join(", ", matchedByName.Select(static p => $"{p.ProfileId} ({p.DisplayName})"));
             throw CliException.Usage(
-                $"Analysis model name '{rawModel}' is ambiguous. Matching profiles: {candidates}.",
+                $"Report LLM name '{rawModel}' is ambiguous. Matching profiles: {candidates}.",
                 hint: "Specify an exact profile ID with --model.",
                 command: commandName);
         }
@@ -2287,7 +2287,7 @@ internal static class TelemetryCommand
         {
             string candidates = string.Join(", ", matchedByModelId.Select(static p => $"{p.ProfileId} ({p.DisplayName})"));
             throw CliException.Usage(
-                $"Analysis model identifier '{rawModel}' is ambiguous. Matching profiles: {candidates}.",
+                $"Report LLM identifier '{rawModel}' is ambiguous. Matching profiles: {candidates}.",
                 hint: "Specify an exact profile ID with --model.",
                 command: commandName);
         }
@@ -2302,14 +2302,14 @@ internal static class TelemetryCommand
             {
                 throw CliException.Usage(
                     $"Model profile '{rawModel}' is configured for live decision scoring, not report analysis.",
-                    hint: "Select an analysis LLM profile or pass '--model offline' for the built-in deterministic summary.",
+                    hint: "Select a report LLM profile or pass '--model offline' for the built-in deterministic summary.",
                     command: commandName);
             }
         }
 
         throw CliException.NotFound(
-            $"Analysis model profile '{rawModel}' was not found.",
-            hint: "Configure an analysis model profile in Settings or pass '--model offline' for the built-in deterministic summary.",
+            $"Report LLM profile '{rawModel}' was not found.",
+            hint: "Add a report LLM in Settings or pass '--model offline' for the built-in deterministic summary.",
             command: commandName);
     }
 

@@ -61,19 +61,21 @@ public sealed partial class AiModelOptionItem : ObservableObject
 
 public sealed partial class SettingsViewModel
 {
+    // Loads and saves take turns, so a slow load can never put back a choice that a save just replaced.
+    private readonly SemaphoreSlim _aiModelsLock = new(1, 1);
     private readonly List<ModelProfileSummaryDto> _loadedModelProfiles = [];
     private UserAiPreferencesDto _loadedAiPreferences = new(null, null, StrictRedaction: false);
     private bool _hasLoadedRulePacksSummary;
-    private bool _hasLoadedDetectionModels;
+    private bool _hasLoadedAiModels;
     private int _enabledRulePackCount;
     private int _activeRuleCount;
-    private int _configuredCustomModelCount;
+    private int _pendingAiPreferenceSaves;
     private int _detectionRefreshGeneration;
     private bool _suppressDetectionPreferenceSave;
 
     public event Action? RequestOpenRulePacksModal;
 
-    public event Action? RequestOpenAiModelsModal;
+    public event Action<ModelRoleKind, bool>? RequestOpenAiModelsModal;
 
     public event Action<UserAiPreferencesDto, IReadOnlyList<ModelProfileSummaryDto>>? DetectionAiPreferencesChanged;
 
@@ -86,6 +88,9 @@ public sealed partial class SettingsViewModel
 
     [ObservableProperty]
     public partial AiModelOptionItem? SelectedAnalysisModelOption { get; set; }
+
+    [ObservableProperty]
+    public partial bool StrictRedaction { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(DetectionRulePacksSummary))]
@@ -105,13 +110,6 @@ public sealed partial class SettingsViewModel
             return Loc.FormatApp("Settings.RulePacksSummaryFormat", _enabledRulePackCount, _activeRuleCount);
         }
     }
-
-    public string ConfiguredAiModelsSummary => _configuredCustomModelCount switch
-    {
-        0 => Loc.Instance.SettingsAiModelsSummaryEmpty,
-        1 => Loc.Instance.SettingsAiModelsSummaryOne,
-        _ => Loc.FormatApp("Settings.AiModelsSummaryFormat", _configuredCustomModelCount),
-    };
 
     public UserAiPreferencesDto CurrentAiPreferences => _loadedAiPreferences;
 
@@ -144,56 +142,7 @@ public sealed partial class SettingsViewModel
         }
     }
 
-    public Task RefreshDetectionConfigSummaryAsync()
-    {
-        return RefreshDetectionConfigSummaryCoreAsync(notifyListeners: true);
-    }
-
-    public async Task SelectAnalysisModelByIdAsync(string? profileId)
-    {
-        if (_disposed)
-        {
-            return;
-        }
-
-        if (!_hasLoadedDetectionModels)
-        {
-            await RefreshDetectionConfigSummaryCoreAsync(notifyListeners: false);
-            if (_disposed)
-            {
-                return;
-            }
-        }
-
-        string? normalizedTarget = string.IsNullOrWhiteSpace(profileId) ? null : profileId.Trim();
-        await InvokeOnUiThreadAsync(() =>
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            AiModelOptionItem? match = FindAiModelOption(AnalysisModelOptions, normalizedTarget);
-            if (match is not null && !ReferenceEquals(SelectedAnalysisModelOption, match))
-            {
-                _suppressDetectionPreferenceSave = true;
-                try
-                {
-                    SelectedAnalysisModelOption = match;
-                }
-                finally
-                {
-                    _suppressDetectionPreferenceSave = false;
-                }
-            }
-        });
-
-        await PersistAiModelSelectionAsync(
-            decisionProfileId: _loadedAiPreferences.ActiveDecisionModelProfileId,
-            analysisProfileId: normalizedTarget);
-    }
-
-    private async Task RefreshDetectionConfigSummaryCoreAsync(bool notifyListeners)
+    public async Task RefreshDetectionConfigSummaryAsync()
     {
         if (_disposed)
         {
@@ -205,9 +154,7 @@ public sealed partial class SettingsViewModel
         try
         {
             Task<IpcResponse> packsTask = _backend.ListRulePacksAsync();
-            Task<IpcResponse> profilesTask = _backend.ListModelProfilesAsync();
-            Task<IpcResponse> prefsTask = _backend.GetUserAiPreferencesAsync();
-            await Task.WhenAll(packsTask, profilesTask, prefsTask);
+            await Task.WhenAll(packsTask, ReloadAiModelProfilesAsync());
 
             if (_disposed || generation != _detectionRefreshGeneration)
             {
@@ -215,28 +162,9 @@ public sealed partial class SettingsViewModel
             }
 
             IpcResponse packsResp = packsTask.Result;
-            IpcResponse profilesResp = profilesTask.Result;
-            IpcResponse prefsResp = prefsTask.Result;
-
             if (packsResp.Success && packsResp.RulePacks is { } packsList)
             {
                 ApplyDetectionRulePacks(packsList.Packs);
-            }
-
-            IReadOnlyList<ModelProfileSummaryDto>? profiles = profilesResp.Success && profilesResp.ModelProfiles?.Profiles is not null
-                ? profilesResp.ModelProfiles.Profiles
-                : null;
-            UserAiPreferencesDto? prefs = prefsResp.Success && prefsResp.UserAiPreferences is not null
-                ? prefsResp.UserAiPreferences
-                : null;
-
-            if (profiles is not null || prefs is not null)
-            {
-                List<ModelProfileSummaryDto> profileCopy = [.. (profiles ?? _loadedModelProfiles)];
-                UserAiPreferencesDto resolvedPrefs = prefs ?? _loadedAiPreferences;
-                _hasLoadedDetectionModels = true;
-                await InvokeOnUiThreadAsync(() =>
-                    ApplyDetectionModelsAndPreferencesOnUiThread(profileCopy, resolvedPrefs, notifyListeners));
             }
         }
         catch (OperationCanceledException)
@@ -253,6 +181,41 @@ public sealed partial class SettingsViewModel
                 IsLoadingDetectionSummary = false;
             }
         }
+    }
+
+    /// <summary>Reloads both model lists and the active choices. Returns the last known profiles when the load fails.</summary>
+    public async Task<IReadOnlyList<ModelProfileSummaryDto>> ReloadAiModelProfilesAsync()
+    {
+        try
+        {
+            await _aiModelsLock.WaitAsync();
+            try
+            {
+                await LoadAiModelsLockedAsync();
+            }
+            finally
+            {
+                _aiModelsLock.Release();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Settings", $"Failed to load AI models: {ex.Message}");
+        }
+
+        return [.. _loadedModelProfiles];
+    }
+
+    /// <summary>Makes a model the active one for its role. A null id selects the built-in model.</summary>
+    public Task<bool> ActivateAiModelAsync(ModelRoleKind role, string? profileId)
+    {
+        string? target = string.IsNullOrWhiteSpace(profileId) ? null : profileId.Trim();
+        return SaveAiPreferencesAsync(current => role == ModelRoleKind.LiveDecision
+            ? current with { ActiveDecisionModelProfileId = target }
+            : current with { ActiveAnalysisModelProfileId = target });
     }
 
     public void ApplyDetectionRulePacks(IReadOnlyList<RulePackInfo> packs)
@@ -288,28 +251,29 @@ public sealed partial class SettingsViewModel
         });
     }
 
-    public void ApplyDetectionModelsAndPreferences(
-        IReadOnlyList<ModelProfileSummaryDto> profiles,
-        UserAiPreferencesDto preferences,
-        bool notifyListeners = true)
+    private async Task<bool> LoadAiModelsLockedAsync()
     {
-        ArgumentNullException.ThrowIfNull(profiles);
-        ArgumentNullException.ThrowIfNull(preferences);
         if (_disposed)
         {
-            return;
+            return false;
         }
 
-        List<ModelProfileSummaryDto> profileCopy = [.. profiles];
-        _hasLoadedDetectionModels = true;
+        Task<IpcResponse> profilesTask = _backend.ListModelProfilesAsync();
+        Task<IpcResponse> prefsTask = _backend.GetUserAiPreferencesAsync();
+        await Task.WhenAll(profilesTask, prefsTask);
 
-        RunOnUiThread(() => ApplyDetectionModelsAndPreferencesOnUiThread(profileCopy, preferences, notifyListeners));
+        if (_disposed
+            || profilesTask.Result is not { Success: true, ModelProfiles.Profiles: { } profiles }
+            || prefsTask.Result is not { Success: true, UserAiPreferences: { } preferences })
+        {
+            return false;
+        }
+
+        await InvokeOnUiThreadAsync(() => ApplyAiModels(profiles, preferences));
+        return true;
     }
 
-    private void ApplyDetectionModelsAndPreferencesOnUiThread(
-        List<ModelProfileSummaryDto> profileCopy,
-        UserAiPreferencesDto preferences,
-        bool notifyListeners)
+    private void ApplyAiModels(IReadOnlyList<ModelProfileSummaryDto> profiles, UserAiPreferencesDto preferences)
     {
         if (_disposed)
         {
@@ -317,8 +281,9 @@ public sealed partial class SettingsViewModel
         }
 
         _loadedModelProfiles.Clear();
-        _loadedModelProfiles.AddRange(profileCopy);
+        _loadedModelProfiles.AddRange(profiles);
         _loadedAiPreferences = preferences;
+        _hasLoadedAiModels = true;
 
         var desiredDecision = new List<AiModelOptionItem>
         {
@@ -337,16 +302,14 @@ public sealed partial class SettingsViewModel
                 isLocalTransport: true),
         };
 
-        int customCount = 0;
-        for (int i = 0; i < profileCopy.Count; i++)
+        for (int i = 0; i < profiles.Count; i++)
         {
-            ModelProfileSummaryDto dto = profileCopy[i];
+            ModelProfileSummaryDto dto = profiles[i];
             if (dto.IsBuiltIn || dto.Protocol == ModelProtocolKind.BuiltinOffline)
             {
                 continue;
             }
 
-            customCount++;
             bool isLocal = AiModelsModalViewModel.IsLocalEndpoint(dto.BaseUrl, dto.Protocol);
             var item = new AiModelOptionItem(
                 profileId: dto.ProfileId,
@@ -370,19 +333,37 @@ public sealed partial class SettingsViewModel
         {
             ReconcileAiModelOptionsInPlace(DecisionModelOptions, desiredDecision);
             ReconcileAiModelOptionsInPlace(AnalysisModelOptions, desiredAnalysis);
-
-            SelectedDecisionModelOption = FindAiModelOption(DecisionModelOptions, preferences.ActiveDecisionModelProfileId);
-            SelectedAnalysisModelOption = FindAiModelOption(AnalysisModelOptions, preferences.ActiveAnalysisModelProfileId);
         }
         finally
         {
             _suppressDetectionPreferenceSave = false;
         }
 
-        _configuredCustomModelCount = customCount;
-        OnPropertyChanged(nameof(ConfiguredAiModelsSummary));
+        PublishAiPreferences();
+    }
 
-        if (notifyListeners)
+    private void PublishAiPreferences()
+    {
+        // A queued save holds a newer choice than the loaded one. The last save to finish publishes the result.
+        if (_disposed || _pendingAiPreferenceSaves > 0)
+        {
+            return;
+        }
+
+        _suppressDetectionPreferenceSave = true;
+        try
+        {
+            SelectedDecisionModelOption = FindAiModelOption(DecisionModelOptions, _loadedAiPreferences.ActiveDecisionModelProfileId);
+            SelectedAnalysisModelOption = FindAiModelOption(AnalysisModelOptions, _loadedAiPreferences.ActiveAnalysisModelProfileId);
+            StrictRedaction = _loadedAiPreferences.StrictRedaction;
+        }
+        finally
+        {
+            _suppressDetectionPreferenceSave = false;
+        }
+
+        // After a failed first load there is nothing to share, and an empty list would clear the one Inspector loaded itself.
+        if (_hasLoadedAiModels)
         {
             DetectionAiPreferencesChanged?.Invoke(_loadedAiPreferences, _loadedModelProfiles);
         }
@@ -401,7 +382,6 @@ public sealed partial class SettingsViewModel
         }
 
         OnPropertyChanged(nameof(DetectionRulePacksSummary));
-        OnPropertyChanged(nameof(ConfiguredAiModelsSummary));
     }
 
     [RelayCommand]
@@ -411,9 +391,15 @@ public sealed partial class SettingsViewModel
     }
 
     [RelayCommand]
-    private void OpenAiModelsModal()
+    private void ManageAiModels(ModelRoleKind role)
     {
-        RequestOpenAiModelsModal?.Invoke();
+        RequestOpenAiModelsModal?.Invoke(role, false);
+    }
+
+    [RelayCommand]
+    private void AddAiModel(ModelRoleKind role)
+    {
+        RequestOpenAiModelsModal?.Invoke(role, true);
     }
 
     partial void OnSelectedDecisionModelOptionChanged(AiModelOptionItem? value)
@@ -423,9 +409,7 @@ public sealed partial class SettingsViewModel
             return;
         }
 
-        _ = PersistAiModelSelectionAsync(
-            decisionProfileId: value.ProfileId,
-            analysisProfileId: _loadedAiPreferences.ActiveAnalysisModelProfileId);
+        _ = ActivateAiModelAsync(ModelRoleKind.LiveDecision, value.ProfileId);
     }
 
     partial void OnSelectedAnalysisModelOptionChanged(AiModelOptionItem? value)
@@ -435,99 +419,100 @@ public sealed partial class SettingsViewModel
             return;
         }
 
-        _ = PersistAiModelSelectionAsync(
-            decisionProfileId: _loadedAiPreferences.ActiveDecisionModelProfileId,
-            analysisProfileId: value.ProfileId);
+        _ = ActivateAiModelAsync(ModelRoleKind.AnalysisLlm, value.ProfileId);
     }
 
-    private async Task PersistAiModelSelectionAsync(string? decisionProfileId, string? analysisProfileId)
+    partial void OnStrictRedactionChanged(bool value)
     {
-        if (string.Equals(decisionProfileId, _loadedAiPreferences.ActiveDecisionModelProfileId, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(analysisProfileId, _loadedAiPreferences.ActiveAnalysisModelProfileId, StringComparison.OrdinalIgnoreCase))
+        if (_suppressDetectionPreferenceSave || _disposed)
         {
             return;
         }
 
+        _ = SaveAiPreferencesAsync(current => current with { StrictRedaction = value });
+    }
+
+    private async Task<bool> SaveAiPreferencesAsync(Func<UserAiPreferencesDto, UserAiPreferencesDto> change)
+    {
+        Interlocked.Increment(ref _pendingAiPreferenceSaves);
         try
         {
-            var request = new SaveUserAiPreferencesRequest(
-                ActiveDecisionModelProfileId: decisionProfileId,
-                ActiveAnalysisModelProfileId: analysisProfileId,
-                StrictRedaction: _loadedAiPreferences.StrictRedaction);
-
-            IpcResponse response = await _backend.SaveUserAiPreferencesAsync(request);
-            if (_disposed)
+            await _aiModelsLock.WaitAsync();
+            try
             {
-                return;
+                return await SaveAiPreferencesLockedAsync(change);
             }
-
-            if (!response.Success)
+            finally
             {
-                RevertAiModelSelectionUi();
-
-                if (string.Equals(response.ErrorCode, IpcErrorCodes.ElevationRequired, StringComparison.OrdinalIgnoreCase))
-                {
-                    _showToast(Loc.Instance.SettingsTitle, Loc.Instance.CommonElevationCancelled);
-                }
-                else
-                {
-                    _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
-                }
-
-                return;
+                _aiModelsLock.Release();
             }
-
-            UserAiPreferencesDto updated = response.UserAiPreferences
-                ?? new UserAiPreferencesDto(
-                    decisionProfileId,
-                    analysisProfileId,
-                    _loadedAiPreferences.StrictRedaction);
-
-            _loadedAiPreferences = updated;
-            RunOnUiThread(() => DetectionAiPreferencesChanged?.Invoke(_loadedAiPreferences, _loadedModelProfiles));
         }
         catch (OperationCanceledException)
         {
-            RevertAiModelSelectionUi();
+            return false;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            AppDiagnostics.Warning("Settings", $"Failed to save AI model selection: {ex.Message}");
-            RevertAiModelSelectionUi();
+            AppDiagnostics.Warning("Settings", $"Failed to save AI preferences: {ex.Message}");
             if (!_disposed)
             {
                 _showErrorDialog(ex.Message);
             }
+
+            return false;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _pendingAiPreferenceSaves);
+            RunOnUiThread(PublishAiPreferences);
         }
     }
 
-    private void RevertAiModelSelectionUi()
+    private async Task<bool> SaveAiPreferencesLockedAsync(Func<UserAiPreferencesDto, UserAiPreferencesDto> change)
     {
         if (_disposed)
         {
-            return;
+            return false;
         }
 
-        RunOnUiThread(() =>
+        // The three choices are saved together. Saving before the first load would reset the other two.
+        if (!_hasLoadedAiModels && !await LoadAiModelsLockedAsync())
         {
-            if (_disposed)
+            _showErrorDialog(Loc.Instance.CommonError);
+            return false;
+        }
+
+        UserAiPreferencesDto target = change(_loadedAiPreferences);
+        if (target == _loadedAiPreferences)
+        {
+            return true;
+        }
+
+        IpcResponse response = await _backend.SaveUserAiPreferencesAsync(new SaveUserAiPreferencesRequest(
+            target.ActiveDecisionModelProfileId,
+            target.ActiveAnalysisModelProfileId,
+            target.StrictRedaction));
+        if (_disposed)
+        {
+            return false;
+        }
+
+        if (!response.Success)
+        {
+            if (string.Equals(response.ErrorCode, IpcErrorCodes.ElevationRequired, StringComparison.OrdinalIgnoreCase))
             {
-                return;
+                _showToast(Loc.Instance.SettingsTitle, Loc.Instance.CommonElevationCancelled);
+            }
+            else
+            {
+                _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
             }
 
-            _suppressDetectionPreferenceSave = true;
-            try
-            {
-                SelectedDecisionModelOption = FindAiModelOption(DecisionModelOptions, _loadedAiPreferences.ActiveDecisionModelProfileId);
-                SelectedAnalysisModelOption = FindAiModelOption(AnalysisModelOptions, _loadedAiPreferences.ActiveAnalysisModelProfileId);
-            }
-            finally
-            {
-                _suppressDetectionPreferenceSave = false;
-            }
+            return false;
+        }
 
-            DetectionAiPreferencesChanged?.Invoke(_loadedAiPreferences, _loadedModelProfiles);
-        });
+        _loadedAiPreferences = response.UserAiPreferences ?? target;
+        return true;
     }
 
     private static void ReconcileAiModelOptionsInPlace(
