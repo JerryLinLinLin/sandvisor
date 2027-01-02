@@ -4281,6 +4281,41 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
     }
 
     [Fact]
+    public void PatternThatTakesTooLongIsReportedAsACoverageGap()
+    {
+        // Each letter of a long text starts one more possible match, and no match can end.
+        string slowPattern = "a" + string.Concat(Enumerable.Repeat("[ab]{256}", 25)) + "c";
+        string packFile = Path.Combine(_tempRoot, $"slow-{Guid.NewGuid():N}.json");
+        File.WriteAllText(
+            packFile,
+            $$"""
+            {
+              "version": 2,
+              "rules": [
+                {
+                  "id": "Custom.Lab.SlowPattern",
+                  "title": "Custom lab test rule",
+                  "group": "Custom.Lab.SlowPatternGroup",
+                  "groupTitle": "Custom Lab Group",
+                  "severity": "suspicious",
+                  "enabled": true,
+                  "event": "process.start",
+                  "where": { "field": "commandLine", "op": "regex", "value": "{{slowPattern}}" }
+                }
+              ]
+            }
+            """);
+        using var clients = new ModelProtocolClients();
+        SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients, packFile);
+        TelemetryProcessRecord process = RuleStateProcess(8_000, 900, "tool.exe", 0) with { IsTrackedRoot = true, CommandLine = "tool.exe a" };
+        Assert.Null(ReportedGap(pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(1, [process], Files: [], Registry: [], Network: []))));
+
+        TelemetryProcessRecord slow = RuleStateProcess(8_004, 8_000, "tool.exe", 1) with { CommandLine = $"tool.exe {new string('a', 16_000)}" };
+        string? gap = ReportedGap(pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(2, [process, slow], Files: [], Registry: [], Network: [])));
+        Assert.Contains(nameof(OpenGapCauses.PatternTimeLimit), gap, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void OnlyEvictedApiRecordsCountAsLostTelemetry()
     {
         const int QueueCapacity = 20_000;

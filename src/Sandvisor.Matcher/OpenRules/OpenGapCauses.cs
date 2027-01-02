@@ -47,4 +47,7 @@ public enum OpenGapCauses
 
     /// <summary>The guest declined API records under load that no built-in rule reads, but an imported rule may.</summary>
     DeclinedTelemetry = 1 << 12,
+
+    /// <summary>A pattern needed more time than one text may take.</summary>
+    PatternTimeLimit = 1 << 13,
 }
