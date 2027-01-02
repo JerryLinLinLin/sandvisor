@@ -2178,6 +2178,17 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
         if (req is not null)
         {
             ModelProfiles.RemoveAll(p => !p.IsBuiltIn && string.Equals(p.ProfileId, req.ProfileId, StringComparison.OrdinalIgnoreCase));
+
+            // The real service falls back to the built-in model when the active one is deleted.
+            UserAiPreferences = UserAiPreferences with
+            {
+                ActiveDecisionModelProfileId = string.Equals(UserAiPreferences.ActiveDecisionModelProfileId, req.ProfileId, StringComparison.OrdinalIgnoreCase)
+                    ? "builtin-offline"
+                    : UserAiPreferences.ActiveDecisionModelProfileId,
+                ActiveAnalysisModelProfileId = string.Equals(UserAiPreferences.ActiveAnalysisModelProfileId, req.ProfileId, StringComparison.OrdinalIgnoreCase)
+                    ? null
+                    : UserAiPreferences.ActiveAnalysisModelProfileId,
+            };
         }
 
         return new IpcResponse(

@@ -45,7 +45,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     private readonly Action? _openSettings;
     private readonly Action? _openHome;
     private readonly Action<string>? _openSelectedSandboxGeneral;
-    private readonly Action? _openAiModelsModal;
+    private readonly Action<ModelRoleKind>? _openAiModelsModal;
     private readonly Func<Task>? _refreshHostStateAsync;
     private readonly ProcessIconCache _iconCache = new();
     private readonly Dictionary<int, string> _processImagePathsByPid = [];
@@ -98,7 +98,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         Action? openHome = null,
         Action<string>? openSelectedSandboxGeneral = null,
         SandboxLaunchIconCache? launchIconCache = null,
-        Action? openAiModelsModal = null,
+        Action<ModelRoleKind>? openAiModelsModal = null,
         Func<Task>? refreshHostStateAsync = null)
     {
         ArgumentNullException.ThrowIfNull(ui);

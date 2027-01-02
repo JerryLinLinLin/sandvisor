@@ -246,7 +246,7 @@ public sealed partial class InspectorViewModel
     {
         if (_openAiModelsModal is not null)
         {
-            _openAiModelsModal();
+            _openAiModelsModal(ModelRoleKind.LiveDecision);
             return;
         }
 
