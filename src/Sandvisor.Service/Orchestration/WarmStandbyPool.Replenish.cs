@@ -221,7 +221,7 @@ public sealed partial class WarmStandbyPool
                     .PauseVmAsync(systemHandle!, suspensionLevel: "Suspend", reason: null, cancellationToken)
                     .ConfigureAwait(false);
 
-                initialMemoryMb = VmMemoryProcess.TryGetWorkingSetMb(runtimeVmId) ?? 0;
+                initialMemoryMb = VmMemoryProcess.TryGetCommittedMb(runtimeVmId) ?? 0;
             }
 
             bool handedOffAfterPause = false;

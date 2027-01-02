@@ -1515,7 +1515,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         long lastQueryTs = Volatile.Read(ref _lastMemoryQueryTimestamp);
         if (lastQueryTs == 0 || Stopwatch.GetElapsedTime(lastQueryTs) >= s_liveMemoryQueryTtl)
         {
-            int? liveMemoryMb = VmMemoryProcess.TryGetWorkingSetMb(current.Handle.RuntimeVmId);
+            int? liveMemoryMb = VmMemoryProcess.TryGetCommittedMb(current.Handle.RuntimeVmId);
             if (liveMemoryMb.HasValue)
             {
                 Volatile.Write(ref _estimatedMemoryMb, liveMemoryMb.Value);

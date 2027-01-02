@@ -7,7 +7,7 @@ using Sandvisor.Core.Interop;
 namespace Sandvisor.Core.Virtualization;
 
 /// <summary>
-/// Reads how much host RAM a virtual machine occupies. HCS properties do not contain this number for
+/// Reads how much host memory a virtual machine holds. HCS properties do not contain this number for
 /// our VMs, so it comes from the VM's <c>vmmem</c> process, which runs as the account of that VM.
 /// </summary>
 public static class VmMemoryProcess
@@ -15,26 +15,30 @@ public static class VmMemoryProcess
     private const string ProcessName = "vmmem";
 
     /// <summary>
-    /// Returns the working set of the VM in MB, or <see langword="null"/> when its process is not found
-    /// or its owner cannot be read (this needs LocalSystem or an elevated administrator).
+    /// Returns the committed memory of the VM in MB, or <see langword="null"/> when its process is not
+    /// found or its owner cannot be read (this needs LocalSystem or an elevated administrator).
     /// </summary>
-    public static int? TryGetWorkingSetMb(Guid runtimeVmId)
+    /// <remarks>
+    /// The working set is no substitute: Windows can empty it while the VM is paused, and the memory then
+    /// still exists in compressed form or in the page file.
+    /// </remarks>
+    public static int? TryGetCommittedMb(Guid runtimeVmId)
     {
         string vmSid = GetVmSid(runtimeVmId);
-        int? workingSetMb = null;
+        int? committedMb = null;
 
         foreach (Process process in Process.GetProcessesByName(ProcessName))
         {
             using (process)
             {
-                if (workingSetMb is null && IsOwnedBy(process.Id, vmSid))
+                if (committedMb is null && IsOwnedBy(process.Id, vmSid))
                 {
-                    workingSetMb = (int)(process.WorkingSet64 / (1024 * 1024));
+                    committedMb = (int)(process.PrivateMemorySize64 / (1024 * 1024));
                 }
             }
         }
 
-        return workingSetMb;
+        return committedMb;
     }
 
     private static bool IsOwnedBy(int processId, string sid)
