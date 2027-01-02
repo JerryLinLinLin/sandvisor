@@ -26,6 +26,8 @@ internal sealed partial class SandboxRuntimeCoordinator
 {
     private sealed class SandboxAdmissionException(string message) : InvalidOperationException(message);
 
+    private sealed class AppNotFoundInSandboxException(string message) : InvalidOperationException(message);
+
     private readonly record struct VmAdmissionEntry(
         string OwnerSid,
         long NonOvercommitMemoryMb,

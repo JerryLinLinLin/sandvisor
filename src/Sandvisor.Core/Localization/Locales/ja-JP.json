@@ -192,6 +192,7 @@
   "ServiceErr.SandboxNotFound": "サンドボックス「{0}」が見つかりません。",
   "ServiceErr.SandboxRunningStopFirst": "この操作を実行する前に、サンドボックス「{0}」を停止してください。",
   "ServiceErr.SandboxNotRunning": "サンドボックス「{0}」は現在実行されていません。",
+  "ServiceErr.AppNotFoundInSandbox": "サンドボックスに「{0}」が見つかりません。テンプレートにもう一度インストールしてから、やり直してください。",
   "ServiceErr.SandboxPersistentOnly": "この操作はデータ保持サンドボックスでのみサポートされています。",
   "ServiceErr.SandboxCannotRestartEphemeral": "自動消去サンドボックスは停止時に一時ディスクが消去されるため、再起動できません。",
   "ServiceErr.SandboxCannotRestartMaintenance": "編集中のテンプレートは直接再起動できません。代わりに閉じるか確定してください。",

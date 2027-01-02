@@ -1,11 +1,15 @@
 using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.Cli.Infrastructure;
 using Sandvisor.Core.Interop;
+using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Storage;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Software;
 using Sandvisor.Core.Virtualization;
@@ -699,6 +703,105 @@ public sealed class AppsLauncherIntegrationTests : ServiceOrchestratorTestBase
                 ct);
             Assert.True(status.Success, status.ErrorMessage);
             return status.RunningSandboxes!;
+        }
+    }
+
+    [Fact]
+    public async Task AppThatCannotBeFoundInTheSandboxReportsAnErrorInsteadOfOpeningFileExplorer()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        SoftwareTemplateRecord template = await SeedAppTemplateAsync(ct);
+        string guestProfile = Path.Combine(TempRoot, "guest-profile");
+        Directory.CreateDirectory(guestProfile);
+        using var telemetry = new KernelTelemetryCollector(enableEtwSession: false);
+        await using var guest = new GuestControlServer(
+            new TcpListener(IPAddress.Loopback, 0),
+            ensureUserProfileForPathOverride: static _ => new GuestProfileEnsureResult(GuestProfileEnsureStatus.NotALocalUser),
+            resolveGuestUserProfilePathOverride: () => guestProfile,
+            sessionKeyStore: new GuestSessionKeyStore(enableVolatileRegistryPersistence: false),
+            telemetryCollector: telemetry,
+            ownsTelemetryCollector: false);
+        guest.Start();
+        int guestPort = Assert.NotNull(guest.LocalListenPort);
+        bool isGuestReachable = true;
+        var guestClient = new GuestControlClient(
+            NullLogger.Instance,
+            customStreamConnector: async (_, token) =>
+            {
+                if (!isGuestReachable)
+                {
+                    throw new IOException("The sandbox does not answer.");
+                }
+
+                var tcp = new TcpClient();
+                await tcp.ConnectAsync(IPAddress.Loopback, guestPort, token);
+                return tcp.GetStream();
+            });
+
+        var hcs = new HcsComputeManager();
+        using var hcn = new HcnNetworkManager();
+        await using var standby = new WarmStandbyPool(ConfigStore, hcs, hcn, VhdxManager);
+        var runtime = new SandboxRuntimeCoordinator(ConfigStore, hcs, hcn, VhdxManager, standby, guestClient, NullLogger.Instance);
+        Guid vmId = Guid.NewGuid();
+        Assert.NotNull(await guestClient.TryBootstrapSessionKeyAsync(vmId, ct));
+        ActiveSandboxSession session = AddRunningSandbox("eph-missing-app", protectedPasswordBase64: string.Empty);
+
+        Assert.Equal(
+            SandvisorLocalizer.Format("ServiceErr.AppNotFoundInSandbox", "Qzxv"),
+            await LaunchAndGetErrorAsync(session));
+
+        // Neither a search that could not finish nor a sandbox that does not answer says anything about the app, so
+        // the user is not told to install it again. The search for Store apps needs the password, and it fails here
+        // because its working folder is gone.
+        ActiveSandboxSession storeAppSession = AddRunningSandbox(
+            "eph-missing-store-app",
+            BaseImageBuilder.ProtectPassword("unused"));
+        Directory.Delete(guestProfile, recursive: true);
+        Assert.Equal(
+            SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", "My sandbox"),
+            await LaunchAndGetErrorAsync(storeAppSession));
+
+        isGuestReachable = false;
+        Assert.Equal(
+            SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", "My sandbox"),
+            await LaunchAndGetErrorAsync(session));
+        Assert.Null(session.LastLaunchCommand);
+
+        ActiveSandboxSession AddRunningSandbox(string sandboxId, string protectedPasswordBase64)
+        {
+            ActiveSandboxSession added = CreateSyntheticRunningSession(
+                sandboxId: sandboxId,
+                name: "My sandbox",
+                templateId: template.Id,
+                lifecycleMode: LifecycleMode.Ephemeral,
+                vhdxPath: Path.Combine(DataRoot, sandboxId + ".vhdx"),
+                network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                borderAccentHex: "#0066CC",
+                ownerSid: UserASid,
+                isTemplateMaintenance: false,
+                maintenanceTemplateId: null,
+                hasPlan9Device: false,
+                runtimeVmId: vmId,
+                protectedPasswordBase64: protectedPasswordBase64);
+            runtime.RegisterRunningSessionInternal(added);
+            return added;
+        }
+
+        async Task<string> LaunchAndGetErrorAsync(ActiveSandboxSession target)
+        {
+            InvalidOperationException error = await Assert.ThrowsAnyAsync<InvalidOperationException>(
+                () => runtime.HandleLaunchSandboxAsync(
+                    Guid.NewGuid().ToString("N"),
+                    new LaunchSandboxRequest(
+                        TargetPath: null,
+                        Arguments: null,
+                        LifecycleMode: LifecycleMode.Ephemeral,
+                        SandboxId: target.SandboxId,
+                        AppWingetId: "Contoso.Qzxv",
+                        AppDisplayName: "Qzxv"),
+                    new CallerIdentityInfo(ProcessId: 1001, Sid: UserASid, IsElevatedAdmin: false),
+                    ct));
+            return error.Message;
         }
     }
 

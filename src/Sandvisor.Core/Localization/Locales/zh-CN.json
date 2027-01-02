@@ -192,6 +192,7 @@
   "ServiceErr.SandboxNotFound": "未找到沙盒“{0}”。",
   "ServiceErr.SandboxRunningStopFirst": "请先停止运行中的沙盒“{0}”后再执行此操作。",
   "ServiceErr.SandboxNotRunning": "沙盒“{0}”当前未运行。",
+  "ServiceErr.AppNotFoundInSandbox": "在沙盒中找不到“{0}”。请在模板中重新安装该应用，然后再试。",
   "ServiceErr.SandboxPersistentOnly": "仅保留数据的沙盒支持此操作。",
   "ServiceErr.SandboxCannotRestartEphemeral": "自动清理的沙盒停止后会直接清除数据，不支持重启。",
   "ServiceErr.SandboxCannotRestartMaintenance": "正在编辑的模板不支持直接重启，请关闭或完成锁定后再重新打开。",

@@ -14,7 +14,7 @@ internal static class GuestAppLaunchResolver
     private const int MaxStartMenuShortcuts = 400;
     private const int MaxStartMenuDepth = 4;
 
-    internal static async Task<IReadOnlyList<DiscoveredStartApp>> DiscoverStartAppsAsync(
+    internal static async Task<(IReadOnlyList<DiscoveredStartApp> Apps, bool IsIncomplete)> DiscoverStartAppsAsync(
         GuestCommandExecutor commandExecutor,
         string guestUsername,
         string? guestPassword,
@@ -24,6 +24,7 @@ internal static class GuestAppLaunchResolver
     {
         var discovered = new List<DiscoveredStartApp>();
         var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool isIncomplete = false;
 
         if (OperatingSystem.IsWindows())
         {
@@ -45,7 +46,7 @@ internal static class GuestAppLaunchResolver
 
             if (!string.IsNullOrEmpty(guestPassword))
             {
-                await AppendAppxStartAppsBestEffortAsync(
+                isIncomplete = !await TryAppendAppxStartAppsAsync(
                     commandExecutor,
                     guestUsername,
                     guestPassword,
@@ -55,7 +56,7 @@ internal static class GuestAppLaunchResolver
             }
         }
 
-        return discovered;
+        return (discovered, isIncomplete);
     }
 
     internal static IReadOnlyList<DiscoveredStartApp> DiscoverStartMenuShortcutsFromDirectories(
@@ -100,7 +101,7 @@ internal static class GuestAppLaunchResolver
         string profileRoot,
         CancellationToken cancellationToken)
     {
-        IReadOnlyList<DiscoveredStartApp> discovered = await DiscoverStartAppsAsync(
+        (IReadOnlyList<DiscoveredStartApp> discovered, bool isIncomplete) = await DiscoverStartAppsAsync(
             commandExecutor,
             request.GuestUsername,
             request.GuestPassword,
@@ -130,7 +131,8 @@ internal static class GuestAppLaunchResolver
         return new ResolveGuestAppLaunchResult(
             Found: false,
             LaunchTarget: null,
-            DiagnosticMessage: $"No launchable Start Menu shortcut or AppX entry matched '{displayName}'.");
+            DiagnosticMessage: $"No launchable Start Menu shortcut or AppX entry matched '{displayName}'.",
+            IsIncomplete: isIncomplete);
     }
 
     private static void ScanShortcutDirectory(
@@ -248,7 +250,7 @@ internal static class GuestAppLaunchResolver
             IsAppx: false));
     }
 
-    private static async Task AppendAppxStartAppsBestEffortAsync(
+    private static async Task<bool> TryAppendAppxStartAppsAsync(
         GuestCommandExecutor commandExecutor,
         string guestUsername,
         string guestPassword,
@@ -272,9 +274,9 @@ internal static class GuestAppLaunchResolver
                 preferInteractiveSession: true,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
-            if (res.ExitCode != 0 || string.IsNullOrWhiteSpace(res.Stdout))
+            if (res.ExitCode != 0 || res.TimedOut || res.Canceled)
             {
-                return;
+                return false;
             }
 
             string[] lines = res.Stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
@@ -311,9 +313,12 @@ internal static class GuestAppLaunchResolver
                     IconIndex: 0,
                     IsAppx: true));
             }
+
+            return true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            return false;
         }
     }
 }

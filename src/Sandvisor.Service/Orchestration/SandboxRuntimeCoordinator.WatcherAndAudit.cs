@@ -2456,6 +2456,15 @@ internal sealed partial class SandboxRuntimeCoordinator
         Exception exception);
 
     [LoggerMessage(
+        EventId = 2073,
+        Level = LogLevel.Warning,
+        Message = "New sandbox {SandboxId} could not be removed from the list after its app was not found.")]
+    private static partial void LogNewSandboxCleanupWarning(
+        ILogger logger,
+        string sandboxId,
+        Exception exception);
+
+    [LoggerMessage(
         EventId = 2036,
         Level = LogLevel.Warning,
         Message = "Best-effort HCN endpoint deletion failed for endpoint {EndpointId}.")]

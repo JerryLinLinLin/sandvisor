@@ -341,7 +341,8 @@ public sealed record ResolveGuestAppLaunchRequest(
 public sealed record ResolveGuestAppLaunchResult(
     bool Found,
     GuestAppLaunchTarget? LaunchTarget = null,
-    string? DiagnosticMessage = null);
+    string? DiagnosticMessage = null,
+    bool IsIncomplete = false);
 
 public sealed record AppShortcutManifestEntry(
     string AppId,

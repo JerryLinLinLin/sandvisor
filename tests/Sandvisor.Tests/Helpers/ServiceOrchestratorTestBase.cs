@@ -324,7 +324,8 @@ public abstract class ServiceOrchestratorTestBase : IAsyncDisposable
         bool? canSaveVmState = null,
         string? guestAgentExecutablePath = null,
         string? guestRailTrackerPipeName = null,
-        Guid? runtimeVmId = null)
+        Guid? runtimeVmId = null,
+        string protectedPasswordBase64 = "")
     {
         var tunnel = new LoopbackHvSocketTunnel(
             static _ => Task.FromResult<Stream>(new MemoryStream()),
@@ -349,7 +350,7 @@ public abstract class ServiceOrchestratorTestBase : IAsyncDisposable
             effectiveNetwork: network,
             borderAccentHex: borderAccentHex,
             guestUsername: SandvisorConstants.DefaultGuestUsername,
-            protectedPasswordBase64: string.Empty,
+            protectedPasswordBase64: protectedPasswordBase64,
             ownerSid: ownerSid,
             isTemplateMaintenance: isTemplateMaintenance,
             maintenanceTemplateId: maintenanceTemplateId,

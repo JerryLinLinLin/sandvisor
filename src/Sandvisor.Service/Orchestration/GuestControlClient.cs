@@ -1918,6 +1918,11 @@ internal sealed partial class GuestControlClient
         }
 
         ResolveGuestAppLaunchResult raw = response.ResolvedAppLaunch;
+        if (!raw.Found && raw.IsIncomplete)
+        {
+            return null;
+        }
+
         if (!raw.Found || raw.LaunchTarget is null)
         {
             return new ResolveGuestAppLaunchResult(Found: false, LaunchTarget: null);
