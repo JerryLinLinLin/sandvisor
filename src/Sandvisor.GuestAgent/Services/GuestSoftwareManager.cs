@@ -23,6 +23,9 @@ internal sealed partial class GuestSoftwareManager
     private const int SoftwareIconSize = 96;
     private const int MaxDiagnosticTailChars = 4096;
 
+    // Together with the longest WinGet run this stays below the host's limit for the whole operation.
+    private static readonly TimeSpan s_detachedInstallerTimeout = TimeSpan.FromMinutes(4);
+
     private readonly GuestCommandExecutor _commandExecutor;
     private readonly Func<bool> _isGuestServiceRuntime;
     private readonly ILogger? _logger;
@@ -279,12 +282,29 @@ internal sealed partial class GuestSoftwareManager
         string? installedVersion = null;
         if (succeeded)
         {
-            installedVersion = await TryQuerySingleWingetInstalledVersionAsync(
+            DetachedInstallerOutcome detachedInstaller = await DetachedInstallerMonitor.WaitForExitAsync(
+                DetachedInstallerMonitor.WingetDownloadFolder,
+                s_detachedInstallerTimeout,
+                cancellationToken).ConfigureAwait(false);
+
+            (installedVersion, bool isMissing) = await TryQuerySingleWingetInstalledVersionAsync(
                 wingetExe,
                 wingetId,
                 request.GuestUsername,
                 request.GuestPassword,
                 cancellationToken).ConfigureAwait(false);
+
+            if (GetDetachedInstallerError(detachedInstaller, isMissing) is { } detachedInstallerError)
+            {
+                return new GuestSoftwareOpResult(
+                    WingetId: wingetId,
+                    Kind: request.Kind,
+                    Succeeded: false,
+                    ExitCode: WingetExitCodes.ShellExecInstallFailed,
+                    ErrorCode: detachedInstallerError,
+                    DiagnosticTail: combinedOutput,
+                    DurationMs: sw.ElapsedMilliseconds);
+            }
         }
 
         return new GuestSoftwareOpResult(
@@ -299,6 +319,17 @@ internal sealed partial class GuestSoftwareManager
             DiagnosticTail: combinedOutput,
             DurationMs: sw.ElapsedMilliseconds);
     }
+
+    /// <summary>
+    /// WinGet did not see how a detached installer ended, so its success code says nothing about the app.
+    /// An installer that had to be ended has failed, also when an older version of the app is still there.
+    /// </summary>
+    internal static string? GetDetachedInstallerError(DetachedInstallerOutcome outcome, bool isAppMissing) => outcome switch
+    {
+        DetachedInstallerOutcome.TimedOut => IpcErrorCodes.Timeout,
+        DetachedInstallerOutcome.Exited when isAppMissing => $"0x{unchecked((uint)WingetExitCodes.ShellExecInstallFailed):X8}",
+        _ => null,
+    };
 
     public async Task<GuestInstalledSoftwareScanResult> ScanInstalledSoftwareAsync(
         GuestSoftwareScanRequest request,
@@ -350,7 +381,7 @@ internal sealed partial class GuestSoftwareManager
             profileRoot,
             request.ExcludedGuestPrefixes);
 
-        IReadOnlyList<DiscoveredStartApp> startApps = await GuestAppLaunchResolver
+        (IReadOnlyList<DiscoveredStartApp> startApps, _) = await GuestAppLaunchResolver
             .DiscoverStartAppsAsync(
                 _commandExecutor,
                 effectiveUsername,
@@ -901,7 +932,10 @@ internal sealed partial class GuestSoftwareManager
         return (false, null);
     }
 
-    private async Task<string?> TryQuerySingleWingetInstalledVersionAsync(
+    /// <summary>
+    /// Asks WinGet for the installed version. A query that fails does not count as a missing app.
+    /// </summary>
+    private async Task<(string? Version, bool IsMissing)> TryQuerySingleWingetInstalledVersionAsync(
         string wingetExe,
         string wingetId,
         string username,
@@ -934,7 +968,7 @@ internal sealed partial class GuestSoftwareManager
 
             if (res.ExitCode != 0)
             {
-                return null;
+                return (null, IsMissing: res.ExitCode == WingetExitCodes.NoApplicationsFound);
             }
 
             Dictionary<string, (string WingetId, string? Version)> map = new(StringComparer.OrdinalIgnoreCase);
@@ -943,7 +977,7 @@ internal sealed partial class GuestSoftwareManager
             {
                 if (string.Equals(id, wingetId, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(ver))
                 {
-                    return ver;
+                    return (ver, IsMissing: false);
                 }
             }
         }
@@ -951,7 +985,7 @@ internal sealed partial class GuestSoftwareManager
         {
         }
 
-        return null;
+        return (null, IsMissing: false);
     }
 
     private async Task PopulateWingetListMapBestEffortAsync(

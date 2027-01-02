@@ -1257,7 +1257,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     string? restartGpuWarning;
                     try
                     {
-                        (restartedSession, launchDescriptor, restartGpuWarning) = await BootNewSessionAsync(
+                        (restartedSession, launchDescriptor, restartGpuWarning, _) = await BootNewSessionAsync(
                             profile: profile,
                             template: template,
                             baseImage: baseImage,
@@ -2564,28 +2564,38 @@ internal sealed partial class SandboxRuntimeCoordinator
                 trackedCopyOp.SandboxId = effectiveProfile.Id;
             }
 
-            return await BootNewSessionWithActivityAsync(
-                requestId: requestId,
-                effectiveProfile: effectiveProfile,
-                template: resolvedTemplate,
-                baseImage: baseImage,
-                resolvedTargets: resolvedTargets,
-                normalizedTargetPaths: normalizedTargetPaths,
-                arguments: launchRequest.Arguments,
-                guestDropFolder: guestDropFolder,
-                trackedCopyOp: trackedCopyOp,
-                caller: caller,
-                claimedStandby: claimedStandby,
-                defaultBehaviorMonitoring: defaultBehaviorMonitoring,
-                defaultApiHooking: defaultApiHooking,
-                disableWindowsSecurity: defaultDisableWindowsSecurity,
-                keepWindowsInBackground: defaultKeepWindowsInBackground,
-                startInBackground: launchRequest.StartInBackground,
-                guestAppLaunch: launchRequest.GuestAppLaunch,
-                appId: launchRequest.AppId,
-                appWingetId: launchRequest.AppWingetId,
-                appDisplayName: launchRequest.AppDisplayName,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await BootNewSessionWithActivityAsync(
+                    requestId: requestId,
+                    effectiveProfile: effectiveProfile,
+                    template: resolvedTemplate,
+                    baseImage: baseImage,
+                    resolvedTargets: resolvedTargets,
+                    normalizedTargetPaths: normalizedTargetPaths,
+                    arguments: launchRequest.Arguments,
+                    guestDropFolder: guestDropFolder,
+                    trackedCopyOp: trackedCopyOp,
+                    caller: caller,
+                    claimedStandby: claimedStandby,
+                    defaultBehaviorMonitoring: defaultBehaviorMonitoring,
+                    defaultApiHooking: defaultApiHooking,
+                    disableWindowsSecurity: defaultDisableWindowsSecurity,
+                    keepWindowsInBackground: defaultKeepWindowsInBackground,
+                    startInBackground: launchRequest.StartInBackground,
+                    guestAppLaunch: launchRequest.GuestAppLaunch,
+                    appId: launchRequest.AppId,
+                    appWingetId: launchRequest.AppWingetId,
+                    appDisplayName: launchRequest.AppDisplayName,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+            catch (AppNotFoundInSandboxException) when (newSandboxLock is not null)
+            {
+                // The template cannot be changed while a saved sandbox uses it, so an empty one left behind here
+                // would stop the user from installing the app again.
+                await DeleteNewSandboxBestEffortAsync(effectiveProfile).ConfigureAwait(false);
+                throw;
+            }
         }
         finally
         {
@@ -2660,7 +2670,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
         try
         {
-            (ActiveSandboxSession launchedSession, GuestLaunchDescriptor launchDescriptor, string? gpuWarning) = await BootNewSessionAsync(
+            (ActiveSandboxSession launchedSession, GuestLaunchDescriptor launchDescriptor, string? gpuWarning, string? appLookupError) = await BootNewSessionAsync(
                 profile: effectiveProfile,
                 template: template,
                 baseImage: baseImage,
@@ -2702,6 +2712,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                 diagnosticTrace: string.Create(
                     CultureInfo.InvariantCulture,
                     $"vmId={launchedSession.ComputeSystemId}\nruntimeVmId={launchedSession.RuntimeVmId:D}\nsandboxId={launchedSession.SandboxId}\ntemplateId={launchedSession.TemplateId}\nmode={launchedSession.LifecycleMode}\nnetwork={launchedSession.EffectiveNetwork.Mode}\nbootPath={bootPath}\ngpu={launchedSession.HasGpuPv}\nrdpPort={launchedSession.RdpTunnel.LocalPort}\nplan9={launchedSession.HasPlan9Device}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(launchedSession.VhdxPath)}"));
+
+            if (appLookupError is not null)
+            {
+                return new IpcResponse(requestId, Success: false, ErrorMessage: appLookupError);
+            }
 
             return new IpcResponse(
                 RequestId: requestId,
@@ -2745,7 +2760,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
     }
 
-    private async Task<(ActiveSandboxSession Session, GuestLaunchDescriptor LaunchDescriptor, string? WarningMessage)> BootNewSessionAsync(
+    private async Task<(ActiveSandboxSession Session, GuestLaunchDescriptor LaunchDescriptor, string? WarningMessage, string? AppLookupError)> BootNewSessionAsync(
         SandboxProfile profile,
         SoftwareTemplateRecord template,
         BaseImageRecord baseImage,
@@ -2782,6 +2797,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             ? profile
             : profile with { Gpu = effectiveGpu };
         string? gpuWarningMessage = null;
+        string? appLookupError = null;
 
         if (!fromStandby && profile.Gpu.Mode != GpuMode.Disabled && !gpuRequested)
         {
@@ -3804,21 +3820,26 @@ internal sealed partial class SandboxRuntimeCoordinator
                 // Only cache discovered launch targets into host state.json from a brand-new clean
                 // ephemeral boot of a sealed template (never from persistent or reused sandboxes).
                 bool allowCacheToState = profile.LifecycleMode == LifecycleMode.Ephemeral && template.IsSealedReadOnly;
-                GuestLaunchDescriptor? lazilyResolved = await TryResolveGuestAppLaunchDescriptorAsync(
-                    vmGuid,
-                    template,
-                    baseImage,
-                    resolvedGuestUsername,
-                    GuestEnvironmentLayout.ResolveProtectedPasswordBase64(template, baseImage),
-                    appId,
-                    appWingetId,
-                    appDisplayName,
-                    caller.Sid,
-                    allowCacheToState,
-                    cancellationToken).ConfigureAwait(false);
-                if (lazilyResolved is not null)
+                try
                 {
-                    launchDescriptor = lazilyResolved;
+                    launchDescriptor = await ResolveGuestAppLaunchDescriptorAsync(
+                        vmGuid,
+                        profile.Name,
+                        template,
+                        baseImage,
+                        resolvedGuestUsername,
+                        GuestEnvironmentLayout.ResolveProtectedPasswordBase64(template, baseImage),
+                        appId,
+                        appWingetId,
+                        appDisplayName,
+                        caller.Sid,
+                        allowCacheToState,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                catch (InvalidOperationException ex) when (restoringSavedState)
+                {
+                    // The saved state is deleted by now, so ending the sandbox here would lose the user's open work.
+                    appLookupError = ex.Message;
                 }
             }
 
@@ -4169,7 +4190,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     copyRoundedMs);
             }
 
-            return (session, launchDescriptor, gpuWarningMessage);
+            return (session, launchDescriptor, gpuWarningMessage, appLookupError);
         }
         finally
         {
@@ -4863,8 +4884,9 @@ internal sealed partial class SandboxRuntimeCoordinator
             else if (!string.IsNullOrWhiteSpace(appWingetId) || !string.IsNullOrWhiteSpace(appDisplayName))
             {
                 // Never persist guest-resolved LaunchTarget back into host state.json from an already-running sandbox.
-                GuestLaunchDescriptor? lazilyResolved = await TryResolveGuestAppLaunchDescriptorAsync(
+                launchDescriptor = await ResolveGuestAppLaunchDescriptorAsync(
                     session.RuntimeVmId,
+                    session.Name,
                     session.Template,
                     session.BaseImage,
                     session.GuestUsername,
@@ -4875,7 +4897,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                     caller.Sid,
                     allowCacheToState: false,
                     cancellationToken).ConfigureAwait(false);
-                launchDescriptor = lazilyResolved ?? SandboxDeliveryPlanner.CreateDefaultExplorerLaunchDescriptor();
             }
             else
             {
@@ -5138,8 +5159,33 @@ internal sealed partial class SandboxRuntimeCoordinator
         return await _configStore.UpsertSandboxAsync(profile, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<GuestLaunchDescriptor?> TryResolveGuestAppLaunchDescriptorAsync(
+    private async Task DeleteNewSandboxBestEffortAsync(SandboxProfile profile)
+    {
+        HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, profile.ActiveVhdxPath, _logger);
+        if (File.Exists(profile.ActiveVhdxPath))
+        {
+            // The sandbox stays in the list, so the user can still delete it.
+            return;
+        }
+
+        HostEnvironmentService.TryDeleteDirectoryBestEffort(
+            Path.Combine(_configStore.SandboxesDirectory, profile.Id),
+            _logger);
+        try
+        {
+            _ = await _configStore.DeleteSandboxAsync(profile.Id, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LogNewSandboxCleanupWarning(_logger, profile.Id, ex);
+        }
+
+        InvokeTelemetryCleanupBestEffort(profile.Id);
+    }
+
+    private async Task<GuestLaunchDescriptor> ResolveGuestAppLaunchDescriptorAsync(
         Guid runtimeVmId,
+        string sandboxName,
         SoftwareTemplateRecord? template,
         BaseImageRecord? baseImage,
         string guestUsername,
@@ -5151,6 +5197,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         bool allowCacheToState,
         CancellationToken cancellationToken)
     {
+        ResolveGuestAppLaunchResult? resolved;
         try
         {
             string? plainPassword = string.IsNullOrWhiteSpace(protectedPasswordBase64)
@@ -5160,7 +5207,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 ? GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(template, baseImage)
                 : null;
 
-            ResolveGuestAppLaunchResult? resolved = await _guestControlClient
+            resolved = await _guestControlClient
                 .ResolveAppLaunchTargetAsync(
                     runtimeVmId,
                     new ResolveGuestAppLaunchRequest(
@@ -5171,35 +5218,45 @@ internal sealed partial class SandboxRuntimeCoordinator
                         ExcludedGuestPrefixes: excludedPrefixes),
                     cancellationToken)
                 .ConfigureAwait(false);
-
-            if (resolved is not { Found: true, LaunchTarget: { } rawTarget }
-                || !GuestAppLaunchTargetValidator.TrySanitize(rawTarget, out GuestAppLaunchTarget? launchTarget, out _)
-                || launchTarget is null)
-            {
-                return null;
-            }
-
-            // Cache the validated launch target onto any saved app entry ONLY from a clean ephemeral boot.
-            if (allowCacheToState && !string.IsNullOrWhiteSpace(appId) && !string.IsNullOrWhiteSpace(callerSid))
-            {
-                await TryCacheResolvedAppLaunchTargetBestEffortAsync(appId.Trim(), callerSid, launchTarget, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            return launchTarget.Kind == GuestAppLaunchKind.Executable
-                ? new GuestLaunchDescriptor(
-                    ExecutablePath: launchTarget.Target,
-                    WorkingDirectory: launchTarget.WorkingDirectory,
-                    Arguments: launchTarget.Arguments)
-                : new GuestLaunchDescriptor(
-                    FilePath: launchTarget.Target,
-                    WorkingDirectory: launchTarget.WorkingDirectory,
-                    Arguments: launchTarget.Arguments);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return null;
+            throw new InvalidOperationException(
+                SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", sandboxName),
+                ex);
         }
+
+        if (resolved is null)
+        {
+            throw new InvalidOperationException(
+                SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", sandboxName));
+        }
+
+        if (resolved is not { Found: true, LaunchTarget: { } rawTarget }
+            || !GuestAppLaunchTargetValidator.TrySanitize(rawTarget, out GuestAppLaunchTarget? launchTarget, out _)
+            || launchTarget is null)
+        {
+            throw new AppNotFoundInSandboxException(SandvisorLocalizer.Format(
+                "ServiceErr.AppNotFoundInSandbox",
+                string.IsNullOrWhiteSpace(appDisplayName) ? appWingetId ?? string.Empty : appDisplayName.Trim()));
+        }
+
+        // Cache the validated launch target onto any saved app entry ONLY from a clean ephemeral boot.
+        if (allowCacheToState && !string.IsNullOrWhiteSpace(appId) && !string.IsNullOrWhiteSpace(callerSid))
+        {
+            await TryCacheResolvedAppLaunchTargetBestEffortAsync(appId.Trim(), callerSid, launchTarget, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        return launchTarget.Kind == GuestAppLaunchKind.Executable
+            ? new GuestLaunchDescriptor(
+                ExecutablePath: launchTarget.Target,
+                WorkingDirectory: launchTarget.WorkingDirectory,
+                Arguments: launchTarget.Arguments)
+            : new GuestLaunchDescriptor(
+                FilePath: launchTarget.Target,
+                WorkingDirectory: launchTarget.WorkingDirectory,
+                Arguments: launchTarget.Arguments);
     }
 
     private async Task TryCacheResolvedAppLaunchTargetBestEffortAsync(

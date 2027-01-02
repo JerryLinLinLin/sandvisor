@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
 using System.IO.Pipes;
@@ -738,6 +739,122 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
         Assert.Contains(builtInEntries, e => e.WingetId == "Microsoft.Outlook");
         Assert.Contains(builtInEntries, e => e.WingetId == "Microsoft.365Copilot");
     }
+
+    [Fact]
+    public async Task InstallerThatRestartedItselfOutsideWingetIsAwaitedAndEndedOnTimeoutOrCancel()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string setupPath = CreateSetupProgram(Path.Combine(_tempRoot, "WinGet"));
+        string downloadFolder = $@"\{Path.GetFileName(_tempRoot)}\WinGet\";
+
+        Assert.Equal(
+            DetachedInstallerOutcome.NotFound,
+            await DetachedInstallerMonitor.WaitForExitAsync(downloadFolder, TimeSpan.FromSeconds(30), ct));
+
+        using (Process installer = StartSetup(setupPath, seconds: 2))
+        {
+            Assert.Equal(
+                DetachedInstallerOutcome.Exited,
+                await DetachedInstallerMonitor.WaitForExitAsync(downloadFolder, TimeSpan.FromSeconds(30), ct));
+            Assert.True(installer.HasExited);
+        }
+
+        using (Process stuckInstaller = StartSetup(setupPath, seconds: 60))
+        {
+            Assert.Equal(
+                DetachedInstallerOutcome.TimedOut,
+                await DetachedInstallerMonitor.WaitForExitAsync(downloadFolder, TimeSpan.Zero, ct));
+            await stuckInstaller.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromSeconds(10), ct);
+        }
+
+        using Process canceledInstaller = StartSetup(setupPath, seconds: 60);
+        using var userCancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => DetachedInstallerMonitor.WaitForExitAsync(downloadFolder, TimeSpan.FromSeconds(30), userCancel.Token));
+        await canceledInstaller.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromSeconds(10), ct);
+    }
+
+    [Fact]
+    public async Task ResultOfAnInstallerThatRestartedItselfDependsOnWhetherTheAppIsThere()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string guestProfile = Path.Combine(_tempRoot, "guest");
+        string setupPath = CreateSetupProgram(guestProfile + DetachedInstallerMonitor.WingetDownloadFolder);
+        using var telemetry = new KernelTelemetryCollector(enableEtwSession: false);
+        await using var guest = new GuestControlServer(
+            new TcpListener(IPAddress.Loopback, 0),
+            ensureUserProfileForPathOverride: static _ => new GuestProfileEnsureResult(GuestProfileEnsureStatus.NotALocalUser),
+            resolveGuestUserProfilePathOverride: () => guestProfile,
+            sessionKeyStore: new GuestSessionKeyStore(enableVolatileRegistryPersistence: false),
+            telemetryCollector: telemetry,
+            ownsTelemetryCollector: false);
+        guest.Start();
+        int guestPort = Assert.NotNull(guest.LocalListenPort);
+        var client = new GuestControlClient(
+            NullLogger.Instance,
+            customStreamConnector: async (_, token) =>
+            {
+                var tcp = new TcpClient();
+                await tcp.ConnectAsync(IPAddress.Loopback, guestPort, token);
+                return tcp.GetStream();
+            });
+        Guid vmId = Guid.NewGuid();
+        Assert.NotNull(await client.TryBootstrapSessionKeyAsync(vmId, ct));
+
+        GuestSoftwareOpResult missing = await InstallAsync($"exit {WingetExitCodes.NoApplicationsFound}");
+        Assert.False(missing.Succeeded);
+        Assert.Equal("0x8A150006", missing.ErrorCode);
+
+        GuestSoftwareOpResult installed = await InstallAsync("type \"%~dp0list.txt\"");
+        Assert.True(installed.Succeeded, installed.DiagnosticTail);
+        Assert.Equal("1.0.0", installed.InstalledVersion);
+
+        // A query that fails says nothing about the app, so the result of WinGet stands.
+        Assert.True((await InstallAsync("exit 1")).Succeeded);
+
+        // An installer that had to be ended has failed, also when an older version is still there.
+        Assert.Equal(
+            IpcErrorCodes.Timeout,
+            GuestSoftwareManager.GetDetachedInstallerError(DetachedInstallerOutcome.TimedOut, isAppMissing: false));
+
+        async Task<GuestSoftwareOpResult> InstallAsync(string listCommand)
+        {
+            string winget = Path.Combine(_tempRoot, "winget.cmd");
+            await File.WriteAllTextAsync(winget, $"@echo off\r\nif \"%1\"==\"list\" {listCommand}\r\n", ct);
+            await File.WriteAllTextAsync(
+                Path.Combine(_tempRoot, "list.txt"),
+                "Name       Id         Version\r\n-----------------------------\r\nVendor App Vendor.App 1.0.0\r\n",
+                ct);
+            using Process installer = StartSetup(setupPath, seconds: 3);
+            GuestSoftwareOpResult result = await client.RunWinGetPackageOpAsync(
+                vmId,
+                new GuestSoftwareOpRequest(
+                    "Vendor.App",
+                    TemplateSoftwareOperationKind.Install,
+                    GuestUsername: "sandvisor",
+                    GuestPassword: "unused",
+                    WingetExecutablePath: winget),
+                ct);
+            Assert.True(installer.HasExited);
+            return result;
+        }
+    }
+
+    private static string CreateSetupProgram(string downloadFolder)
+    {
+        string packageFolder = Path.Combine(downloadFolder, "Vendor.App.1.0");
+        Directory.CreateDirectory(packageFolder);
+        string setupPath = Path.Combine(packageFolder, "setup.exe");
+        File.Copy(Path.Combine(Environment.SystemDirectory, "cmd.exe"), setupPath);
+        return setupPath;
+    }
+
+    private static Process StartSetup(string setupPath, int seconds) => Process.Start(new ProcessStartInfo(setupPath)
+    {
+        Arguments = string.Create(CultureInfo.InvariantCulture, $"/d /c ping -n {seconds + 1} 127.0.0.1 >nul"),
+        CreateNoWindow = true,
+        UseShellExecute = false,
+    })!;
 
     [Fact]
     public async Task OrchestratorSoftwareJobEnforcesHostBounceOrderingConflictsPrivacyCloneAndIconCleanup()

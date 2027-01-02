@@ -192,6 +192,7 @@
   "ServiceErr.SandboxNotFound": "Sandbox '{0}' was not found.",
   "ServiceErr.SandboxRunningStopFirst": "Stop sandbox '{0}' before performing this action.",
   "ServiceErr.SandboxNotRunning": "Sandbox '{0}' is not currently running.",
+  "ServiceErr.AppNotFoundInSandbox": "'{0}' was not found in the sandbox. Install it again in the template, then try again.",
   "ServiceErr.SandboxPersistentOnly": "Only sandboxes set to Keep data support this action.",
   "ServiceErr.SandboxCannotRestartEphemeral": "Auto-clean sandboxes cannot be restarted because their temporary disk is cleared on stop.",
   "ServiceErr.SandboxCannotRestartMaintenance": "A template that is being edited cannot be restarted directly. Close or finalize it instead.",

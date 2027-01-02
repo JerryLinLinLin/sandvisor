@@ -317,7 +317,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         maintCallerSettings.DefaultDropLocation,
                         GuestEnvironmentLayout.ResolveGuestUsername(template, baseImage));
 
-                    (ActiveSandboxSession session, GuestLaunchDescriptor launchDescriptor, _) = await BootNewSessionAsync(
+                    (ActiveSandboxSession session, GuestLaunchDescriptor launchDescriptor, _, _) = await BootNewSessionAsync(
                         profile: maintenanceProfile,
                         template: template,
                         baseImage: baseImage,
@@ -685,7 +685,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 state.Settings.DefaultDropLocation,
                 GuestEnvironmentLayout.ResolveGuestUsername(template, baseImage));
 
-            (ActiveSandboxSession session, _, _) = await BootNewSessionAsync(
+            (ActiveSandboxSession session, _, _, _) = await BootNewSessionAsync(
                 profile: maintenanceProfile,
                 template: template,
                 baseImage: baseImage,
