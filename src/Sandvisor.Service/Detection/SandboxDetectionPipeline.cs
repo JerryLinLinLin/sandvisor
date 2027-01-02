@@ -2078,7 +2078,8 @@ internal sealed partial class SandboxDetectionPipeline
             | OpenGapCauses.ActivityLimit
             | OpenGapCauses.ProcessGraphLimit
             | OpenGapCauses.FileRateLimit
-            | OpenGapCauses.SearchLimit;
+            | OpenGapCauses.SearchLimit
+            | OpenGapCauses.PatternTimeLimit;
         if (causes == OpenGapCauses.DeclinedTelemetry)
         {
             return "The guest declined API records under load that an imported rule may read.";

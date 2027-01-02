@@ -29,6 +29,10 @@ internal sealed partial class OpenExpression
     [ThreadStatic]
     private static int t_checks;
 
+    // Whether this thread gave up on a pattern and left its condition open. The rule may still be decided by others.
+    [ThreadStatic]
+    private static bool t_patternTimedOut;
+
     private readonly Form _form;
     private readonly OpenExpression[] _children = [];
     private readonly Condition? _term;
@@ -113,6 +117,14 @@ internal sealed partial class OpenExpression
         int checks = t_checks;
         t_checks = 0;
         return checks;
+    }
+
+    /// <summary>Returns whether this thread gave up on a pattern since the last call.</summary>
+    internal static bool TakePatternTimeout()
+    {
+        bool timedOut = t_patternTimedOut;
+        t_patternTimedOut = false;
+        return timedOut;
     }
 
     internal static OpenExpression FromLegacy(Condition[] terms, string eventName) =>
@@ -418,19 +430,39 @@ internal sealed partial class OpenExpression
         bool? result = false;
         foreach (Regex pattern in _patterns!)
         {
-            try
+            bool? matched = MatchesPattern(pattern, value);
+            if (matched == true)
             {
-                if (pattern.IsMatch(value))
-                {
-                    return true;
-                }
+                return true;
             }
-            catch (RegexMatchTimeoutException)
+
+            if (matched is null)
             {
                 result = null;
             }
         }
 
+        t_patternTimedOut |= result is null;
         return result;
+    }
+
+    private static bool? MatchesPattern(Regex pattern, string value)
+    {
+        // The limit is wall-clock time, so a busy computer that pauses this thread can exceed it on the shortest
+        // text. A record is evaluated only once, and a pause seldom repeats: try again before the match is lost.
+        const int Attempts = 2;
+        for (int attempt = 0; attempt < Attempts; attempt++)
+        {
+            try
+            {
+                return pattern.IsMatch(value);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                // The pattern keeps the states that it has built, so the next attempt has less to do.
+            }
+        }
+
+        return null;
     }
 }

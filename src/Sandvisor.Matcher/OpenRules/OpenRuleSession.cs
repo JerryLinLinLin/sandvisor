@@ -354,8 +354,14 @@ public sealed class OpenRuleSession
     {
         LastChecks = 1;
         _ = OpenExpression.TakeChecks();
+        _ = OpenExpression.TakePatternTimeout();
         List<OpenHit>? hits = ObserveCore(item, filter, splitBatchId);
         LastChecks += OpenExpression.TakeChecks();
+        if (OpenExpression.TakePatternTimeout())
+        {
+            _runtimeGapCauses |= OpenGapCauses.PatternTimeLimit;
+        }
+
         return hits ?? (IReadOnlyList<OpenHit>)[];
     }
 
