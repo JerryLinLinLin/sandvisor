@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -21,6 +23,7 @@ public static class VmmsCertificate
 
     private const int RsaKeySizeBits = 2048;
     private const int DefaultValidityYears = 10;
+    private const int ComputerNameBufferLength = 512;
     private static readonly TimeSpan s_defaultMinimumRemainingValidity = TimeSpan.FromDays(30);
 
     public static VmmsCertificateResult? FindExistingCertificate(
@@ -108,17 +111,40 @@ public static class VmmsCertificate
     private static string ResolveMachineName(string? machineName)
     {
         return string.IsNullOrWhiteSpace(machineName)
-            ? Environment.MachineName
+            ? GetFullComputerName()
             : machineName.Trim();
     }
 
-    private static bool IsValidVmmsCertificate(
+    /// <summary>
+    /// Gets the name that Windows compares with the certificate when it starts a virtual machine.
+    /// <see cref="Environment.MachineName"/> does not work here: it is cut to 15 bytes and has no DNS suffix.
+    /// </summary>
+    internal static unsafe string GetFullComputerName()
+    {
+        char* buffer = stackalloc char[ComputerNameBufferLength];
+        uint length = ComputerNameBufferLength;
+        if (!Kernel32.GetComputerNameExW(Kernel32.ComputerNameDnsFullyQualified, buffer, ref length))
+        {
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
+        }
+
+        return new string(buffer, 0, (int)length);
+    }
+
+    internal static bool IsValidVmmsCertificate(
         X509Certificate2 certificate,
         string targetMachineName,
         DateTimeOffset utcNow,
         TimeSpan minimumRemainingValidity)
     {
         if (!certificate.HasPrivateKey)
+        {
+            return false;
+        }
+
+        // Virtual machines get read access to the private key of the certificate that is used, so never pick one
+        // that Sandvisor did not create, such as a certificate that a company issued for this computer.
+        if (!string.Equals(certificate.FriendlyName, CertificateFriendlyName, StringComparison.Ordinal))
         {
             return false;
         }
@@ -131,12 +157,9 @@ public static class VmmsCertificate
             return false;
         }
 
-        string simpleName = certificate.GetNameInfo(X509NameType.SimpleName, forIssuer: false);
-        bool subjectMatches =
-            string.Equals(simpleName, targetMachineName, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(certificate.Subject, $"CN={targetMachineName}", StringComparison.OrdinalIgnoreCase);
-
-        if (!subjectMatches)
+        // Windows skips the certificate when this name differs from the name of the computer.
+        string certificateName = certificate.GetNameInfo(X509NameType.DnsName, forIssuer: false);
+        if (!string.Equals(certificateName, targetMachineName, StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
@@ -172,7 +195,11 @@ public static class VmmsCertificate
         return hasServerAuth && hasClientAuth;
     }
 
-    private static X509Certificate2 CreatePersistedMachineCertificate(
+    /// <summary>
+    /// Creates the certificate in memory only. It has no subject alternative name on purpose: Windows would read the
+    /// computer name from there, and a name with characters such as Chinese ones is stored there in encoded form.
+    /// </summary>
+    internal static X509Certificate2 CreateSelfSignedCertificate(
         string machineName,
         DateTimeOffset utcNow)
     {
@@ -206,17 +233,20 @@ public static class VmmsCertificate
                 },
                 critical: false));
 
-        var sanBuilder = new SubjectAlternativeNameBuilder();
-        sanBuilder.AddDnsName(machineName);
-        request.CertificateExtensions.Add(sanBuilder.Build(critical: false));
-
         request.CertificateExtensions.Add(
             new X509SubjectKeyIdentifierExtension(request.PublicKey, critical: false));
 
         DateTimeOffset notBefore = utcNow.AddDays(-1);
         DateTimeOffset notAfter = utcNow.AddYears(DefaultValidityYears);
 
-        using X509Certificate2 ephemeralCertificate = request.CreateSelfSigned(notBefore, notAfter);
+        return request.CreateSelfSigned(notBefore, notAfter);
+    }
+
+    private static X509Certificate2 CreatePersistedMachineCertificate(
+        string machineName,
+        DateTimeOffset utcNow)
+    {
+        using X509Certificate2 ephemeralCertificate = CreateSelfSignedCertificate(machineName, utcNow);
 
         Span<byte> passwordEntropy = stackalloc byte[24];
         RandomNumberGenerator.Fill(passwordEntropy);

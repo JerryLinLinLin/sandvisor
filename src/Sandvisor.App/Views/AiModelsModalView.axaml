@@ -19,39 +19,27 @@
     <Style Selector="Border.AiModelListRow:pointerover">
       <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
     </Style>
-    <Style Selector="Border.AiModelRoleTag">
-      <Setter Property="CornerRadius" Value="5" />
-      <Setter Property="Padding" Value="7,2" />
-      <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
-      <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
-      <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="VerticalAlignment" Value="Center" />
-    </Style>
-    <Style Selector="Border.AiModelRoleTag TextBlock">
-      <Setter Property="FontSize" Value="11.5" />
-      <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
-    </Style>
-    <Style Selector="Button.AiModelDiscloseBtn">
-      <Setter Property="Height" Value="32" />
-      <Setter Property="Padding" Value="10,0" />
-      <Setter Property="CornerRadius" Value="7" />
-      <Setter Property="Background" Value="Transparent" />
-      <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
-      <Setter Property="HorizontalAlignment" Value="Stretch" />
-      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-      <Setter Property="FontSize" Value="12.5" />
-      <Setter Property="FontWeight" Value="Medium" />
-    </Style>
-    <Style Selector="Button.AiModelDiscloseBtn:pointerover">
-      <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
-      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
-    </Style>
-    <Style Selector="Button.AiModelDiscloseBtn TextBlock">
-      <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
-    </Style>
-    <Style Selector="Button.AiModelDiscloseBtn:pointerover TextBlock">
-      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+
+    <!-- Group header above the first protocol of each group. It sits outside the item highlight and ignores clicks. -->
+    <Style Selector="ComboBox.AiModelProtocolField ComboBoxItem">
+      <Setter Property="Template">
+        <ControlTemplate>
+          <StackPanel x:DataType="vm:ModelProtocolOptionItem">
+            <TextBlock Text="{Binding GroupHeader}"
+                       IsVisible="{Binding GroupHeader, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                       IsHitTestVisible="False"
+                       Margin="9,7,9,3"
+                       FontSize="11.5"
+                       Foreground="{DynamicResource InkMutedBrush}" />
+            <ContentPresenter Name="PART_ContentPresenter"
+                              Padding="{TemplateBinding Padding}"
+                              CornerRadius="{TemplateBinding CornerRadius}"
+                              Background="{TemplateBinding Background}"
+                              Content="{TemplateBinding Content}"
+                              ContentTemplate="{TemplateBinding ContentTemplate}" />
+          </StackPanel>
+        </ControlTemplate>
+      </Setter>
     </Style>
   </UserControl.Styles>
 
@@ -89,7 +77,7 @@
             <controls:SvgIcon Kind="ChevronLeft" IconSize="16" />
           </Button>
           <controls:SvgIcon Grid.Column="1"
-                            Kind="Sparkles"
+                            Kind="{Binding RoleIcon}"
                             IconSize="16"
                             Foreground="{DynamicResource AccentTextBrush}"
                             Margin="0,0,9,0"
@@ -112,7 +100,7 @@
         </Grid>
       </Border>
 
-      <!-- BODY: LIST VIEW (Icon-led + Collapsed-by-default Network & Privacy Disclosure) -->
+      <!-- BODY: LIST VIEW (only the models of the open role) -->
       <ScrollViewer Grid.Row="1"
                     IsVisible="{Binding IsShowingList}"
                     HorizontalScrollBarVisibility="Disabled"
@@ -164,26 +152,12 @@
                                         VerticalAlignment="Center" />
                     </Border>
 
-                    <!-- Model display name + compact role tag -->
-                    <Grid Grid.Column="1" ColumnDefinitions="*,Auto" ColumnSpacing="8" HorizontalAlignment="Left" VerticalAlignment="Center">
-                      <TextBlock Grid.Column="0"
-                                 Text="{Binding DisplayName}"
-                                 FontSize="13"
-                                 FontWeight="Medium"
-                                 TextTrimming="CharacterEllipsis"
-                                 VerticalAlignment="Center" />
-                      <Border Grid.Column="1"
-                              Classes="AiModelRoleTag"
-                              ToolTip.Tip="{Binding RoleTooltip}">
-                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                          <controls:SvgIcon Kind="{Binding RoleIcon}"
-                                            IconSize="11.5"
-                                            Foreground="{DynamicResource InkSecondaryBrush}"
-                                            VerticalAlignment="Center" />
-                          <TextBlock Text="{Binding RoleShortLabel}" VerticalAlignment="Center" />
-                        </StackPanel>
-                      </Border>
-                    </Grid>
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding DisplayName}"
+                               FontSize="13"
+                               FontWeight="Medium"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
 
                     <!-- Quiet verification status dot / inline spinner (latency strictly in tooltip) -->
                     <Panel Grid.Column="2" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,4,0">
@@ -254,67 +228,11 @@
 
           <!-- Subtle hint when only built-in baseline exists -->
           <TextBlock IsVisible="{Binding ShowEmptyCustomHint}"
-                     Text="{Binding AiModelsEmptyCustomHint, Source={x:Static loc:Loc.Instance}}"
+                     Text="{Binding EmptyCustomHint}"
                      FontSize="12"
                      Foreground="{DynamicResource InkMutedBrush}"
                      TextWrapping="Wrap"
                      Margin="14,6,14,4" />
-
-          <!-- Hairline divider before Network & Privacy disclosure -->
-          <Border Height="1"
-                  Background="{DynamicResource LineBrush}"
-                  Margin="8,8,8,4" />
-
-          <!-- Collapsed-by-Default Privacy Disclosure (Per-SID Strict Redaction) -->
-          <StackPanel Spacing="8" Margin="4,0">
-            <Button x:Name="AiModelsNetworkPrivacyToggleButton"
-                    Classes="AiModelDiscloseBtn"
-                    Command="{Binding ToggleNetworkPrivacySectionCommand}">
-              <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
-                <controls:SvgIcon Grid.Column="0"
-                                  Kind="Lock"
-                                  IconSize="13.5"
-                                  Margin="0,0,8,0"
-                                  VerticalAlignment="Center" />
-                <TextBlock Grid.Column="1"
-                           Text="{Binding AiModelsNetworkPrivacyTitle, Source={x:Static loc:Loc.Instance}}"
-                           VerticalAlignment="Center" />
-                <Panel Grid.Column="2" VerticalAlignment="Center">
-                  <controls:SvgIcon Kind="ChevronDown"
-                                    IconSize="14"
-                                    IsVisible="{Binding IsNetworkPrivacyExpanded}" />
-                  <controls:SvgIcon Kind="ChevronRight"
-                                    IconSize="14"
-                                    IsVisible="{Binding !IsNetworkPrivacyExpanded}" />
-                </Panel>
-              </Grid>
-            </Button>
-
-            <Border x:Name="AiModelsNetworkPrivacyPanel"
-                    IsVisible="{Binding IsNetworkPrivacyExpanded}"
-                    CornerRadius="8"
-                    Padding="14,12"
-                    Margin="4,0,4,2"
-                    Background="{DynamicResource SubtleBgBrush}"
-                    BorderBrush="{DynamicResource LineBrush}"
-                    BorderThickness="1">
-              <!-- Per-SID Strict Redaction Toggle -->
-              <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
-                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                  <TextBlock Text="{Binding AiModelsStrictRedactionLabel, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="12.5"
-                             Foreground="{DynamicResource InkBrush}"
-                             VerticalAlignment="Center" />
-                  <controls:InfoTip Tip="{Binding AiModelsStrictRedactionTip, Source={x:Static loc:Loc.Instance}}" />
-                </StackPanel>
-                <ToggleButton x:Name="AiModelsStrictRedactionToggle"
-                              Grid.Column="1"
-                              Classes="FlatToggle"
-                              IsEnabled="{Binding !IsSavingPreferences}"
-                              IsChecked="{Binding StrictRedaction}" />
-              </Grid>
-            </Border>
-          </StackPanel>
         </StackPanel>
       </ScrollViewer>
 
@@ -325,7 +243,7 @@
                     VerticalScrollBarVisibility="Auto">
         <StackPanel Margin="20,16" Spacing="12">
 
-          <!-- Connection (Cloud | Local) & Purpose (Live decision | Analysis) -->
+          <!-- Connection (Cloud | Local) + Protocol -->
           <Grid ColumnDefinitions="*,14,*">
             <StackPanel Grid.Column="0" Spacing="5">
               <TextBlock Text="{Binding AiModelsFieldTransport, Source={x:Static loc:Loc.Instance}}"
@@ -360,46 +278,11 @@
             </StackPanel>
 
             <StackPanel Grid.Column="2" Spacing="5">
-              <TextBlock Text="{Binding AiModelsFieldRole, Source={x:Static loc:Loc.Instance}}"
-                         FontSize="12"
-                         Foreground="{DynamicResource InkSecondaryBrush}" />
-              <Border Classes="SegTrack" HorizontalAlignment="Stretch">
-                <Grid ColumnDefinitions="*,*">
-                  <Button x:Name="AiModelRoleDecisionButton"
-                          Grid.Column="0"
-                          Classes="SegBtn"
-                          Classes.Active="{Binding FormIsDecisionRole}"
-                          Command="{Binding SetFormRoleCommand}"
-                          CommandParameter="decision">
-                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                      <controls:SvgIcon Kind="Activity" IconSize="13" VerticalAlignment="Center" />
-                      <TextBlock Text="{Binding AiModelsRoleDecisionShort, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
-                    </StackPanel>
-                  </Button>
-                  <Button x:Name="AiModelRoleAnalysisButton"
-                          Grid.Column="1"
-                          Classes="SegBtn"
-                          Classes.Active="{Binding FormIsAnalysisRole}"
-                          Command="{Binding SetFormRoleCommand}"
-                          CommandParameter="analysis">
-                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                      <controls:SvgIcon Kind="Sparkles" IconSize="13" VerticalAlignment="Center" />
-                      <TextBlock Text="{Binding AiModelsRoleAnalysisShort, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
-                    </StackPanel>
-                  </Button>
-                </Grid>
-              </Border>
-            </StackPanel>
-          </Grid>
-
-          <!-- Protocol + Display Name -->
-          <Grid ColumnDefinitions="*,14,*">
-            <StackPanel Grid.Column="0" Spacing="5">
               <TextBlock Text="{Binding AiModelsFieldProtocol, Source={x:Static loc:Loc.Instance}}"
                          FontSize="12"
                          Foreground="{DynamicResource InkSecondaryBrush}" />
               <ComboBox x:Name="AiModelProtocolComboBox"
-                        Classes="SelectField"
+                        Classes="SelectField AiModelProtocolField"
                         HorizontalAlignment="Stretch"
                         ItemsSource="{Binding AvailableProtocols}"
                         SelectedItem="{Binding FormSelectedProtocol}">
@@ -410,7 +293,11 @@
                 </ComboBox.ItemTemplate>
               </ComboBox>
             </StackPanel>
-            <StackPanel Grid.Column="2" Spacing="5">
+          </Grid>
+
+          <!-- Display Name + Model ID -->
+          <Grid ColumnDefinitions="*,14,*">
+            <StackPanel Grid.Column="0" Spacing="5">
               <TextBlock Text="{Binding AiModelsFieldName, Source={x:Static loc:Loc.Instance}}"
                          FontSize="12"
                          Foreground="{DynamicResource InkSecondaryBrush}" />
@@ -419,19 +306,17 @@
                        PlaceholderText="{Binding AiModelsFieldNamePlaceholder, Source={x:Static loc:Loc.Instance}}"
                        Text="{Binding FormDisplayName}" />
             </StackPanel>
+            <StackPanel Grid.Column="2" Spacing="5">
+              <TextBlock Text="{Binding AiModelsFieldModelId, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <TextBox x:Name="AiModelIdTextBox"
+                       Classes="Field"
+                       FontFamily="{StaticResource MonoFontFamily}"
+                       PlaceholderText="{Binding FormModelIdPlaceholder}"
+                       Text="{Binding FormModelId}" />
+            </StackPanel>
           </Grid>
-
-          <!-- Model ID -->
-          <StackPanel Spacing="5">
-            <TextBlock Text="{Binding AiModelsFieldModelId, Source={x:Static loc:Loc.Instance}}"
-                       FontSize="12"
-                       Foreground="{DynamicResource InkSecondaryBrush}" />
-            <TextBox x:Name="AiModelIdTextBox"
-                     Classes="Field"
-                     FontFamily="{StaticResource MonoFontFamily}"
-                     PlaceholderText="{Binding FormModelIdPlaceholder}"
-                     Text="{Binding FormModelId}" />
-          </StackPanel>
 
           <!-- Endpoint URL -->
           <StackPanel Spacing="5">
@@ -490,8 +375,11 @@
                       Margin="0,2,0,0" />
           </StackPanel>
 
-          <!-- Admin-gated Private LAN Gateway Authorization -->
-          <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+          <!-- Admin-gated Private LAN Gateway Authorization (local connections only) -->
+          <StackPanel Orientation="Horizontal"
+                      Spacing="6"
+                      VerticalAlignment="Center"
+                      IsVisible="{Binding FormIsLocal}">
             <CheckBox x:Name="AiModelAllowLanCheckBox"
                       IsChecked="{Binding FormAllowPrivateLanGateway}"
                       Content="{Binding AiModelsAllowLanGatewayLabel, Source={x:Static loc:Loc.Instance}}"
