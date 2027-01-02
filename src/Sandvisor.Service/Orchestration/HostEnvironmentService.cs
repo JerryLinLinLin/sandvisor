@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -34,6 +35,10 @@ internal static partial class HostEnvironmentService
             LogPrerequisiteWarning(logger, "VmmsCertificate", ex);
         }
         catch (UnauthorizedAccessException ex)
+        {
+            LogPrerequisiteWarning(logger, "VmmsCertificate", ex);
+        }
+        catch (Win32Exception ex)
         {
             LogPrerequisiteWarning(logger, "VmmsCertificate", ex);
         }
