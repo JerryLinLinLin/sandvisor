@@ -29,10 +29,10 @@ internal sealed partial class SandboxRuntimeCoordinator
     private Action<string, IReadOnlyList<PreVerifiedLaunchFileInput>>? _onPreVerifiedLaunchFilesRecorded;
     private Action<string, StaticCapabilityProfile, string?, string?>? _onStaticCapabilityProfileRecorded;
     private Action<string, IReadOnlyList<string>?>? _onMappedHostPathPrefixesUpdated;
-    private Func<string, OfflineDiskSignatureSnapshot?>? _offlineDiskSignatureInspector;
-    private Func<string, long, StaticCapabilityProfile?>? _offlineDiskStaticInspector;
+    private Func<Stream, OfflineDiskSignatureSnapshot?>? _offlineDiskSignatureInspector;
+    private Func<string, Stream, StaticCapabilityProfile?>? _offlineDiskStaticInspector;
 
-    internal Func<string, long, StaticCapabilityProfile?>? OfflineDiskStaticInspector => _offlineDiskStaticInspector;
+    internal Func<string, Stream, StaticCapabilityProfile?>? OfflineDiskStaticInspector => _offlineDiskStaticInspector;
 
     internal void AttachTelemetryPreVerifiedLaunchFilesHook(
         Action<string, IReadOnlyList<PreVerifiedLaunchFileInput>> onPreVerifiedLaunchFilesRecorded)
@@ -56,14 +56,14 @@ internal sealed partial class SandboxRuntimeCoordinator
     }
 
     internal void AttachOfflineDiskSignatureInspector(
-        Func<string, OfflineDiskSignatureSnapshot?> inspector)
+        Func<Stream, OfflineDiskSignatureSnapshot?> inspector)
     {
         ArgumentNullException.ThrowIfNull(inspector);
         _offlineDiskSignatureInspector = inspector;
     }
 
     internal void AttachOfflineDiskStaticInspector(
-        Func<string, long, StaticCapabilityProfile?> inspector)
+        Func<string, Stream, StaticCapabilityProfile?> inspector)
     {
         ArgumentNullException.ThrowIfNull(inspector);
         _offlineDiskStaticInspector = inspector;
@@ -949,7 +949,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         string requestId,
         string? sandboxId,
         CallerIdentityInfo caller,
-        Func<ActiveSandboxSession, CancellationToken, Task> runPreTeardownOfflineScanAsync,
+        Func<ActiveSandboxSession, CancellationToken, Task<string?>> runPreTeardownOfflineScanAsync,
         Func<string, string, CallerIdentityInfo, CancellationToken, Task<IpcResponse>> runStoppedOfflineScanFallbackAsync,
         Func<string, string, CallerIdentityInfo, CancellationToken, Task<IpcResponse>> buildStoppedSummaryResponseAsync,
         CancellationToken cancellationToken)
@@ -974,6 +974,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
         bool wasRunning = false;
         Exception? offlineScanError = null;
+        string? offlineScanWarning = null;
 
         using (IDisposable sandboxLock = await AcquireSandboxLockWithRebootDrainAsync(
             trimmedId,
@@ -1016,7 +1017,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         {
                             try
                             {
-                                await runPreTeardownOfflineScanAsync(stoppedSession, ct).ConfigureAwait(false);
+                                offlineScanWarning = await runPreTeardownOfflineScanAsync(stoppedSession, ct).ConfigureAwait(false);
                             }
                             catch (Exception ex) when (ex is not OutOfMemoryException)
                             {
@@ -1051,8 +1052,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
 
         return summaryResp.Success
-            ? summaryResp
-            : new IpcResponse(requestId, Success: true);
+            ? summaryResp with { WarningMessage = offlineScanWarning }
+            : new IpcResponse(requestId, Success: true, WarningMessage: offlineScanWarning);
     }
 
     public async Task<IpcResponse> HandleRestartSandboxAsync(

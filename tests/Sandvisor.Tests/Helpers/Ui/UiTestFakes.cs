@@ -173,6 +173,8 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
 
     public string? LaunchWarningMessage { get; set; }
 
+    public string? DiskScanWarningMessage { get; set; }
+
     public Queue<BuildProgressInfo> BuildProgressSequence { get; } = new();
 
     public Queue<BuildProgressInfo> TemplateBuildProgressSequence { get; } = new();
@@ -3654,7 +3656,8 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             request.RequestId,
             Success: true,
             Telemetry: updated,
-            TelemetrySummary: summary);
+            TelemetrySummary: summary,
+            WarningMessage: DiskScanWarningMessage);
     }
 
     private IpcResponse HandleBuildBaseImage(IpcRequest request)

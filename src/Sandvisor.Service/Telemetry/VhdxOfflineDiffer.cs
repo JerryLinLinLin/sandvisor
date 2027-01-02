@@ -43,7 +43,9 @@ internal sealed record OfflineDiffResult(
     IReadOnlySet<string>? PeHeaderPaths = null,
     IReadOnlySet<string>? SystemVersionDowngradePaths = null,
     IReadOnlyDictionary<string, StaticCapabilityProfile>? OfflineStaticProfilesByPath = null,
-    IReadOnlyDictionary<string, OfflineDiskFileDiff>? FileDiffsByPath = null)
+    IReadOnlyDictionary<string, OfflineDiskFileDiff>? FileDiffsByPath = null,
+    int UnreadableFileCount = 0,
+    string? FirstReadError = null)
 {
     public bool TryGetFileEntropy(string? guestPath, out double entropy)
     {
@@ -194,7 +196,9 @@ internal sealed class VhdxOfflineDiffer
         HashSet<string> PeHeaderPaths,
         HashSet<string> SystemVersionDowngradePaths,
         Dictionary<string, StaticCapabilityProfile> StaticProfilesByPath,
-        Dictionary<string, OfflineDiskFileDiff> FileDiffsByPath);
+        Dictionary<string, OfflineDiskFileDiff> FileDiffsByPath,
+        int UnreadableFileCount,
+        string? FirstReadError);
 
     private const int MaxFileEvents = 5000;
     private const long MaxHashFileBytes = 64L * 1024 * 1024;
@@ -339,8 +343,8 @@ internal sealed class VhdxOfflineDiffer
         string? expectedGuestAgentSha256 = null,
         string? guestAgentServiceName = null,
         bool includeRegistryDiff = false,
-        Func<string, OfflineDiskSignatureSnapshot?>? offlineSignatureInspector = null,
-        Func<string, long, StaticCapabilityProfile?>? offlineStaticInspector = null,
+        Func<Stream, OfflineDiskSignatureSnapshot?>? offlineSignatureInspector = null,
+        Func<string, Stream, StaticCapabilityProfile?>? offlineStaticInspector = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(activeVhdxPath);
@@ -375,8 +379,10 @@ internal sealed class VhdxOfflineDiffer
                     (baselineFiles, baselineRegistrySnapshot) = await Task.Run(
                         () =>
                         {
+                            using var templateReader = new NtfsVolumeReader(templateMount.VolumeRootPath);
                             Dictionary<string, BaselineFileEntry>? capturedFiles = CaptureBaselineFiles(
                                 templateMount.VolumeRootPath,
+                                templateReader.OpenRead,
                                 additionalExcludedPrefixes,
                                 baselineTimeoutCts.Token,
                                 cancellationToken);
@@ -414,8 +420,10 @@ internal sealed class VhdxOfflineDiffer
         return await Task.Run(
             () =>
             {
+                using var activeReader = new NtfsVolumeReader(activeMount.VolumeRootPath);
                 DiffFilesOutput diffOutput = DiffFiles(
                     activeMount.VolumeRootPath,
+                    activeReader.OpenRead,
                     baselineFiles,
                     createdAfterUtc,
                     additionalExcludedPrefixes,
@@ -427,6 +435,7 @@ internal sealed class VhdxOfflineDiffer
 
                 return BuildForensicDiffResult(
                     activeMount.VolumeRootPath,
+                    activeReader.OpenRead,
                     diffOutput,
                     baselineRegistrySnapshot,
                     guestAgentExecutablePath,
@@ -470,8 +479,8 @@ internal sealed class VhdxOfflineDiffer
         string? expectedGuestAgentSha256 = null,
         string? guestAgentServiceName = null,
         bool includeRegistryDiff = false,
-        Func<string, OfflineDiskSignatureSnapshot?>? offlineSignatureInspector = null,
-        Func<string, long, StaticCapabilityProfile?>? offlineStaticInspector = null,
+        Func<Stream, OfflineDiskSignatureSnapshot?>? offlineSignatureInspector = null,
+        Func<string, Stream, StaticCapabilityProfile?>? offlineStaticInspector = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(activeRootDir);
@@ -482,7 +491,7 @@ internal sealed class VhdxOfflineDiffer
         {
             using var baselineTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             baselineTimeoutCts.CancelAfter(s_baselineScanTimeout);
-            baselineFiles = CaptureBaselineFiles(templateRootDir, additionalExcludedPrefixes, baselineTimeoutCts.Token, cancellationToken);
+            baselineFiles = CaptureBaselineFiles(templateRootDir, OpenFile, additionalExcludedPrefixes, baselineTimeoutCts.Token, cancellationToken);
             if (includeRegistryDiff)
             {
                 baselineRegistrySnapshot = CaptureRegistrySnapshotBestEffort(
@@ -498,6 +507,7 @@ internal sealed class VhdxOfflineDiffer
 
         DiffFilesOutput diffOutput = DiffFiles(
             activeRootDir,
+            OpenFile,
             baselineFiles,
             createdAfterUtc,
             additionalExcludedPrefixes,
@@ -509,6 +519,7 @@ internal sealed class VhdxOfflineDiffer
 
         return BuildForensicDiffResult(
             activeRootDir,
+            OpenFile,
             diffOutput,
             baselineRegistrySnapshot,
             guestAgentExecutablePath,
@@ -521,6 +532,7 @@ internal sealed class VhdxOfflineDiffer
 
     private static OfflineDiffResult BuildForensicDiffResult(
         string activeVolumeRoot,
+        Func<string, Stream> openRead,
         DiffFilesOutput diffOutput,
         OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? baselineRegistrySnapshot,
         string? guestAgentExecutablePath,
@@ -539,6 +551,7 @@ internal sealed class VhdxOfflineDiffer
         {
             (binaryTampered, binaryTamperDetail, observedSha256) = VerifyGuestAgentBinaryOnVolume(
                 activeVolumeRoot,
+                openRead,
                 guestAgentExecutablePath,
                 expectedGuestAgentSha256,
                 scanToken);
@@ -581,7 +594,9 @@ internal sealed class VhdxOfflineDiffer
             PeHeaderPaths: diffOutput.PeHeaderPaths.Count > 0 ? diffOutput.PeHeaderPaths : null,
             SystemVersionDowngradePaths: diffOutput.SystemVersionDowngradePaths.Count > 0 ? diffOutput.SystemVersionDowngradePaths : null,
             OfflineStaticProfilesByPath: diffOutput.StaticProfilesByPath.Count > 0 ? diffOutput.StaticProfilesByPath : null,
-            FileDiffsByPath: diffOutput.FileDiffsByPath.Count > 0 ? diffOutput.FileDiffsByPath : null);
+            FileDiffsByPath: diffOutput.FileDiffsByPath.Count > 0 ? diffOutput.FileDiffsByPath : null,
+            UnreadableFileCount: diffOutput.UnreadableFileCount,
+            FirstReadError: diffOutput.FirstReadError);
     }
 
     private static OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? CaptureRegistrySnapshotBestEffort(
@@ -609,6 +624,7 @@ internal sealed class VhdxOfflineDiffer
 
     private static (bool Tampered, string? Detail, string? ObservedSha256) VerifyGuestAgentBinaryOnVolume(
         string volumeRoot,
+        Func<string, Stream> openRead,
         string guestAgentExecutablePath,
         string expectedSha256,
         CancellationToken cancellationToken)
@@ -637,6 +653,7 @@ internal sealed class VhdxOfflineDiffer
         }
 
         string? actualSha256 = TryComputeFileSha256AndEntropy(
+            openRead,
             fullPath,
             MaxHashFileBytes,
             computeEntropy: false,
@@ -645,12 +662,13 @@ internal sealed class VhdxOfflineDiffer
             out _,
             out _,
             out _,
-            out _);
+            out _,
+            out string? readError);
         if (string.IsNullOrWhiteSpace(actualSha256))
         {
             return (
                 true,
-                $"GuestAgent binary '{guestAgentExecutablePath}' could not be hashed on the offline sandbox disk.",
+                $"GuestAgent binary '{guestAgentExecutablePath}' could not be hashed on the offline sandbox disk: {readError ?? "the file is too large"}",
                 null);
         }
 
@@ -807,6 +825,7 @@ internal sealed class VhdxOfflineDiffer
 
     private static Dictionary<string, BaselineFileEntry>? CaptureBaselineFiles(
         string rootDir,
+        Func<string, Stream> openRead,
         IReadOnlyList<string>? additionalExcludedPrefixes,
         CancellationToken scanToken,
         CancellationToken callerToken)
@@ -822,7 +841,7 @@ internal sealed class VhdxOfflineDiffer
                     string guestPath = ToGuestPath(relativePath);
                     BinaryFileVersion? fileVersion = null;
                     if (IsSystem32OrSysWow64BinaryPath(relativePath)
-                        && TryReadBinaryFileVersion(fileInfo.FullName, out BinaryFileVersion parsedVersion))
+                        && TryReadBinaryFileVersion(openRead, fileInfo.FullName, out BinaryFileVersion parsedVersion))
                     {
                         fileVersion = parsedVersion;
                     }
@@ -848,12 +867,13 @@ internal sealed class VhdxOfflineDiffer
 
     private static DiffFilesOutput DiffFiles(
         string activeRootDir,
+        Func<string, Stream> openRead,
         Dictionary<string, BaselineFileEntry>? templateFiles,
         DateTimeOffset createdAfterUtc,
         IReadOnlyList<string>? additionalExcludedPrefixes,
         IReadOnlyDictionary<string, CopiedInBaselineEntry>? copiedInBaselineFiles,
-        Func<string, OfflineDiskSignatureSnapshot?>? offlineSignatureInspector,
-        Func<string, long, StaticCapabilityProfile?>? offlineStaticInspector,
+        Func<Stream, OfflineDiskSignatureSnapshot?>? offlineSignatureInspector,
+        Func<string, Stream, StaticCapabilityProfile?>? offlineStaticInspector,
         CancellationToken scanToken,
         CancellationToken callerToken)
     {
@@ -876,6 +896,8 @@ internal sealed class VhdxOfflineDiffer
         const int MaxOfflineSignatureFiles = 256;
         const long MaxOfflineSignatureTotalBytes = 256L * 1024 * 1024;
         DateTime thresholdUtc = createdAfterUtc.UtcDateTime;
+        int unreadableFileCount = 0;
+        string? firstReadError = null;
 
         try
         {
@@ -895,6 +917,7 @@ internal sealed class VhdxOfflineDiffer
                     double? precomputedEntropy = null;
                     bool precomputedHeaderLost = false;
                     bool precomputedIsPeHeader = false;
+                    string? readError = null;
                     bool isSparse = (fileInfo.Attributes & FileAttributes.SparseFile) != 0;
 
                     // Filter unmodified host-copied input files from offline artifacts while still reporting
@@ -913,6 +936,7 @@ internal sealed class VhdxOfflineDiffer
                                 && totalCopiedInHashedBytes <= MaxTotalCopiedInHashedBytes - fileInfo.Length)
                             {
                                 precomputedSha256 = TryComputeFileSha256AndEntropy(
+                                    openRead,
                                     fileInfo.FullName,
                                     MaxCopiedInHashFileBytes,
                                     computeEntropy: true,
@@ -921,7 +945,8 @@ internal sealed class VhdxOfflineDiffer
                                     out long copiedHashedBytes,
                                     out precomputedEntropy,
                                     out precomputedHeaderLost,
-                                    out precomputedIsPeHeader);
+                                    out precomputedIsPeHeader,
+                                    out readError);
                                 totalCopiedInHashedBytes += copiedHashedBytes;
 
                                 if (precomputedSha256 is not null
@@ -989,6 +1014,7 @@ internal sealed class VhdxOfflineDiffer
                         && totalHashedBytes + fileInfo.Length <= MaxTotalHashedBytes)
                     {
                         sha256 = TryComputeFileSha256AndEntropy(
+                            openRead,
                             fileInfo.FullName,
                             MaxHashFileBytes,
                             computeEntropy: true,
@@ -999,8 +1025,15 @@ internal sealed class VhdxOfflineDiffer
                             out long hashedBytes,
                             out entropy,
                             out headerLost,
-                            out isPeHeader);
+                            out isPeHeader,
+                            out readError);
                         totalHashedBytes += hashedBytes;
+                    }
+
+                    if (readError is not null)
+                    {
+                        unreadableFileCount++;
+                        firstReadError ??= $"{guestPath}: {readError}";
                     }
 
                     bool effectiveDocumentHeaderLost = false;
@@ -1029,7 +1062,7 @@ internal sealed class VhdxOfflineDiffer
                         && IsSystem32OrSysWow64BinaryPath(relativePath)
                         && templateFiles.TryGetValue(guestPath, out BaselineFileEntry versionBaseline)
                         && versionBaseline.FileVersion.HasValue
-                        && TryReadBinaryFileVersion(fileInfo.FullName, out BinaryFileVersion activeVersion))
+                        && TryReadBinaryFileVersion(openRead, fileInfo.FullName, out BinaryFileVersion activeVersion))
                     {
                         baselineVersionText = versionBaseline.FileVersion.Value.ToString();
                         activeVersionText = activeVersion.ToString();
@@ -1054,7 +1087,8 @@ internal sealed class VhdxOfflineDiffer
                             totalSignatureBytes += fileInfo.Length;
                             try
                             {
-                                OfflineDiskSignatureSnapshot? sig = offlineSignatureInspector(fileInfo.FullName);
+                                using Stream content = openRead(fileInfo.FullName);
+                                OfflineDiskSignatureSnapshot? sig = offlineSignatureInspector(content);
                                 if (sig is not null)
                                 {
                                     fileSignature = sig;
@@ -1089,7 +1123,8 @@ internal sealed class VhdxOfflineDiffer
                         long inspectStart = Stopwatch.GetTimestamp();
                         try
                         {
-                            StaticCapabilityProfile? inspected = offlineStaticInspector(fileInfo.FullName, fileInfo.Length);
+                            using Stream content = openRead(fileInfo.FullName);
+                            StaticCapabilityProfile? inspected = offlineStaticInspector(fileInfo.Name, content);
                             if (inspected is not null)
                             {
                                 staticProfile = inspected;
@@ -1206,7 +1241,9 @@ internal sealed class VhdxOfflineDiffer
             peHeaderPaths,
             systemVersionDowngradePaths,
             staticProfilesByPath,
-            fileDiffsByPath);
+            fileDiffsByPath,
+            unreadableFileCount,
+            firstReadError);
     }
 
     private static bool IsDeletedUserDocumentCandidatePath(string guestPath)
@@ -1528,7 +1565,10 @@ internal sealed class VhdxOfflineDiffer
         return inSystemDir && IsSignablePeExtension(Path.GetExtension(normalized));
     }
 
-    internal static bool TryReadBinaryFileVersion(string fullFilePath, out BinaryFileVersion version)
+    private static bool TryReadBinaryFileVersion(
+        Func<string, Stream> openRead,
+        string fullFilePath,
+        out BinaryFileVersion version)
     {
         version = default;
         if (string.IsNullOrWhiteSpace(fullFilePath))
@@ -1539,18 +1579,26 @@ internal sealed class VhdxOfflineDiffer
         // Parse VS_FIXEDFILEINFO purely in managed code over a bounded RT_VERSION read
         // instead of Win32 FileVersionInfo.GetVersionInfo (FILE_VER_GET_LOCALISED), so
         // LocalSystem never follows untrusted guest .mui companion symlinks to SMB or host paths.
-        if (!PeStaticInspector.TryReadFixedFileVersion(
-            fullFilePath,
-            out int major,
-            out int minor,
-            out int build,
-            out int revision))
+        try
+        {
+            using Stream content = openRead(fullFilePath);
+            if (!PeStaticInspector.TryReadFixedFileVersion(
+                content,
+                out int major,
+                out int minor,
+                out int build,
+                out int revision))
+            {
+                return false;
+            }
+
+            version = new BinaryFileVersion(major, minor, build, revision);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return false;
         }
-
-        version = new BinaryFileVersion(major, minor, build, revision);
-        return true;
     }
 
     internal static bool HasPeHeaderMagic(ReadOnlySpan<byte> leadingBytes)
@@ -1663,7 +1711,14 @@ internal sealed class VhdxOfflineDiffer
         return false;
     }
 
+    private static FileStream OpenFile(string path) => new(
+        path,
+        FileMode.Open,
+        FileAccess.Read,
+        FileShare.ReadWrite | FileShare.Delete);
+
     private static string? TryComputeFileSha256AndEntropy(
+        Func<string, Stream> openRead,
         string filePath,
         long maxBytes,
         bool computeEntropy,
@@ -1672,21 +1727,17 @@ internal sealed class VhdxOfflineDiffer
         out long bytesReadTotal,
         out double? shannonEntropy,
         out bool documentHeaderLost,
-        out bool isPeHeader)
+        out bool isPeHeader,
+        out string? readError)
     {
+        readError = null;
         bytesReadTotal = 0;
         shannonEntropy = null;
         documentHeaderLost = false;
         isPeHeader = false;
         try
         {
-            using var stream = new FileStream(
-                filePath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete,
-                bufferSize: 65536,
-                FileOptions.SequentialScan);
+            using Stream stream = openRead(filePath);
             using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             Span<long> byteCounts = stackalloc long[256];
             Span<byte> headerBytes = stackalloc byte[8];
@@ -1756,12 +1807,9 @@ internal sealed class VhdxOfflineDiffer
 
             return Convert.ToHexStringLower(hasher.GetHashAndReset());
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return null;
-        }
-        catch (UnauthorizedAccessException)
-        {
+            readError = ex.Message;
             return null;
         }
     }

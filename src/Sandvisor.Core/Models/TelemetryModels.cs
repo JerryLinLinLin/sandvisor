@@ -669,6 +669,16 @@ public sealed record UnifiedBehaviorEvidenceResponse(
     long UnifiedSeq,
     IReadOnlyList<UnifiedBehaviorEvidenceRef> Records);
 
+/// <summary>Facts about exported artifact archives that the user interfaces have to tell the user.</summary>
+public static class ArtifactArchiveFormat
+{
+    /// <summary>
+    /// Password of every exported artifact ZIP, by convention of the malware analysis community. It keeps
+    /// security software and accidental double-clicks away from live samples; it is not a secret.
+    /// </summary>
+    public const string Password = "infected";
+}
+
 public sealed record ExtractArtifactsRequest(
     string SandboxId,
     IReadOnlyList<string>? GuestPaths = null,

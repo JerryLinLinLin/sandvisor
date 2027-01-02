@@ -1753,6 +1753,30 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
     }
 
+    /// <summary>
+    /// Ending the VM without a guest shutdown drops writes that the guest still caches. The disk scan that follows
+    /// would then miss files that an app wrote last.
+    /// </summary>
+    private async Task TryFlushGuestBeforeDiskScanAsync(ActiveSandboxSession session)
+    {
+        if (session.RuntimeVmId == Guid.Empty || session.AgentHealth != GuestAgentHealth.Healthy)
+        {
+            return;
+        }
+
+        try
+        {
+            _ = await _guestControlClient
+                .TryFlushVolumesAsync(session.RuntimeVmId, TimeSpan.FromSeconds(2), CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // The VM still has to end.
+            LogShutdownCleanupError(_logger, session.SandboxId, ex);
+        }
+    }
+
     private async Task<bool> TeardownRunningSessionLockedCoreAsync(
         ActiveSandboxSession session,
         bool calledFromWatcher,
@@ -1836,6 +1860,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                         bool gracefulGuestShutdown = session.LifecycleMode != LifecycleMode.Ephemeral
                             && session.AgentHealth == GuestAgentHealth.Healthy
                             && !session.IsForensicHoldActive;
+                        if (!gracefulGuestShutdown && beforeStoppedTelemetryFinalizationAsync is not null)
+                        {
+                            await TryFlushGuestBeforeDiskScanAsync(session).ConfigureAwait(false);
+                        }
+
                         await ShutdownOrTerminateVmAsync(
                             session.SystemHandle,
                             session.ComputeSystemId,

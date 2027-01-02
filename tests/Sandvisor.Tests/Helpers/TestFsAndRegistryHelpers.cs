@@ -126,6 +126,9 @@ internal sealed class DirectoryVolumeMount(string volumeRootPath) : IOfflineVolu
 {
     public string VolumeRootPath { get; } = volumeRootPath;
 
+    public Stream OpenRead(string fullPath) =>
+        new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+
     public void Dispose()
     {
     }

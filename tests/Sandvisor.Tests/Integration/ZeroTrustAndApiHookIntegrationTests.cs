@@ -1566,7 +1566,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
                     ct);
                 Assert.True(extractResp.Success, extractResp.ErrorMessage);
                 Assert.True(File.Exists(hostZipPath));
-                using (ZipArchive zip = ZipFile.OpenRead(hostZipPath))
+                using (ZipArchive zip = EncryptedZipTestReader.OpenDecrypted(hostZipPath, ArtifactArchiveFormat.Password))
                 {
                     ZipArchiveEntry extractedEntry = Assert.Single(
                         zip.Entries,
@@ -1574,7 +1574,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
                     await using Stream entryStream = extractedEntry.Open();
                     using var entryMs = new MemoryStream();
                     await entryStream.CopyToAsync(entryMs, ct);
-                    Assert.Equal(await File.ReadAllBytesAsync(ingestResult.HostFilePath, ct), entryMs.ToArray());
+                    Assert.Equal(MemoryCaptureFile.Read(ingestResult.HostFilePath, SandboxTelemetryCoordinator.MaxHostMemoryArtifactTotalBytesPerSandbox), entryMs.ToArray());
 
                     ZipArchiveEntry? manifestEntry = zip.GetEntry("manifest.txt");
                     Assert.NotNull(manifestEntry);
@@ -1595,7 +1595,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             Assert.True(File.Exists(ingestResult.HostFilePath));
 
             // Verify the persisted Host PE file has recovered MZ header + unmapped virtual-aligned section headers!
-            byte[] hostPeBytes = await File.ReadAllBytesAsync(ingestResult.HostFilePath, ct);
+            byte[] hostPeBytes = MemoryCaptureFile.Read(ingestResult.HostFilePath, SandboxTelemetryCoordinator.MaxHostMemoryArtifactTotalBytesPerSandbox);
             Assert.Equal(RemotePeSize, hostPeBytes.Length);
             Assert.Equal((byte)'M', hostPeBytes[0]);
             Assert.Equal((byte)'Z', hostPeBytes[1]);
@@ -3109,7 +3109,9 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
                 continue;
             }
 
-            byte[] dumpedBytes = await File.ReadAllBytesAsync(candidatePath, ct);
+            byte[] dumpedBytes = hostIngested.Exists(ing => string.Equals(ing.HostFilePath, candidatePath, StringComparison.OrdinalIgnoreCase))
+                ? MemoryCaptureFile.Read(candidatePath, SandboxTelemetryCoordinator.MaxHostMemoryArtifactTotalBytesPerSandbox)
+                : await File.ReadAllBytesAsync(candidatePath, ct);
             PeUnmapResult unmapped = PeMemoryUnmapper.TryUnmap(dumpedBytes);
             if (unmapped.IsPe
                 && unmapped.IsDotNet
@@ -3655,7 +3657,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             Assert.StartsWith(expectedCapturesDir, item.HostFilePath, StringComparison.OrdinalIgnoreCase);
             Assert.True(File.Exists(item.HostFilePath), $"[{architecture}] Missing Host artifact: {item.HostFilePath}");
 
-            byte[] content = await File.ReadAllBytesAsync(item.HostFilePath, ct);
+            byte[] content = MemoryCaptureFile.Read(item.HostFilePath, SandboxTelemetryCoordinator.MaxHostMemoryArtifactTotalBytesPerSandbox);
             if (!item.IsPe
                 && content.Length >= 48 * 1024
                 && content.AsSpan().IndexOf(amsiHeadMarker) >= 0
@@ -3683,7 +3685,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         Assert.Equal(2, pe128kArtifact.SectionCount);
         Assert.EndsWith(".pe.bin", pe128kArtifact.HostFilePath, StringComparison.OrdinalIgnoreCase);
 
-        byte[] persistedPeBytes = await File.ReadAllBytesAsync(pe128kArtifact.HostFilePath, ct);
+        byte[] persistedPeBytes = MemoryCaptureFile.Read(pe128kArtifact.HostFilePath, SandboxTelemetryCoordinator.MaxHostMemoryArtifactTotalBytesPerSandbox);
         HookTestPayloads.AssertSectionRawOffsetsMatchVirtual(
             persistedPeBytes,
             lfaNew: 0x80,

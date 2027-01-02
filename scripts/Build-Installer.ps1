@@ -451,6 +451,10 @@ function Stage-BundledVendorFiles {
 
     Copy-Item -LiteralPath $cachedTunnelExePath -Destination (Join-Path -Path $DestinationPayloadDir -ChildPath $tunnelExeFileName) -Force
     Copy-Item -LiteralPath $cachedWintunPath -Destination (Join-Path -Path $DestinationPayloadDir -ChildPath $wintunFileName) -Force
+
+    # 7-Zip 26.07 library (password-protected artifact archives)
+    & (Join-Path -Path $PSScriptRoot -ChildPath 'Get-SevenZip.ps1')
+    Copy-Item -LiteralPath (Join-Path -Path $VendorCacheDir -ChildPath '7z.dll') -Destination (Join-Path -Path $DestinationPayloadDir -ChildPath '7z.dll') -Force
 }
 
 if (-not $PackOnly -and -not $BuildSetupOnly) {
@@ -608,7 +612,8 @@ $fullRequiredBinaries = @(
     'e_sqlite3.dll',
     'winfsp-2.2.26323.msi',
     'hev-socks5-tunnel.exe',
-    'wintun.dll'
+    'wintun.dll',
+    '7z.dll'
 )
 
 $isSubsetStage = $StageOnly -and ($Projects.Count -gt 0 -or $SkipHookStaging -or $SkipVendorStaging -or $SkipAssetsStaging)
@@ -633,7 +638,7 @@ if ($isSubsetStage) {
         }
     }
     if (-not $SkipVendorStaging) {
-        foreach ($vendorRel in @('winfsp-2.2.26323.msi', 'hev-socks5-tunnel.exe', 'wintun.dll')) {
+        foreach ($vendorRel in @('winfsp-2.2.26323.msi', 'hev-socks5-tunnel.exe', 'wintun.dll', '7z.dll')) {
             if ($expectedSet.Add($vendorRel)) { $requiredBinaries.Add($vendorRel) }
         }
     }

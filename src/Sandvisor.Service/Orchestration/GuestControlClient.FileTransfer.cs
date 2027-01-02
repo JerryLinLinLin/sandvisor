@@ -817,14 +817,16 @@ internal sealed partial class GuestControlClient
 
                 byte[] chunk = DecodeValidatedReadChunk(response.ContentBase64, guestFilePath);
 
+                // A file that reports its size is rejected before any data is passed on. The guest is not trusted,
+                // so the received bytes are counted as well.
+                if (response.TotalFileBytes > effectiveMaxBytes || offset + chunk.Length > effectiveMaxBytes)
+                {
+                    throw new IOException(
+                        $"Guest file '{guestFilePath}' exceeded the maximum allowed transfer limit ({effectiveMaxBytes} bytes).");
+                }
+
                 if (chunk.Length > 0)
                 {
-                    if (offset + chunk.Length > effectiveMaxBytes)
-                    {
-                        throw new IOException(
-                            $"Guest file '{guestFilePath}' exceeded the maximum allowed transfer limit ({effectiveMaxBytes} bytes).");
-                    }
-
                     if (onPeriodicFreeSpaceCheck is not null && offset + chunk.Length >= nextFreeSpaceCheckAt)
                     {
                         onPeriodicFreeSpaceCheck();

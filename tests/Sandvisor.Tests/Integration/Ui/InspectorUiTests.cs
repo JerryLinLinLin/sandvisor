@@ -469,6 +469,9 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             await viewModel.Inspector.ExtractSingleArtifactCommand.ExecuteAsync(null);
             await viewModel.Inspector.ExtractAllArtifactsCommand.ExecuteAsync(null);
             PumpUi(window);
+            Assert.NotEmpty(viewModel.Notifications);
+            Assert.All(viewModel.Notifications, static toast => Assert.Contains("infected", toast.Body, StringComparison.Ordinal));
+            CaptureIfRequested(window, screenshotDir, "artifact-export-password-toast-light.png");
 
             List<IpcRequest> extractReqs = backend.SentRequests.Where(r => r.Command == IpcCommands.ExtractArtifacts).ToList();
             Assert.Equal(2, extractReqs.Count);
@@ -7905,15 +7908,23 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
 
             // Re-open and confirm -> dispatches EndSandboxAnalysis, stops sandbox, runs offline scan, flips slot to Offline Forensics!
+            backend.DiskScanWarningMessage = SandvisorLocalizer.Format("ServiceWarn.OfflineScanFilesUnread", 3);
+            viewModel.Notifications.Clear();
             viewModel.Inspector.RequestEndAnalysisCommand.Execute(null);
             PumpUi(window);
             await viewModel.Inspector.ConfirmEndAnalysisCommand.ExecuteAsync(null);
             PumpUi(window);
+            NotificationToastItem scanToast = Assert.Single(viewModel.Notifications);
+            Assert.True(scanToast.IsWarning);
+            Assert.Contains(backend.DiskScanWarningMessage, scanToast.Body, StringComparison.Ordinal);
             Assert.Contains(backend.SentRequests, static r => r.Command == IpcCommands.EndSandboxAnalysis);
             Assert.False(viewModel.Inspector.ShowEndAnalysisAction);
             Assert.True(viewModel.Inspector.ShowOfflineScanAction);
             Assert.True(viewModel.Inspector.CanRunOfflineScan);
             CaptureIfRequested(window, screenshotDir, "option-b-stopped-offline-btn-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "option-b-stopped-offline-btn-dark.png");
         }
         finally
         {

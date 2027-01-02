@@ -2,6 +2,8 @@ using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
 using Sandvisor.Core.Interop;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.StaticAnalysis;
 
 namespace Sandvisor.Tests.Helpers;
 
@@ -14,6 +16,23 @@ internal static partial class PeTestHelper
     private const int SectionTableOffset = OptionalHeaderOffset + Pe32PlusOptionalHeaderSize;
     private const int SectionRawDataOffset = 0x200;
     private const int SectionRawDataSize = 0x200;
+
+    public static PeStaticInspectionResult InspectFile(string path)
+    {
+        using FileStream stream = File.OpenRead(path);
+        return PeStaticInspector.InspectStream(stream);
+    }
+
+    public static StaticCapabilityProfile AnalyzeFile(
+        this StaticIntentAnalyzer analyzer,
+        string path,
+        string guestPath,
+        StaticArtifactSourceKind sourceKind,
+        bool allowTier2 = false)
+    {
+        using FileStream stream = File.OpenRead(path);
+        return analyzer.AnalyzeStream(stream, guestPath, sourceKind, allowTier2);
+    }
 
     /// <summary>
     /// Builds a valid minimal unsigned PE32+ executable with 1 <c>.text</c> section containing

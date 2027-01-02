@@ -128,7 +128,7 @@ Figure 1 shows the six stages, from recording in the guest to the display of the
 
 ## 4. Offline examination: comparing disks and the registry
 
-Recording inside the running guest can miss some changes. A program may write files after the recording has stopped, a malicious kernel driver may hide them, or a forced shutdown may interrupt the recording. After shutdown, the host therefore examines the stopped virtual disk itself. This examination does not depend on the Windows system in the guest.
+Recording inside the running guest can miss some changes. A program may write files after the recording has stopped, a malicious kernel driver may hide them, or a forced shutdown may interrupt the recording. After shutdown, the host therefore examines the stopped virtual disk itself. This examination does not depend on the Windows system in the guest. A temporary sandbox is ended without a normal shutdown, so the host first gives the guest up to two seconds to write its pending data to the disk.
 
 Comparing the disks requires a precaution. The disk of a sandbox is a differencing VHDX. It uses Copy-on-Write[^cow] and stores only what differs from the read-only disk of its software template. Both disks therefore carry the same identifiers in their GUID Partition Table (GPT)[^gpt]. Such an identifier is a Globally Unique Identifier (GUID)[^guid]. If both disks are connected at the same time, Windows detects a conflict. It then takes one disk offline or changes its identifier.
 
@@ -142,6 +142,10 @@ An untrusted guest can prepare its disk so that the scan itself harms the host. 
 2. The scan has fixed limits. It covers at most 25,000 folders and 32 levels. For each starting folder, at most 8,192 folders can wait in the queue, and at most 2,048 subfolders of a single folder are read. It reports at most 5,000 file events.
 3. Every part of a path is checked for reparse points, beginning at the root of the disk. Symbolic links, directory junctions, and mount points are always rejected.
 4. Sparse files are skipped when the hashes of normal Artifacts are calculated. The host calculates SHA-256 only for files up to 64 MiB, and for at most 512 MiB per scan.
+
+Antivirus software on the host creates another difficulty. It checks a file when a program opens it, and it may then block, delete, or quarantine the file. The sandbox disk can contain real malware. Opening its files one by one would raise alerts on the host, and some evidence could then no longer be read. The host therefore opens the volume as a whole and does not open the individual files. It asks Windows where the content of a file is stored on the volume, and it reads these places directly. NTFS[^ntfs] keeps the content of very small files in its own file table, and the host reads it from there. The information about these places comes from an untrusted disk, so the host checks every position and length before it uses them.
+
+Some files are still opened in the normal way. They are compressed, sparse, or encrypted files, because only Windows can assemble their content, and the registry files. If the content of a file cannot be read, the file stays in the results without a hash. The user then sees the number of these files and a note that security software may have blocked them.
 
 While the sandbox disk is open, the host makes two further checks. The first concerns files that the user copied into the sandbox. When a file is copied, the host stores its size, time, and SHA-256 hash in SQLite, and unchanged files are later not reported as Artifacts. A program could change such a file and restore its size and time. The host therefore calculates the hash again, for files up to 512 MiB and at most 1 GiB in total. If the file was turned into a sparse file, or the limit is exceeded, the host treats it as changed. The second check concerns the program file of the guest agent. After checking every part of its path for reparse points, the host compares the file with the expected SHA-256 hash. The expected hash belongs to the host copy of the guest agent without its digital signature, because the signature is removed before installation. If the file is missing, unreadable, or changed, the host raises a critical alert that is marked as verified by the host.
 
@@ -290,6 +294,8 @@ Previous: [Chapter 4: Network isolation, VPN tunneling, and file exchange](04-ne
 [^dos]: DoS (Denial of Service) is an attack that makes a system unusable by using up its processor time, memory, or disk space.
 
 [^reparsepoint]: An NTFS reparse point is a special entry in the file system that redirects a path to another location. Symbolic links, directory junctions, and mount points use it.
+
+[^ntfs]: NTFS (New Technology File System) is the standard file system of Windows. Its file table contains one or more records for every file.
 
 [^bfs]: BFS (Breadth-First Search) is a method of searching a folder tree level by level instead of following one branch to its end.
 

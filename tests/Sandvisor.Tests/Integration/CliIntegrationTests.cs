@@ -1907,6 +1907,44 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         Assert.DoesNotContain("--min-severity", badSevErr, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TelemetryExtractTellsThePasswordAndWhatIsMissingAsync(bool asJson)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string pipeName = $"Sandvisor.CliExtract.{Guid.NewGuid():N}";
+        const string ZipPath = @"C:\Temp\artifacts.zip";
+        const string Warning = "Some files could not be exported.";
+        string[] args = ["telemetry", "extract", "sbx-8afa5f769fea", "-o", ZipPath];
+
+        (int exit, string stdout, string stderr) = await InvokeCliWithScriptedPipeAsync(
+            pipeName,
+            WindowsIdentity.GetCurrent().User!,
+            expectedRequests: 1,
+            (req, _) =>
+            {
+                Assert.Equal(IpcCommandNames.ExtractArtifacts, req.Command);
+                return new IpcResponse(req.RequestId, Success: true, ExtractedArtifactPath: ZipPath, WarningMessage: Warning);
+            },
+            asJson ? [.. args, "--json"] : args,
+            (o, e) => new CliRuntimeEnvironment(pipeName: pipeName, stdout: o, stderr: e, isInteractiveOverride: false),
+            ct);
+
+        Assert.True(exit == 0, $"telemetry extract failed: {stderr}");
+        if (asJson)
+        {
+            using JsonDocument document = JsonDocument.Parse(stdout);
+            Assert.Equal("infected", document.RootElement.GetProperty("data").GetProperty("password").GetString());
+            Assert.Equal(Warning, Assert.Single(document.RootElement.GetProperty("warnings").EnumerateArray()).GetString());
+        }
+        else
+        {
+            Assert.Contains("Password: infected", stdout, StringComparison.Ordinal);
+            Assert.Contains(Warning, stderr, StringComparison.Ordinal);
+        }
+    }
+
     [Fact]
     public async Task DesktopAppActivatorStartDetachedProcessDoesNotInheritRedirectedPipeHandlesAsync()
     {

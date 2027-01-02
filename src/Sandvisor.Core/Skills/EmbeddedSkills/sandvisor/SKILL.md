@@ -140,6 +140,7 @@ sandvisor telemetry query <sandbox-id> --tab network --filter status:eq:blocked 
 # After stopping a persistent sandbox:
 sandvisor sandbox stop <sandbox-id> --json
 sandvisor telemetry scan <sandbox-id> --json
+# The ZIP is encrypted, because the artifacts may be malware. Password: infected
 sandvisor telemetry extract <sandbox-id> -o "C:\Temp\artifacts.zip" --json
 ```
 

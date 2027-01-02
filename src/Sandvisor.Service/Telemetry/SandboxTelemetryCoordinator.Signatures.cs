@@ -204,16 +204,16 @@ internal sealed partial class SandboxTelemetryCoordinator
     /// Host-direct Authenticode inspection callback for <see cref="VhdxOfflineDiffer.ScanVhdxDiffAsync"/>
     /// running strictly on mounted read-only VHDX volumes (never triggers online CRL/OCSP requests).
     /// </summary>
-    internal OfflineDiskSignatureSnapshot? InspectOfflineDiskFileSignature(string mountedFilePath)
+    internal OfflineDiskSignatureSnapshot? InspectOfflineDiskFileSignature(Stream content)
     {
-        if (string.IsNullOrWhiteSpace(mountedFilePath) || Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref _disposed) != 0)
         {
             return null;
         }
 
         try
         {
-            PeStaticInspectionResult inspection = PeStaticInspector.InspectFile(mountedFilePath);
+            PeStaticInspectionResult inspection = PeStaticInspector.InspectStream(content);
             if (!inspection.IsPe)
             {
                 return null;
@@ -236,21 +236,19 @@ internal sealed partial class SandboxTelemetryCoordinator
     /// covering both PE images and non-PE scripts/documents/shortcuts on mounted read-only VHDX volumes.
     /// </summary>
     internal StaticCapabilityProfile? InspectOfflineDiskFileStaticCapabilities(
-        string mountedFilePath,
-        long fileLength)
+        string fileName,
+        Stream content)
     {
-        if (string.IsNullOrWhiteSpace(mountedFilePath)
-            || fileLength <= 0
-            || Volatile.Read(ref _disposed) != 0)
+        if (content.Length == 0 || Volatile.Read(ref _disposed) != 0)
         {
             return null;
         }
 
         try
         {
-            StaticCapabilityProfile profile = StaticIntentAnalyzer.Shared.AnalyzeFile(
-                mountedFilePath,
-                guestPath: Path.GetFileName(mountedFilePath),
+            StaticCapabilityProfile profile = StaticIntentAnalyzer.Shared.AnalyzeStream(
+                content,
+                guestPath: fileName,
                 sourceKind: StaticArtifactSourceKind.OfflineDiskDrop,
                 allowTier2: false);
             if (profile.FormatKind == StaticArtifactFormatKind.Unknown
