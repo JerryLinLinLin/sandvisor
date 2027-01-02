@@ -12,6 +12,10 @@ public sealed partial class SettingsSearchFilter : ObservableObject
 {
     private const int TotalSettingsRowCount = 45;
 
+    // Both model rows lead to the same kind of setup, so a search for a provider or an API key shows both.
+    private const string ModelSetupKeywords =
+        "ai models llm endpoint api key provider openai gemini anthropic ollama dpapi lan 模型 配置 端点 密钥 端點 金鑰 モデル エンドポイント";
+
     // Section 1: General & Appearance
     [ObservableProperty] public partial bool ShowLanguage { get; set; } = true;
     [ObservableProperty] public partial bool ShowAppearance { get; set; } = true;
@@ -58,7 +62,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
     [ObservableProperty] public partial bool ShowDetectionRules { get; set; } = true;
     [ObservableProperty] public partial bool ShowLiveDecisionModel { get; set; } = true;
     [ObservableProperty] public partial bool ShowAnalysisModel { get; set; } = true;
-    [ObservableProperty] public partial bool ShowAiModels { get; set; } = true;
+    [ObservableProperty] public partial bool ShowStrictRedaction { get; set; } = true;
     [ObservableProperty] public partial bool ShowSectionBehaviorAnalysis { get; set; } = true;
 
     // Section 5: Quick Launch & Storage
@@ -209,17 +213,17 @@ public sealed partial class SettingsSearchFilter : ObservableObject
             terms,
             secBehavior,
             loc.SettingsLiveDecisionModelLabel,
-            $"{loc.TipSettingsLiveDecisionModel} {loc.SettingsBuiltinOfflineModel} live decision model score scoring radar baseline offline 实时决策 决策模型 评分 雷达 离线 即時決策 決策模型 評分 雷達 リアルタイム 判定モデル スコア レーダー");
+            $"{loc.TipSettingsLiveDecisionModel} {loc.SettingsBuiltinOfflineModel} {loc.SettingsManageDecisionModelsTooltip} {ModelSetupKeywords} live decision model score scoring radar baseline offline 实时决策 决策模型 评分 雷达 离线 即時決策 決策模型 評分 雷達 リアルタイム 判定モデル スコア レーダー");
         ShowAnalysisModel = Matches(
             terms,
             secBehavior,
             loc.SettingsAnalysisModelLabel,
-            $"{loc.TipSettingsAnalysisModel} {loc.SettingsBuiltinDeterministicModel} analysis model report summary llm 分析模型 报告 汇总 報告 彙總 レポート 要約");
-        ShowAiModels = Matches(
+            $"{loc.TipSettingsAnalysisModel} {loc.SettingsBuiltinDeterministicModel} {loc.SettingsManageReportModelsTooltip} {ModelSetupKeywords} analysis model report summary 分析模型 报告 汇总 報告 彙總 分析モデル レポート 要約");
+        ShowStrictRedaction = Matches(
             terms,
             secBehavior,
-            $"{loc.SettingsAiModelsLabel} {loc.SettingsConfigureAiModelsButton}",
-            $"{loc.TipSettingsAiModels} ai models llm endpoint api key provider openai gemini anthropic ollama dpapi redaction lan 模型 配置 端点 密钥 脱敏 端點 金鑰 脫敏 モデル エンドポイント マスキング");
+            loc.SettingsStrictRedactionLabel,
+            $"{loc.TipSettingsStrictRedaction} ai model strict redaction 模型 脱敏 脫敏 モデル マスキング");
         ShowSectionBehaviorAnalysis = ShowBehaviorMonitoring
             || ShowApiHooking
             || ShowMaxTelemetryStorage
@@ -227,7 +231,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
             || ShowDetectionRules
             || ShowLiveDecisionModel
             || ShowAnalysisModel
-            || ShowAiModels;
+            || ShowStrictRedaction;
 
         // Section 5: Quick Launch & Storage
         string secSystem = $"{loc.SettingsSectionSystem} quick launch storage system 快速启动 存储 系统";
@@ -309,7 +313,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         if (ShowDetectionRules) { matches++; }
         if (ShowLiveDecisionModel) { matches++; }
         if (ShowAnalysisModel) { matches++; }
-        if (ShowAiModels) { matches++; }
+        if (ShowStrictRedaction) { matches++; }
         if (ShowWarmStandby) { matches++; }
         if (ShowStorageLocation) { matches++; }
         if (ShowServiceStatus) { matches++; }
@@ -374,7 +378,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowDetectionRules = true;
         ShowLiveDecisionModel = true;
         ShowAnalysisModel = true;
-        ShowAiModels = true;
+        ShowStrictRedaction = true;
         ShowSectionBehaviorAnalysis = true;
 
         ShowWarmStandby = true;

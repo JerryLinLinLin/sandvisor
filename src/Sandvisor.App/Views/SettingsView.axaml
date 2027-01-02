@@ -2,6 +2,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
              xmlns:conv="clr-namespace:Sandvisor.App.Converters"
+             xmlns:detection="clr-namespace:Sandvisor.Core.Detection;assembly=Sandvisor.Core"
              xmlns:loc="clr-namespace:Sandvisor.App.Localization"
              xmlns:models="clr-namespace:Sandvisor.Core.Models;assembly=Sandvisor.Core"
              xmlns:protocols="clr-namespace:Sandvisor.Core.Protocols;assembly=Sandvisor.Core"
@@ -11,6 +12,18 @@
 
   <UserControl.Resources>
     <conv:HexColorToBrushConverter x:Key="HexToBrush" />
+    <DataTemplate x:Key="AiModelOptionTemplate" x:DataType="vm:AiModelOptionItem">
+      <Grid ColumnDefinitions="Auto,*" ColumnSpacing="7" VerticalAlignment="Center">
+        <controls:SvgIcon Kind="{Binding TransportIcon}"
+                          IconSize="13"
+                          Foreground="{DynamicResource InkSecondaryBrush}"
+                          VerticalAlignment="Center" />
+        <TextBlock Grid.Column="1"
+                   Text="{Binding DisplayName}"
+                   TextTrimming="CharacterEllipsis"
+                   VerticalAlignment="Center" />
+      </Grid>
+    </DataTemplate>
   </UserControl.Resources>
 
   <UserControl.Styles>
@@ -26,6 +39,83 @@
       <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
     </Style>
     <Style Selector="Button.AgentSkillBadgeCluster:pressed">
+      <Setter Property="Background" Value="{DynamicResource PressedBgBrush}" />
+    </Style>
+
+    <!-- SelectField with an "Add model" button pinned below the list. The button is not an item, so it can never be selected. -->
+    <Style Selector="ComboBox.SelectField.AiModelPicker">
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Grid ColumnDefinitions="*,Auto">
+            <Border Name="Background"
+                    Grid.ColumnSpan="2"
+                    Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="{TemplateBinding CornerRadius}" />
+            <ContentControl Name="ContentPresenter"
+                            Content="{TemplateBinding SelectionBoxItem}"
+                            ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                            Margin="{TemplateBinding Padding}"
+                            HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                            VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
+            <controls:SvgIcon Grid.Column="1"
+                              Kind="ChevronDown"
+                              IconSize="14"
+                              Margin="0,0,9,0"
+                              Foreground="{DynamicResource InkMutedBrush}"
+                              VerticalAlignment="Center" />
+            <Popup Name="PART_Popup"
+                   IsOpen="{TemplateBinding IsDropDownOpen, Mode=TwoWay}"
+                   MinWidth="{Binding Bounds.Width, RelativeSource={RelativeSource TemplatedParent}}"
+                   MaxHeight="{TemplateBinding MaxDropDownHeight}"
+                   PlacementTarget="Background"
+                   Placement="BottomEdgeAlignedLeft"
+                   VerticalOffset="4"
+                   IsLightDismissEnabled="True">
+              <Border Background="{DynamicResource MainBgBrush}"
+                      BorderBrush="{DynamicResource LineStrongBrush}"
+                      BorderThickness="1"
+                      CornerRadius="8"
+                      Padding="4">
+                <DockPanel>
+                  <StackPanel DockPanel.Dock="Bottom">
+                    <Border Height="1"
+                            Margin="4"
+                            Background="{DynamicResource LineBrush}" />
+                    <Button Classes="AiModelPickerAdd">
+                      <StackPanel Orientation="Horizontal" Spacing="7">
+                        <controls:SvgIcon Kind="Plus" IconSize="13" VerticalAlignment="Center" />
+                        <TextBlock Text="{Binding SettingsAddAiModelOption, Source={x:Static loc:Loc.Instance}}"
+                                   VerticalAlignment="Center" />
+                      </StackPanel>
+                    </Button>
+                  </StackPanel>
+                  <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+                    <ItemsPresenter Name="PART_ItemsPresenter"
+                                    ItemsPanel="{TemplateBinding ItemsPanel}" />
+                  </ScrollViewer>
+                </DockPanel>
+              </Border>
+            </Popup>
+          </Grid>
+        </ControlTemplate>
+      </Setter>
+    </Style>
+    <Style Selector="Button.AiModelPickerAdd">
+      <Setter Property="Padding" Value="9,6" />
+      <Setter Property="CornerRadius" Value="5" />
+      <Setter Property="Background" Value="{DynamicResource ClearBgBrush}" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Left" />
+    </Style>
+    <Style Selector="Button.AiModelPickerAdd:pointerover, Button.AiModelPickerAdd:focus-visible">
+      <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+    </Style>
+    <Style Selector="Button.AiModelPickerAdd:pressed">
       <Setter Property="Background" Value="{DynamicResource PressedBgBrush}" />
     </Style>
   </UserControl.Styles>
@@ -1016,8 +1106,8 @@
                 <Border x:Name="LiveDecisionModelSettingsRow"
                         Classes="PropRow"
                         IsVisible="{Binding Search.ShowLiveDecisionModel}">
-                  <Grid ColumnDefinitions="*,Auto">
-                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,12,0">
+                  <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,6,0">
                       <TextBlock Classes="PropKey"
                                  Text="{Binding SettingsLiveDecisionModelLabel, Source={x:Static loc:Loc.Instance}}"
                                  VerticalAlignment="Center" />
@@ -1026,33 +1116,33 @@
                     </StackPanel>
                     <ComboBox x:Name="LiveDecisionModelComboBox"
                               Grid.Column="1"
-                              Classes="SelectField"
+                              Classes="SelectField AiModelPicker"
                               Width="210"
+                              Tag="{x:Static detection:ModelRoleKind.LiveDecision}"
+                              Button.Click="OnAiModelPickerAddClick"
+                              ItemTemplate="{StaticResource AiModelOptionTemplate}"
                               ItemsSource="{Binding DecisionModelOptions}"
-                              SelectedItem="{Binding SelectedDecisionModelOption}">
-                      <ComboBox.ItemTemplate>
-                        <DataTemplate x:DataType="vm:AiModelOptionItem">
-                          <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                            <controls:SvgIcon Kind="{Binding TransportIcon}"
-                                              IconSize="13"
-                                              Foreground="{DynamicResource InkSecondaryBrush}"
-                                              VerticalAlignment="Center" />
-                            <TextBlock Text="{Binding DisplayName}"
-                                       TextTrimming="CharacterEllipsis"
-                                       VerticalAlignment="Center" />
-                          </StackPanel>
-                        </DataTemplate>
-                      </ComboBox.ItemTemplate>
-                    </ComboBox>
+                              SelectedItem="{Binding SelectedDecisionModelOption}" />
+                    <Button x:Name="ManageDecisionModelsButton"
+                            Grid.Column="2"
+                            Classes="IconBtn Bordered"
+                            Width="29"
+                            Height="29"
+                            Command="{Binding ManageAiModelsCommand}"
+                            CommandParameter="{x:Static detection:ModelRoleKind.LiveDecision}"
+                            AutomationProperties.Name="{Binding SettingsManageDecisionModelsTooltip, Source={x:Static loc:Loc.Instance}}"
+                            ToolTip.Tip="{Binding SettingsManageDecisionModelsTooltip, Source={x:Static loc:Loc.Instance}}">
+                      <controls:SvgIcon Kind="Settings" IconSize="14" />
+                    </Button>
                   </Grid>
                 </Border>
 
-                <!-- Analysis Model (Tier 1: per-SID SaveUserAiPreferences, live-synced with Report tab) -->
+                <!-- Report LLM (Tier 1: per-SID SaveUserAiPreferences, live-synced with Report tab) -->
                 <Border x:Name="AnalysisModelSettingsRow"
                         Classes="PropRow"
                         IsVisible="{Binding Search.ShowAnalysisModel}">
-                  <Grid ColumnDefinitions="*,Auto">
-                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,12,0">
+                  <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,6,0">
                       <TextBlock Classes="PropKey"
                                  Text="{Binding SettingsAnalysisModelLabel, Source={x:Static loc:Loc.Instance}}"
                                  VerticalAlignment="Center" />
@@ -1061,50 +1151,43 @@
                     </StackPanel>
                     <ComboBox x:Name="AnalysisModelComboBox"
                               Grid.Column="1"
-                              Classes="SelectField"
+                              Classes="SelectField AiModelPicker"
                               Width="210"
+                              Tag="{x:Static detection:ModelRoleKind.AnalysisLlm}"
+                              Button.Click="OnAiModelPickerAddClick"
+                              ItemTemplate="{StaticResource AiModelOptionTemplate}"
                               ItemsSource="{Binding AnalysisModelOptions}"
-                              SelectedItem="{Binding SelectedAnalysisModelOption}">
-                      <ComboBox.ItemTemplate>
-                        <DataTemplate x:DataType="vm:AiModelOptionItem">
-                          <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                            <controls:SvgIcon Kind="{Binding TransportIcon}"
-                                              IconSize="13"
-                                              Foreground="{DynamicResource InkSecondaryBrush}"
-                                              VerticalAlignment="Center" />
-                            <TextBlock Text="{Binding DisplayName}"
-                                       TextTrimming="CharacterEllipsis"
-                                       VerticalAlignment="Center" />
-                          </StackPanel>
-                        </DataTemplate>
-                      </ComboBox.ItemTemplate>
-                    </ComboBox>
+                              SelectedItem="{Binding SelectedAnalysisModelOption}" />
+                    <Button x:Name="ManageReportModelsButton"
+                            Grid.Column="2"
+                            Classes="IconBtn Bordered"
+                            Width="29"
+                            Height="29"
+                            Command="{Binding ManageAiModelsCommand}"
+                            CommandParameter="{x:Static detection:ModelRoleKind.AnalysisLlm}"
+                            AutomationProperties.Name="{Binding SettingsManageReportModelsTooltip, Source={x:Static loc:Loc.Instance}}"
+                            ToolTip.Tip="{Binding SettingsManageReportModelsTooltip, Source={x:Static loc:Loc.Instance}}">
+                      <controls:SvgIcon Kind="Settings" IconSize="14" />
+                    </Button>
                   </Grid>
                 </Border>
 
-                <!-- AI Models (Tier 2: configured count + Configure… modal button) -->
-                <Border x:Name="AiModelsSettingsRow"
+                <!-- Strict Redaction (Tier 1: per-SID SaveUserAiPreferences, applies to both model roles) -->
+                <Border x:Name="StrictRedactionSettingsRow"
                         Classes="PropRow"
-                        IsVisible="{Binding Search.ShowAiModels}">
+                        IsVisible="{Binding Search.ShowStrictRedaction}">
                   <Grid ColumnDefinitions="*,Auto">
-                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center" Margin="0,0,12,0">
-                      <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                        <TextBlock Classes="PropKey"
-                                   Text="{Binding SettingsAiModelsLabel, Source={x:Static loc:Loc.Instance}}"
-                                   VerticalAlignment="Center" />
-                        <controls:InfoTip x:Name="AiModelsInfoTip"
-                                          Tip="{Binding TipSettingsAiModels, Source={x:Static loc:Loc.Instance}}" />
-                      </StackPanel>
-                      <TextBlock x:Name="ConfiguredAiModelsSummaryText"
-                                 Classes="PropSub"
-                                 Text="{Binding ConfiguredAiModelsSummary}" />
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,12,0">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsStrictRedactionLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip x:Name="StrictRedactionInfoTip"
+                                        Tip="{Binding TipSettingsStrictRedaction, Source={x:Static loc:Loc.Instance}}" />
                     </StackPanel>
-                    <Button x:Name="ConfigureAiModelsButton"
-                            Grid.Column="1"
-                            Classes="BtnSecondary"
-                            VerticalAlignment="Center"
-                            Command="{Binding OpenAiModelsModalCommand}"
-                            Content="{Binding SettingsConfigureAiModelsButton, Source={x:Static loc:Loc.Instance}}" />
+                    <ToggleButton x:Name="StrictRedactionToggle"
+                                  Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsChecked="{Binding StrictRedaction}" />
                   </Grid>
                 </Border>
               </StackPanel>

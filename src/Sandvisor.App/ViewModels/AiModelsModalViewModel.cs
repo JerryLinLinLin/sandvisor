@@ -1,7 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Net;
-using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Sandvisor.App.Localization;
@@ -14,18 +13,39 @@ namespace Sandvisor.App.ViewModels;
 
 public sealed partial class ModelProtocolOptionItem : ObservableObject
 {
-    public ModelProtocolOptionItem(ModelProtocolKind protocol)
+    private readonly bool _startsGroup;
+
+    public ModelProtocolOptionItem(ModelProtocolKind protocol, bool startsGroup = false)
     {
         Protocol = protocol;
+        _startsGroup = startsGroup;
     }
 
     public ModelProtocolKind Protocol { get; }
 
     public string Label => FormatProtocolName(Protocol);
 
+    public string? GroupHeader
+    {
+        get
+        {
+            if (!_startsGroup)
+            {
+                return null;
+            }
+
+            return Protocol is ModelProtocolKind.GeminiDecisions
+                or ModelProtocolKind.OpenAiDecisions
+                or ModelProtocolKind.JevDecisions
+                    ? Loc.Instance.AiModelsProtocolGroupDecision
+                    : Loc.Instance.AiModelsProtocolGroupGeneral;
+        }
+    }
+
     public void RefreshLocalizedText()
     {
         OnPropertyChanged(nameof(Label));
+        OnPropertyChanged(nameof(GroupHeader));
     }
 
     public override string ToString() => Label;
@@ -60,9 +80,11 @@ public sealed partial class AiModelRowViewModel : ObservableObject
 
     public string ProfileId => Profile.ProfileId;
 
-    public string DisplayName => Profile.IsBuiltIn && Profile.Protocol == ModelProtocolKind.BuiltinOffline
-        ? Loc.Instance.SettingsBuiltinOfflineModel
-        : Profile.DisplayName;
+    public string DisplayName => !IsBuiltIn
+        ? Profile.DisplayName
+        : Role == ModelRoleKind.LiveDecision
+            ? Loc.Instance.SettingsBuiltinOfflineModel
+            : Loc.Instance.SettingsBuiltinDeterministicModel;
 
     public ModelRoleKind Role => Profile.Role;
 
@@ -85,19 +107,6 @@ public sealed partial class AiModelRowViewModel : ObservableObject
         : IsLocalTransport
             ? Loc.FormatApp("AiModels.TransportLocalTooltipFormat", Profile.BaseUrl)
             : Loc.FormatApp("AiModels.TransportCloudTooltipFormat", Profile.BaseUrl);
-
-    public IconKind RoleIcon => Role == ModelRoleKind.LiveDecision ? IconKind.Activity : IconKind.Sparkles;
-
-    public string RoleShortLabel => Role == ModelRoleKind.LiveDecision
-        ? Loc.Instance.AiModelsRoleDecisionShort
-        : Loc.Instance.AiModelsRoleAnalysisShort;
-
-    public string RoleTooltip => Loc.FormatApp(
-        "AiModels.RoleProtocolTooltipFormat",
-        Role == ModelRoleKind.LiveDecision
-            ? Loc.Instance.AiModelsRoleDecisionFull
-            : Loc.Instance.AiModelsRoleAnalysisFull,
-        ModelProtocolOptionItem.FormatProtocolName(Protocol));
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanTest))]
@@ -146,8 +155,6 @@ public sealed partial class AiModelRowViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(DisplayName));
         OnPropertyChanged(nameof(TransportTooltip));
-        OnPropertyChanged(nameof(RoleShortLabel));
-        OnPropertyChanged(nameof(RoleTooltip));
         if (IsBuiltIn)
         {
             StatusTooltip = Loc.Instance.AiModelsStatusVerifiedOffline;
@@ -157,14 +164,14 @@ public sealed partial class AiModelRowViewModel : ObservableObject
 
 public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposable
 {
-    public const string BuiltinOfflineProfileId = "__builtin_offline__";
+    private const string BuiltInProfileId = "__builtin__";
 
     private static readonly ModelProtocolOptionItem[] s_decisionProtocols =
     [
-        new(ModelProtocolKind.GeminiDecisions),
+        new(ModelProtocolKind.GeminiDecisions, startsGroup: true),
         new(ModelProtocolKind.OpenAiDecisions),
         new(ModelProtocolKind.JevDecisions),
-        new(ModelProtocolKind.OpenAiChat),
+        new(ModelProtocolKind.OpenAiChat, startsGroup: true),
         new(ModelProtocolKind.OpenAiResponses),
         new(ModelProtocolKind.AnthropicMessages),
         new(ModelProtocolKind.GeminiGenerate),
@@ -180,15 +187,14 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
 
     private readonly ISandvisorBackendClient _backend;
     private readonly ShellUiCallbacks _ui;
-    private readonly Action<IReadOnlyList<ModelProfileSummaryDto>, UserAiPreferencesDto> _onSynced;
+    private readonly Func<Task<IReadOnlyList<ModelProfileSummaryDto>>> _reloadProfilesAsync;
+    private readonly Func<ModelRoleKind, string, Task<bool>> _activateModelAsync;
     private readonly Action _closeModal;
 
     private readonly Dictionary<string, (bool Verified, int LatencyMs, bool Failed, string? Error)> _testStatusById =
         new(StringComparer.OrdinalIgnoreCase);
-    private List<ModelProfileSummaryDto> _lastProfiles = [];
-    private UserAiPreferencesDto _loadedPreferences = new(null, null, StrictRedaction: false);
+    private IReadOnlyList<ModelProfileSummaryDto> _profiles = [];
     private bool _suppressFormPresetSync;
-    private bool _suppressPreferenceSideEffects;
     private bool _hasUserEditedEndpoint;
     private bool _hasUserEditedModelId;
     private int _lastFormTestLatencyMs;
@@ -198,25 +204,47 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
     public AiModelsModalViewModel(
         ISandvisorBackendClient backend,
         ShellUiCallbacks ui,
-        Action<IReadOnlyList<ModelProfileSummaryDto>, UserAiPreferencesDto> onSynced,
+        Func<Task<IReadOnlyList<ModelProfileSummaryDto>>> reloadProfilesAsync,
+        Func<ModelRoleKind, string, Task<bool>> activateModelAsync,
         Action closeModal)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(ui);
-        ArgumentNullException.ThrowIfNull(onSynced);
+        ArgumentNullException.ThrowIfNull(reloadProfilesAsync);
+        ArgumentNullException.ThrowIfNull(activateModelAsync);
         ArgumentNullException.ThrowIfNull(closeModal);
 
         _backend = backend;
         _ui = ui;
-        _onSynced = onSynced;
+        _reloadProfilesAsync = reloadProfilesAsync;
+        _activateModelAsync = activateModelAsync;
         _closeModal = closeModal;
 
-        RefreshAvailableProtocols(ModelRoleKind.AnalysisLlm, ModelProtocolKind.OpenAiChat);
+        RefreshAvailableProtocols(GetDefaultProtocol(Role));
     }
 
     public ObservableCollection<AiModelRowViewModel> Models { get; } = [];
 
     public ObservableCollection<ModelProtocolOptionItem> AvailableProtocols { get; } = [];
+
+    /// <summary>The single role this modal shows and edits while it is open.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(RoleIcon))]
+    [NotifyPropertyChangedFor(nameof(RoleTitle))]
+    [NotifyPropertyChangedFor(nameof(ModalHeaderTitle))]
+    [NotifyPropertyChangedFor(nameof(EmptyCustomHint))]
+    [NotifyPropertyChangedFor(nameof(FormModelIdPlaceholder))]
+    public partial ModelRoleKind Role { get; private set; }
+
+    public IconKind RoleIcon => Role == ModelRoleKind.LiveDecision ? IconKind.Activity : IconKind.Sparkles;
+
+    public string RoleTitle => Role == ModelRoleKind.LiveDecision
+        ? Loc.Instance.SettingsLiveDecisionModelLabel
+        : Loc.Instance.SettingsAnalysisModelLabel;
+
+    public string EmptyCustomHint => Role == ModelRoleKind.LiveDecision
+        ? Loc.Instance.AiModelsEmptyDecisionHint
+        : Loc.Instance.AiModelsEmptyReportHint;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanInteract))]
@@ -235,9 +263,6 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
     [NotifyPropertyChangedFor(nameof(CanTestForm))]
     [NotifyPropertyChangedFor(nameof(FormTestButtonText))]
     public partial bool IsTestingForm { get; set; }
-
-    [ObservableProperty]
-    public partial bool IsSavingPreferences { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowEmptyCustomHint))]
@@ -271,11 +296,14 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
 
     public bool IsEditingExistingProfile => !string.IsNullOrWhiteSpace(EditingProfileId);
 
-    public string ModalHeaderTitle => IsEditingModelForm
-        ? (IsEditingExistingProfile
-            ? Loc.Instance.AiModelsEditModalTitle
-            : Loc.Instance.AiModelsAddModalTitle)
-        : Loc.Instance.AiModelsModalTitle;
+    public string ModalHeaderTitle => (IsEditingModelForm, IsEditingExistingProfile, Role) switch
+    {
+        (false, _, _) => RoleTitle,
+        (true, false, ModelRoleKind.LiveDecision) => Loc.Instance.AiModelsAddDecisionModalTitle,
+        (true, false, _) => Loc.Instance.AiModelsAddReportModalTitle,
+        (true, true, ModelRoleKind.LiveDecision) => Loc.Instance.AiModelsEditDecisionModalTitle,
+        (true, true, _) => Loc.Instance.AiModelsEditReportModalTitle,
+    };
 
     // ---------- Add / Edit Form Fields ----------
 
@@ -285,16 +313,9 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
 
     public bool FormIsCloud => !FormIsLocal;
 
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(FormIsDecisionRole))]
-    [NotifyPropertyChangedFor(nameof(FormModelIdPlaceholder))]
-    public partial bool FormIsAnalysisRole { get; set; } = true;
-
-    public bool FormIsDecisionRole => !FormIsAnalysisRole;
-
-    public string FormModelIdPlaceholder => FormIsAnalysisRole
-        ? Loc.Instance.AiModelsFieldModelIdPlaceholderAnalysis
-        : Loc.Instance.AiModelsFieldModelIdPlaceholderDecision;
+    public string FormModelIdPlaceholder => Role == ModelRoleKind.LiveDecision
+        ? Loc.Instance.AiModelsFieldModelIdPlaceholderDecision
+        : Loc.Instance.AiModelsFieldModelIdPlaceholderAnalysis;
 
     [ObservableProperty]
     public partial ModelProtocolOptionItem? FormSelectedProtocol { get; set; }
@@ -359,67 +380,39 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
 
     public bool ShowClearApiKeyOption => FormHasStoredApiKey && string.IsNullOrEmpty(FormApiKey);
 
-    // ---------- Collapsed-By-Default Privacy Disclosure ----------
-
-    [ObservableProperty]
-    public partial bool IsNetworkPrivacyExpanded { get; set; }
-
-    [ObservableProperty]
-    public partial bool StrictRedaction { get; set; } = false;
-
-    public async Task OpenAsync()
+    public async Task OpenAsync(ModelRoleKind role, bool startAdding = false)
     {
         if (_disposed)
         {
             return;
         }
 
+        Role = role;
         IsEditingModelForm = false;
-        IsNetworkPrivacyExpanded = false;
         ClearFormTestState();
+        RebuildRows();
+        if (startAdding)
+        {
+            BeginAddModel();
+        }
 
-        await ReloadFromServiceAsync();
+        await ReloadProfilesAsync();
     }
 
-    public async Task ReloadFromServiceAsync()
+    private async Task ReloadProfilesAsync()
     {
-        if (_disposed)
-        {
-            return;
-        }
-
         int generation = Interlocked.Increment(ref _loadGeneration);
         IsLoading = true;
         try
         {
-            Task<IpcResponse> profilesTask = _backend.ListModelProfilesAsync();
-            Task<IpcResponse> prefsTask = _backend.GetUserAiPreferencesAsync();
-            await Task.WhenAll(profilesTask, prefsTask);
-
+            IReadOnlyList<ModelProfileSummaryDto> profiles = await _reloadProfilesAsync();
             if (_disposed || generation != _loadGeneration)
             {
                 return;
             }
 
-            IpcResponse profilesResp = profilesTask.Result;
-            IpcResponse prefsResp = prefsTask.Result;
-
-            List<ModelProfileSummaryDto> profiles = profilesResp.Success && profilesResp.ModelProfiles?.Profiles is not null
-                ? [.. profilesResp.ModelProfiles.Profiles]
-                : [];
-            UserAiPreferencesDto prefs = prefsResp.Success && prefsResp.UserAiPreferences is not null
-                ? prefsResp.UserAiPreferences
-                : _loadedPreferences;
-
-            ApplyLoadedData(profiles, prefs);
-            _onSynced(profiles, prefs);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            AppDiagnostics.Warning("AiModels", $"Failed to load AI model profiles: {ex.Message}");
+            _profiles = profiles;
+            RebuildRows();
         }
         finally
         {
@@ -447,7 +440,9 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
             Models[i].RefreshLocalizedText();
         }
 
+        OnPropertyChanged(nameof(RoleTitle));
         OnPropertyChanged(nameof(ModalHeaderTitle));
+        OnPropertyChanged(nameof(EmptyCustomHint));
         OnPropertyChanged(nameof(FormTestButtonText));
         OnPropertyChanged(nameof(FormModelIdPlaceholder));
         OnPropertyChanged(nameof(FormRevealApiKeyTooltip));
@@ -474,12 +469,6 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
     }
 
     [RelayCommand]
-    private void ToggleNetworkPrivacySection()
-    {
-        IsNetworkPrivacyExpanded = !IsNetworkPrivacyExpanded;
-    }
-
-    [RelayCommand]
     private void BeginAddModel()
     {
         if (!CanInteract)
@@ -493,10 +482,10 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
             EditingProfileId = null;
             FormDisplayName = string.Empty;
             FormIsLocal = false;
-            FormIsAnalysisRole = true;
-            RefreshAvailableProtocols(ModelRoleKind.AnalysisLlm, ModelProtocolKind.OpenAiChat);
-            FormModelId = GetDefaultModelId(ModelProtocolKind.OpenAiChat, isLocal: false);
-            FormEndpointUrl = GetDefaultBaseUrl(ModelProtocolKind.OpenAiChat, isLocal: false);
+            ModelProtocolKind defaultProtocol = GetDefaultProtocol(Role);
+            RefreshAvailableProtocols(defaultProtocol);
+            FormModelId = GetDefaultModelId(defaultProtocol, isLocal: false);
+            FormEndpointUrl = GetDefaultBaseUrl(defaultProtocol, isLocal: false);
             FormApiKey = string.Empty;
             FormHasStoredApiKey = false;
             FormStoredMaskedApiKey = null;
@@ -528,9 +517,9 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
         {
             EditingProfileId = row.ProfileId;
             FormDisplayName = row.Profile.DisplayName;
-            FormIsLocal = row.IsLocalTransport;
-            FormIsAnalysisRole = row.Role == ModelRoleKind.AnalysisLlm;
-            RefreshAvailableProtocols(row.Role, row.Protocol);
+            // A LAN gateway can sit behind a DNS name that does not look local, and only Local shows the LAN option.
+            FormIsLocal = row.IsLocalTransport || row.Profile.AllowPrivateLanGateway;
+            RefreshAvailableProtocols(row.Protocol);
             FormModelId = row.ModelId;
             FormEndpointUrl = row.BaseUrl;
             FormApiKey = string.Empty;
@@ -583,25 +572,6 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
     }
 
     [RelayCommand]
-    private void SetFormRole(string? role)
-    {
-        bool isAnalysis = string.Equals(role, "analysis", StringComparison.OrdinalIgnoreCase);
-        if (FormIsAnalysisRole == isAnalysis)
-        {
-            return;
-        }
-
-        FormIsAnalysisRole = isAnalysis;
-        ModelRoleKind roleKind = isAnalysis ? ModelRoleKind.AnalysisLlm : ModelRoleKind.LiveDecision;
-        ModelProtocolKind defaultProtocol = isAnalysis
-            ? ModelProtocolKind.OpenAiChat
-            : ModelProtocolKind.GeminiDecisions;
-        ClearFormTestState();
-        RefreshAvailableProtocols(roleKind, defaultProtocol);
-        ApplyPresetDefaultsIfUnedited();
-    }
-
-    [RelayCommand]
     private void ToggleRevealApiKey()
     {
         FormRevealApiKey = !FormRevealApiKey;
@@ -631,7 +601,7 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
             {
                 if (IsElevationCancelled(response))
                 {
-                    _ui.ShowToast(Loc.Instance.AiModelsModalTitle, Loc.Instance.CommonElevationCancelled, ToastSeverity.Info);
+                    _ui.ShowToast(RoleTitle, Loc.Instance.CommonElevationCancelled, ToastSeverity.Info);
                     return;
                 }
 
@@ -639,7 +609,7 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
                 row.MarkTestResult(success: false, latencyMs: 0, errorMessage: err);
                 _testStatusById[row.ProfileId] = (false, 0, true, err);
                 _ui.ShowToast(
-                    Loc.Instance.AiModelsModalTitle,
+                    RoleTitle,
                     Loc.FormatApp("AiModels.ToastTestFailedFormat", row.DisplayName, err),
                     ToastSeverity.Error);
                 return;
@@ -651,7 +621,7 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
                 row.MarkTestResult(success: true, latencyMs: result.LatencyMs, errorMessage: null);
                 _testStatusById[row.ProfileId] = (true, result.LatencyMs, false, null);
                 _ui.ShowInfoToast(
-                    Loc.Instance.AiModelsModalTitle,
+                    RoleTitle,
                     Loc.FormatApp("AiModels.ToastTestSuccessFormat", row.DisplayName, result.LatencyMs));
             }
             else
@@ -660,7 +630,7 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
                 row.MarkTestResult(success: false, latencyMs: result?.LatencyMs ?? 0, errorMessage: diag);
                 _testStatusById[row.ProfileId] = (false, result?.LatencyMs ?? 0, true, diag);
                 _ui.ShowToast(
-                    Loc.Instance.AiModelsModalTitle,
+                    RoleTitle,
                     Loc.FormatApp("AiModels.ToastTestFailedFormat", row.DisplayName, diag),
                     ToastSeverity.Error);
             }
@@ -692,15 +662,13 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
         FormTestFeedback = string.Empty;
         try
         {
-            ModelRoleKind role = FormIsAnalysisRole ? ModelRoleKind.AnalysisLlm : ModelRoleKind.LiveDecision;
-            ModelProtocolKind protocol = FormSelectedProtocol?.Protocol
-                ?? (FormIsAnalysisRole ? ModelProtocolKind.OpenAiChat : ModelProtocolKind.GeminiDecisions);
+            ModelProtocolKind protocol = FormSelectedProtocol?.Protocol ?? GetDefaultProtocol(Role);
             string? explicitApiKey = string.IsNullOrWhiteSpace(FormApiKey) ? null : FormApiKey.Trim();
             string? profileIdForStoredKey = explicitApiKey is null && !FormClearApiKey ? EditingProfileId : null;
 
             var request = new TestModelConnectionRequest(
                 ProfileId: profileIdForStoredKey,
-                Role: role,
+                Role: Role,
                 Protocol: protocol,
                 BaseUrl: normalizedUrl,
                 ModelId: normalizedModelId,
@@ -712,7 +680,7 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
             {
                 if (IsElevationCancelled(response))
                 {
-                    _ui.ShowToast(Loc.Instance.AiModelsModalTitle, Loc.Instance.CommonElevationCancelled, ToastSeverity.Info);
+                    _ui.ShowToast(RoleTitle, Loc.Instance.CommonElevationCancelled, ToastSeverity.Info);
                     return;
                 }
 
@@ -765,9 +733,9 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
             ? normalizedModelId!
             : FormDisplayName.Trim();
 
-        ModelRoleKind role = FormIsAnalysisRole ? ModelRoleKind.AnalysisLlm : ModelRoleKind.LiveDecision;
-        ModelProtocolKind protocol = FormSelectedProtocol?.Protocol
-            ?? (FormIsAnalysisRole ? ModelProtocolKind.OpenAiChat : ModelProtocolKind.GeminiDecisions);
+        bool isNewModel = !IsEditingExistingProfile;
+        ModelRoleKind role = Role;
+        ModelProtocolKind protocol = FormSelectedProtocol?.Protocol ?? GetDefaultProtocol(role);
         string? explicitApiKey = string.IsNullOrWhiteSpace(FormApiKey) ? null : FormApiKey.Trim();
         bool clearApiKey = FormHasStoredApiKey && explicitApiKey is null && FormClearApiKey;
 
@@ -790,7 +758,7 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
             {
                 if (IsElevationCancelled(response))
                 {
-                    _ui.ShowToast(Loc.Instance.AiModelsModalTitle, Loc.Instance.CommonElevationCancelled, ToastSeverity.Info);
+                    _ui.ShowToast(RoleTitle, Loc.Instance.CommonElevationCancelled, ToastSeverity.Info);
                     return;
                 }
 
@@ -799,15 +767,21 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
                 return;
             }
 
-            if (response.ModelProfile is { } saved && FormTestSucceeded)
+            ModelProfileSummaryDto? saved = response.ModelProfile;
+            if (saved is not null && FormTestSucceeded)
             {
                 _testStatusById[saved.ProfileId] = (true, _lastFormTestLatencyMs, false, null);
             }
 
-            await ReloadFromServiceAsync();
+            await ReloadProfilesAsync();
+            if (isNewModel && saved is not null)
+            {
+                await _activateModelAsync(role, saved.ProfileId);
+            }
+
             IsEditingModelForm = false;
             _ui.ShowInfoToast(
-                Loc.Instance.AiModelsModalTitle,
+                RoleTitle,
                 Loc.FormatApp("AiModels.ToastSavedFormat", displayName));
         }
         finally
@@ -834,7 +808,7 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
             {
                 if (IsElevationCancelled(response))
                 {
-                    _ui.ShowToast(Loc.Instance.AiModelsModalTitle, Loc.Instance.CommonElevationCancelled, ToastSeverity.Info);
+                    _ui.ShowToast(RoleTitle, Loc.Instance.CommonElevationCancelled, ToastSeverity.Info);
                     return;
                 }
 
@@ -843,9 +817,9 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
             }
 
             _testStatusById.Remove(row.ProfileId);
-            await ReloadFromServiceAsync();
+            await ReloadProfilesAsync();
             _ui.ShowInfoToast(
-                Loc.Instance.AiModelsModalTitle,
+                RoleTitle,
                 Loc.FormatApp("AiModels.ToastDeletedFormat", row.DisplayName));
         }
         finally
@@ -898,165 +872,53 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
         _lastFormTestLatencyMs = 0;
     }
 
-    partial void OnStrictRedactionChanged(bool value)
+    private void RebuildRows()
     {
-        if (_suppressPreferenceSideEffects || _disposed)
+        Models.Clear();
+        Models.Add(new AiModelRowViewModel(new ModelProfileSummaryDto(
+            ProfileId: BuiltInProfileId,
+            DisplayName: string.Empty,
+            Role: Role,
+            Protocol: ModelProtocolKind.BuiltinOffline,
+            BaseUrl: string.Empty,
+            ModelId: "deterministic",
+            HasApiKey: false,
+            MaskedApiKey: null,
+            AllowPrivateLanGateway: false,
+            TimeoutSeconds: 0,
+            MaxTokens: 0,
+            IsBuiltIn: true)));
+
+        for (int i = 0; i < _profiles.Count; i++)
         {
-            return;
-        }
-
-        _ = SaveStrictRedactionAsync(value);
-    }
-
-    private async Task SaveStrictRedactionAsync(bool strictRedaction)
-    {
-        IsSavingPreferences = true;
-        try
-        {
-            var request = new SaveUserAiPreferencesRequest(
-                ActiveDecisionModelProfileId: _loadedPreferences.ActiveDecisionModelProfileId,
-                ActiveAnalysisModelProfileId: _loadedPreferences.ActiveAnalysisModelProfileId,
-                StrictRedaction: strictRedaction);
-
-            IpcResponse response = await _backend.SaveUserAiPreferencesAsync(request);
-            if (!response.Success)
+            ModelProfileSummaryDto profile = _profiles[i];
+            if (profile.Role != Role || profile.IsBuiltIn || profile.Protocol == ModelProtocolKind.BuiltinOffline)
             {
-                SetStrictRedactionWithoutSideEffects(_loadedPreferences.StrictRedaction);
-
-                if (IsElevationCancelled(response))
-                {
-                    _ui.ShowToast(Loc.Instance.AiModelsModalTitle, Loc.Instance.CommonElevationCancelled, ToastSeverity.Info);
-                    return;
-                }
-
-                _ui.ShowErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
-                return;
+                continue;
             }
 
-            UserAiPreferencesDto updated = response.UserAiPreferences
-                ?? new UserAiPreferencesDto(
-                    _loadedPreferences.ActiveDecisionModelProfileId,
-                    _loadedPreferences.ActiveAnalysisModelProfileId,
-                    strictRedaction);
-
-            _loadedPreferences = updated;
-            SetStrictRedactionWithoutSideEffects(updated.StrictRedaction);
-            _onSynced(_lastProfiles, updated);
-            _ui.ShowInfoToast(Loc.Instance.AiModelsModalTitle, Loc.Instance.AiModelsToastPreferencesSaved);
-        }
-        catch (OperationCanceledException)
-        {
-            SetStrictRedactionWithoutSideEffects(_loadedPreferences.StrictRedaction);
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            AppDiagnostics.Warning("AiModels", $"Failed to save AI preferences: {ex.Message}");
-            SetStrictRedactionWithoutSideEffects(_loadedPreferences.StrictRedaction);
-            if (!_disposed)
+            var row = new AiModelRowViewModel(profile);
+            if (_testStatusById.TryGetValue(row.ProfileId, out (bool Verified, int LatencyMs, bool Failed, string? Error) status))
             {
-                _ui.ShowErrorDialog(ex.Message);
-            }
-        }
-        finally
-        {
-            IsSavingPreferences = false;
-        }
-    }
-
-    private void SetStrictRedactionWithoutSideEffects(bool value)
-    {
-        _suppressPreferenceSideEffects = true;
-        try
-        {
-            StrictRedaction = value;
-        }
-        finally
-        {
-            _suppressPreferenceSideEffects = false;
-        }
-    }
-
-    private void ApplyLoadedData(
-        List<ModelProfileSummaryDto> profiles,
-        UserAiPreferencesDto preferences)
-    {
-        _lastProfiles = profiles;
-        _loadedPreferences = preferences;
-
-        void ApplyOnUi()
-        {
-            SetStrictRedactionWithoutSideEffects(preferences.StrictRedaction);
-
-            Models.Clear();
-
-            bool hasBuiltInOffline = false;
-            int customCount = 0;
-
-            for (int i = 0; i < profiles.Count; i++)
-            {
-                ModelProfileSummaryDto dto = profiles[i];
-                if (dto.IsBuiltIn || dto.Protocol == ModelProtocolKind.BuiltinOffline)
+                if (status.Verified)
                 {
-                    hasBuiltInOffline = true;
+                    row.MarkTestResult(success: true, latencyMs: status.LatencyMs, errorMessage: null);
                 }
-                else
+                else if (status.Failed)
                 {
-                    customCount++;
+                    row.MarkTestResult(success: false, latencyMs: status.LatencyMs, errorMessage: status.Error);
                 }
             }
 
-            if (!hasBuiltInOffline)
-            {
-                var builtin = new ModelProfileSummaryDto(
-                    ProfileId: BuiltinOfflineProfileId,
-                    DisplayName: Loc.Instance.SettingsBuiltinOfflineModel,
-                    Role: ModelRoleKind.LiveDecision,
-                    Protocol: ModelProtocolKind.BuiltinOffline,
-                    BaseUrl: string.Empty,
-                    ModelId: "deterministic",
-                    HasApiKey: false,
-                    MaskedApiKey: null,
-                    AllowPrivateLanGateway: false,
-                    TimeoutSeconds: 0,
-                    MaxTokens: 0,
-                    IsBuiltIn: true);
-                Models.Add(new AiModelRowViewModel(builtin));
-            }
-
-            for (int i = 0; i < profiles.Count; i++)
-            {
-                var row = new AiModelRowViewModel(profiles[i]);
-                if (_testStatusById.TryGetValue(row.ProfileId, out (bool Verified, int LatencyMs, bool Failed, string? Error) status))
-                {
-                    if (status.Verified)
-                    {
-                        row.MarkTestResult(success: true, latencyMs: status.LatencyMs, errorMessage: null);
-                    }
-                    else if (status.Failed)
-                    {
-                        row.MarkTestResult(success: false, latencyMs: status.LatencyMs, errorMessage: status.Error);
-                    }
-                }
-
-                Models.Add(row);
-            }
-
-            HasCustomModels = customCount > 0;
+            Models.Add(row);
         }
 
-        if (Dispatcher.UIThread.CheckAccess())
-        {
-            ApplyOnUi();
-        }
-        else
-        {
-            Dispatcher.UIThread.Post(ApplyOnUi);
-        }
+        HasCustomModels = Models.Count > 1;
     }
 
-    private void RefreshAvailableProtocols(ModelRoleKind role, ModelProtocolKind selectProtocol)
+    private void RefreshAvailableProtocols(ModelProtocolKind selectProtocol)
     {
-        ModelProtocolOptionItem[] source = role == ModelRoleKind.AnalysisLlm
+        ModelProtocolOptionItem[] source = Role == ModelRoleKind.AnalysisLlm
             ? s_analysisProtocols
             : s_decisionProtocols;
 
@@ -1144,6 +1006,12 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
         {
+            // A rejected LAN address needs the LAN option, and only Local shows it.
+            if (IsLocalEndpoint(FormEndpointUrl, FormSelectedProtocol?.Protocol ?? GetDefaultProtocol(Role)))
+            {
+                FormIsLocal = true;
+            }
+
             errorMessage = ex.Message;
             return false;
         }
@@ -1176,6 +1044,10 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
 
         return false;
     }
+
+    private static ModelProtocolKind GetDefaultProtocol(ModelRoleKind role) => role == ModelRoleKind.LiveDecision
+        ? ModelProtocolKind.GeminiDecisions
+        : ModelProtocolKind.OpenAiChat;
 
     private static string GetDefaultBaseUrl(ModelProtocolKind protocol, bool isLocal)
     {

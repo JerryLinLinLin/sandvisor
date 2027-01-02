@@ -9,12 +9,14 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Input;
 using Avalonia.Input.Raw;
+using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
@@ -2454,7 +2456,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
     }
 
     [AvaloniaFact]
-    public async Task SettingsDetectionRowsSearchAndRulePacksAiModelsModalsWorkEndToEnd()
+    public async Task SettingsDetectionRowsSearchAndRulePacksModalWorkEndToEnd()
     {
         SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
         global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
@@ -2473,18 +2475,18 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
 
-            // 1. All 4 S2 Behavior Analysis rows render cleanly and total Settings search row count is 44.
+            // 1. All 4 detection and AI model rows render cleanly and total Settings search row count is 45.
             Assert.Equal(45, viewModel.Settings.Search.MatchCount);
             Border detectionRulesRow = Assert.IsType<Border>(settingsView.FindControl<Border>("DetectionRulesSettingsRow"));
             Border liveDecisionRow = Assert.IsType<Border>(settingsView.FindControl<Border>("LiveDecisionModelSettingsRow"));
             Border analysisModelRow = Assert.IsType<Border>(settingsView.FindControl<Border>("AnalysisModelSettingsRow"));
-            Border aiModelsRow = Assert.IsType<Border>(settingsView.FindControl<Border>("AiModelsSettingsRow"));
+            Border strictRedactionRow = Assert.IsType<Border>(settingsView.FindControl<Border>("StrictRedactionSettingsRow"));
             Assert.True(detectionRulesRow.IsEffectivelyVisible);
             Assert.True(liveDecisionRow.IsEffectivelyVisible);
             Assert.True(analysisModelRow.IsEffectivelyVisible);
-            Assert.True(aiModelsRow.IsEffectivelyVisible);
+            Assert.True(strictRedactionRow.IsEffectivelyVisible);
 
-            // 2. Settings sticky search indexes all 4 S2 rows across languages.
+            // 2. Settings sticky search indexes all 4 rows across languages.
             viewModel.Settings.SearchQuery = "rule pack";
             PumpUi(window);
             Assert.Equal(1, viewModel.Settings.Search.MatchCount);
@@ -2495,7 +2497,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.Equal(2, viewModel.Settings.Search.MatchCount);
             Assert.True(viewModel.Settings.Search.ShowLiveDecisionModel);
-            Assert.True(viewModel.Settings.Search.ShowAiModels);
+            Assert.True(viewModel.Settings.Search.ShowStrictRedaction);
 
             viewModel.Settings.SearchQuery = "offline baseline";
             PumpUi(window);
@@ -2514,8 +2516,14 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.SearchQuery = "dpapi";
             PumpUi(window);
+            Assert.Equal(2, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowLiveDecisionModel);
+            Assert.True(viewModel.Settings.Search.ShowAnalysisModel);
+
+            viewModel.Settings.SearchQuery = "redaction";
+            PumpUi(window);
             Assert.Equal(1, viewModel.Settings.Search.MatchCount);
-            Assert.True(viewModel.Settings.Search.ShowAiModels);
+            Assert.True(viewModel.Settings.Search.ShowStrictRedaction);
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
@@ -2550,53 +2558,6 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             viewModel.RulePacksModal.CloseCommand.Execute(null);
             PumpUi(window);
             Assert.False(viewModel.IsRulePacksModalOpen);
-
-            // 4. Open AiModelsModalView via Configure button, add a custom loopback analysis model (fake key),
-            //    verify masked storage + Settings dropdown sync + Network & Privacy disclosure, then close.
-            Button configureModelsBtn = Assert.IsType<Button>(settingsView.FindControl<Button>("ConfigureAiModelsButton"));
-            Assert.NotNull(configureModelsBtn.Command);
-            configureModelsBtn.Command.Execute(configureModelsBtn.CommandParameter);
-            await viewModel.AiModelsModal.OpenAsync();
-            PumpUi(window);
-
-            Assert.True(viewModel.IsAiModelsModalOpen);
-            AiModelsModalView aiModelsView = FindSingleDescendant<AiModelsModalView>(window);
-            Assert.True(aiModelsView.IsEffectivelyVisible);
-            Assert.False(viewModel.AiModelsModal.IsNetworkPrivacyExpanded);
-
-            viewModel.AiModelsModal.ToggleNetworkPrivacySectionCommand.Execute(null);
-            PumpUi(window);
-            Assert.True(viewModel.AiModelsModal.IsNetworkPrivacyExpanded);
-            Border privacyPanel = Assert.IsType<Border>(aiModelsView.FindControl<Border>("AiModelsNetworkPrivacyPanel"));
-            Assert.True(privacyPanel.IsEffectivelyVisible);
-
-            viewModel.AiModelsModal.BeginAddModelCommand.Execute(null);
-            PumpUi(window);
-            Assert.True(viewModel.AiModelsModal.IsEditingModelForm);
-
-            viewModel.AiModelsModal.SetFormTransportCommand.Execute("local");
-            viewModel.AiModelsModal.SetFormRoleCommand.Execute("analysis");
-            viewModel.AiModelsModal.FormDisplayName = "Local Loopback Analysis";
-            viewModel.AiModelsModal.FormModelId = "mock-analysis-v1";
-            viewModel.AiModelsModal.FormEndpointUrl = "http://127.0.0.1:18080/v1";
-            viewModel.AiModelsModal.FormApiKey = "sv-mock-key-1234567890";
-            PumpUi(window);
-
-            await viewModel.AiModelsModal.SaveModelFormCommand.ExecuteAsync(null);
-            PumpUi(window);
-
-            Assert.False(viewModel.AiModelsModal.IsEditingModelForm);
-            Assert.True(viewModel.AiModelsModal.HasCustomModels);
-            Assert.Contains(
-                viewModel.Settings.AnalysisModelOptions,
-                static o => string.Equals(o.DisplayName, "Local Loopback Analysis", StringComparison.Ordinal));
-            Assert.DoesNotContain(
-                backend.ModelProfiles,
-                static p => string.Equals(p.MaskedApiKey, "sv-mock-key-1234567890", StringComparison.Ordinal));
-
-            viewModel.AiModelsModal.CloseCommand.Execute(null);
-            PumpUi(window);
-            Assert.False(viewModel.IsAiModelsModalOpen);
         }
         finally
         {
@@ -2918,38 +2879,11 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             viewModel.Settings.SearchQuery = "代理";
             PumpUi(window);
             Assert.True(viewModel.Settings.Search.ShowNetworkProxy);
-            Assert.False(viewModel.Settings.Search.ShowAiModels);
+            Assert.False(viewModel.Settings.Search.ShowStrictRedaction);
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
             Assert.Equal(45, viewModel.Settings.Search.MatchCount);
-
-            // 6. AI Models modal Privacy disclosure no longer contains a duplicate proxy input box.
-            await viewModel.Settings.RefreshDetectionConfigSummaryAsync();
-            Button configureModelsBtn = Assert.IsType<Button>(settingsView.FindControl<Button>("ConfigureAiModelsButton"));
-            configureModelsBtn.Command!.Execute(configureModelsBtn.CommandParameter);
-            await viewModel.AiModelsModal.OpenAsync();
-            viewModel.AiModelsModal.ToggleNetworkPrivacySectionCommand.Execute(null);
-            PumpUi(window);
-
-            AiModelsModalView aiModelsView = FindSingleDescendant<AiModelsModalView>(window);
-            Assert.Null(aiModelsView.FindControl<TextBox>("AiModelsProxyUrlTextBox"));
-            Assert.NotNull(aiModelsView.FindControl<ToggleButton>("AiModelsStrictRedactionToggle"));
-
-            if (!string.IsNullOrWhiteSpace(captureDir))
-            {
-                viewModel.Notifications.Clear();
-                PumpUi(window);
-                CaptureIfRequested(window, captureDir, "ai-models-privacy-en-light.png");
-                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
-                PumpUi(window);
-                CaptureIfRequested(window, captureDir, "ai-models-privacy-en-dark.png");
-                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
-                PumpUi(window);
-            }
-
-            viewModel.AiModelsModal.CloseCommand.Execute(null);
-            PumpUi(window);
         }
         finally
         {
@@ -2958,6 +2892,318 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             window.AllowExit = true;
             window.Close();
         }
+    }
+
+    [AvaloniaFact]
+    public async Task DecisionModelAndReportLlmAreConfiguredInSeparateModals()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        var backend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.EnglishLanguageCode), CreateSeedRunning());
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateSettingsCommand.Execute(null);
+            await viewModel.Settings.RefreshDetectionConfigSummaryAsync();
+            PumpUi(window);
+
+            SettingsViewModel settings = viewModel.Settings;
+            AiModelsModalViewModel modal = viewModel.AiModelsModal;
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+
+            // 1. "Add model" in the decision dropdown opens the decision form and never becomes a selection.
+            ComboBox decisionPicker = Assert.IsType<ComboBox>(settingsView.FindControl<ComboBox>("LiveDecisionModelComboBox"));
+            settingsView.FindControl<Border>("StrictRedactionSettingsRow")!.BringIntoView();
+            PumpUi(window);
+            decisionPicker.IsDropDownOpen = true;
+            PumpUi(window);
+            Popup popup = Assert.Single(decisionPicker.GetVisualDescendants().OfType<Popup>());
+            Button addButton = Assert.Single(popup.Child!.GetVisualDescendants().OfType<Button>(), static b => b.Classes.Contains("AiModelPickerAdd"));
+            CaptureAllStates("settings-picker-open", decisionPicker);
+            decisionPicker.ContainerFromIndex(0)!.Focus(NavigationMethod.Tab);
+            window.KeyPressQwerty(PhysicalKey.Tab, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.Same(addButton, TopLevel.GetTopLevel(addButton)!.FocusManager!.GetFocusedElement());
+            window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+            PumpUi(window);
+
+            Assert.False(decisionPicker.IsDropDownOpen);
+            Assert.True(Assert.Single(settings.DecisionModelOptions).IsBuiltIn);
+            Assert.Same(settings.DecisionModelOptions[0], settings.SelectedDecisionModelOption);
+            Assert.True(viewModel.IsAiModelsModalOpen);
+            Assert.True(modal.IsEditingModelForm);
+            Assert.Equal(ModelRoleKind.LiveDecision, modal.Role);
+            AiModelsModalView modalView = FindSingleDescendant<AiModelsModalView>(window);
+            Assert.Equal("Add live decision model", modalView.FindControl<TextBlock>("AiModelsModalTitleText")!.Text);
+            Assert.Equal(7, modal.AvailableProtocols.Count);
+            Assert.Equal(
+                ["Decision APIs", "General LLM APIs"],
+                modal.AvailableProtocols.Select(static p => p.GroupHeader).OfType<string>());
+            CaptureAllStates("decision-form");
+            ComboBox protocolPicker = Assert.IsType<ComboBox>(modalView.FindControl<ComboBox>("AiModelProtocolComboBox"));
+            CaptureAllStates("decision-protocols-open", protocolPicker);
+            protocolPicker.IsDropDownOpen = false;
+
+            // 2. A new model becomes the active one for its own role only.
+            modal.FormDisplayName = "Team Scorer";
+            modal.FormApiKey = "sv-mock-key-1234567890";
+            await modal.SaveModelFormCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.False(modal.IsEditingModelForm);
+            string decisionId = Assert.Single(backend.ModelProfiles, static p => !p.IsBuiltIn).ProfileId;
+            Assert.Equal(decisionId, backend.UserAiPreferences.ActiveDecisionModelProfileId);
+            Assert.Null(backend.UserAiPreferences.ActiveAnalysisModelProfileId);
+            Assert.Equal("Team Scorer", settings.SelectedDecisionModelOption?.DisplayName);
+            Assert.DoesNotContain(
+                backend.ModelProfiles,
+                static p => string.Equals(p.MaskedApiKey, "sv-mock-key-1234567890", StringComparison.Ordinal));
+            CaptureAllStates("decision-list");
+            modal.CloseCommand.Execute(null);
+            PumpUi(window);
+
+            // 3. The gear on the report row opens a modal without any decision model in it.
+            Button manageReportButton = Assert.IsType<Button>(settingsView.FindControl<Button>("ManageReportModelsButton"));
+            Assert.Equal("Manage report LLMs", AutomationProperties.GetName(manageReportButton));
+            manageReportButton.Command!.Execute(manageReportButton.CommandParameter);
+            PumpUi(window);
+            modalView = FindSingleDescendant<AiModelsModalView>(window);
+            Assert.Equal(ModelRoleKind.AnalysisLlm, modal.Role);
+            Assert.Equal("Report LLM", modalView.FindControl<TextBlock>("AiModelsModalTitleText")!.Text);
+            Assert.Equal("Built-in rule summary", Assert.Single(modal.Models).DisplayName);
+            Assert.True(modal.ShowEmptyCustomHint);
+            CaptureAllStates("report-list-empty");
+
+            modal.BeginAddModelCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(4, modal.AvailableProtocols.Count);
+            Assert.All(modal.AvailableProtocols, static p => Assert.Null(p.GroupHeader));
+            CheckBox allowLan = Assert.IsType<CheckBox>(modalView.FindControl<CheckBox>("AiModelAllowLanCheckBox"));
+            Assert.False(allowLan.IsEffectivelyVisible);
+            modal.SetFormTransportCommand.Execute("local");
+            PumpUi(window);
+            Assert.True(allowLan.IsEffectivelyVisible);
+            CaptureAllStates("report-form-local");
+
+            // A LAN address entered as a cloud model is rejected, and the option that allows it comes into view unticked.
+            modal.SetFormTransportCommand.Execute("cloud");
+            modal.FormEndpointUrl = "http://192.168.1.50:11434/v1";
+            await modal.SaveModelFormCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(modal.IsEditingModelForm);
+            Assert.False(string.IsNullOrEmpty(modal.FormTestFeedback));
+            Assert.True(allowLan.IsEffectivelyVisible);
+            Assert.False(allowLan.IsChecked);
+
+            modal.FormDisplayName = "Local Writer";
+            modal.FormEndpointUrl = "http://127.0.0.1:18080/v1";
+            modal.FormModelId = "mock-report-v1";
+            await modal.SaveModelFormCommand.ExecuteAsync(null);
+            PumpUi(window);
+            string reportId = Assert.Single(backend.ModelProfiles, static p => p.Role == ModelRoleKind.AnalysisLlm).ProfileId;
+            Assert.Equal(new UserAiPreferencesDto(decisionId, reportId, StrictRedaction: false), backend.UserAiPreferences);
+            Assert.Equal("Local Writer", settings.SelectedAnalysisModelOption?.DisplayName);
+
+            // 4. Editing keeps the active choice, even when another model is active.
+            await settings.ActivateAiModelAsync(ModelRoleKind.AnalysisLlm, null);
+            modal.BeginEditModelCommand.Execute(modal.Models[1]);
+            modal.FormDisplayName = "Local Writer 2";
+            await modal.SaveModelFormCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.Null(backend.UserAiPreferences.ActiveAnalysisModelProfileId);
+            Assert.True(settings.SelectedAnalysisModelOption?.IsBuiltIn);
+            Assert.Contains(settings.AnalysisModelOptions, static o => o.DisplayName == "Local Writer 2");
+            modal.CloseCommand.Execute(null);
+            PumpUi(window);
+
+            // 5. The redaction switch on the settings page saves without touching either model choice.
+            ToggleButton redactionToggle = Assert.IsType<ToggleButton>(settingsView.FindControl<ToggleButton>("StrictRedactionToggle"));
+            redactionToggle.IsChecked = true;
+            await WaitForConditionAsync(() => backend.UserAiPreferences.StrictRedaction, window);
+            Assert.Equal(decisionId, backend.UserAiPreferences.ActiveDecisionModelProfileId);
+            CaptureAllStates("settings-rows");
+
+            // 6. Inspector entry points open the role they belong to. Deleting the active model falls back to the built-in one.
+            viewModel.Inspector.OpenAiModelsFromReportCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(ModelRoleKind.AnalysisLlm, modal.Role);
+            modal.CloseCommand.Execute(null);
+            viewModel.Inspector.ConfigureDecisionModelCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(ModelRoleKind.LiveDecision, modal.Role);
+            Assert.False(modal.IsEditingModelForm);
+            await modal.DeleteModelCommand.ExecuteAsync(modal.Models[1]);
+            PumpUi(window);
+            Assert.True(settings.SelectedDecisionModelOption?.IsBuiltIn);
+            Assert.True(settings.StrictRedaction);
+            modal.CloseCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.IsAiModelsModalOpen);
+
+            // 7. Clicking the scroll bar of a long list does not count as "Add model".
+            ModelProfileSummaryDto template = Assert.Single(backend.ModelProfiles, static p => !p.IsBuiltIn);
+            backend.ModelProfiles.AddRange(Enumerable.Range(1, 12).Select(i => template with
+            {
+                ProfileId = $"scorer-{i}",
+                DisplayName = $"Scorer {i}",
+                Role = ModelRoleKind.LiveDecision,
+            }));
+            await settings.ReloadAiModelProfilesAsync();
+            decisionPicker.IsDropDownOpen = true;
+            PumpUi(window);
+            RepeatButton scrollBarButton = popup.Child!.GetVisualDescendants().OfType<RepeatButton>().First();
+            scrollBarButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            PumpUi(window);
+            Assert.True(decisionPicker.IsDropDownOpen);
+            Assert.False(viewModel.IsAiModelsModalOpen);
+            Assert.True(addButton.IsEffectivelyVisible);
+            CaptureAllStates("settings-picker-long", decisionPicker);
+            decisionPicker.IsDropDownOpen = false;
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+
+        void CaptureAllStates(string name, ComboBox? dropDown = null)
+        {
+            if (string.IsNullOrWhiteSpace(captureDir))
+            {
+                return;
+            }
+
+            viewModel.Notifications.Clear();
+            foreach ((string language, AppThemeMode theme, int width, int height, string suffix) in new[]
+            {
+                (SandvisorLocalizer.EnglishLanguageCode, AppThemeMode.Light, 1160, 700, "en-light"),
+                ("zh-CN", AppThemeMode.Dark, 1160, 700, "zh-dark"),
+                ("zh-CN", AppThemeMode.Light, 820, 560, "zh-light-compact"),
+            })
+            {
+                SandvisorLocalizer.SetLanguage(language);
+                global::Sandvisor.App.App.ApplyThemeMode(theme);
+                window.Width = width;
+                window.Height = height;
+                PumpUi(window);
+                FindSingleDescendant<SettingsView>(window).FindControl<Border>("StrictRedactionSettingsRow")!.BringIntoView();
+                PumpUi(window);
+                if (dropDown is not null)
+                {
+                    // Scrolling and resizing close or misplace an open dropdown, so open it again in its final place.
+                    dropDown.IsDropDownOpen = false;
+                    PumpUi(window);
+                    dropDown.IsDropDownOpen = true;
+                    PumpUi(window);
+                    Assert.True(dropDown.IsDropDownOpen);
+                }
+
+                CaptureIfRequested(window, captureDir, $"ai-{name}-{suffix}.png", minWidth: 800, minHeight: 540);
+            }
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.Width = 1160;
+            window.Height = 700;
+            PumpUi(window);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task AiPreferenceSavesKeepEachOtherAndRevertOnFailure()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        var backend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.EnglishLanguageCode), CreateSeedRunning());
+        backend.ModelProfiles.Add(CreateProfile("model-a", ModelRoleKind.LiveDecision, ModelProtocolKind.GeminiDecisions));
+        backend.ModelProfiles.Add(CreateProfile("model-b", ModelRoleKind.AnalysisLlm, ModelProtocolKind.OpenAiChat));
+        backend.UserAiPreferences = new UserAiPreferencesDto("model-a", "model-b", StrictRedaction: true);
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            SettingsViewModel settings = viewModel.Settings;
+
+            // 0. When the first load fails, nothing is saved and the list that Inspector loaded itself stays.
+            viewModel.Inspector.SyncAiModelOptionsFromSettings(backend.UserAiPreferences, backend.ModelProfiles);
+            backend.CustomHandler = static (request, _) => Task.FromResult<IpcResponse?>(
+                request.Command == IpcCommands.ListModelProfiles
+                    ? new IpcResponse(request.RequestId, Success: false, ErrorMessage: "The service is restarting.")
+                    : null);
+            Assert.False(await settings.ActivateAiModelAsync(ModelRoleKind.AnalysisLlm, null));
+            PumpUi(window);
+            Assert.Equal("model-b", backend.UserAiPreferences.ActiveAnalysisModelProfileId);
+            Assert.Equal(2, viewModel.Inspector.ReportAnalysisModels.Count);
+            viewModel.ActiveDialog!.ExecuteCancelCommand.Execute(null);
+            Assert.Null(viewModel.ActiveDialog);
+            backend.CustomHandler = null;
+
+            // 1. A change made before the settings were ever loaded keeps the other two stored choices.
+            Assert.True(await settings.ActivateAiModelAsync(ModelRoleKind.AnalysisLlm, null));
+            Assert.Equal(new UserAiPreferencesDto("model-a", null, StrictRedaction: true), backend.UserAiPreferences);
+            Assert.True(settings.StrictRedaction);
+
+            // 2. A second change made while the first is still being saved does not undo it, and neither does a reload.
+            TaskCompletionSource releaseSave = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            backend.CustomHandler = async (request, cancellationToken) =>
+            {
+                if (request.Command == IpcCommands.SaveUserAiPreferences)
+                {
+                    await releaseSave.Task.WaitAsync(cancellationToken);
+                }
+
+                return null;
+            };
+            settings.StrictRedaction = false;
+            settings.SelectedDecisionModelOption = settings.DecisionModelOptions[0];
+            Task reload = settings.RefreshDetectionConfigSummaryAsync();
+            PumpUi(window);
+            Assert.False(settings.StrictRedaction);
+            releaseSave.SetResult();
+            await reload;
+            PumpUi(window);
+            Assert.Equal(new UserAiPreferencesDto(null, null, StrictRedaction: false), backend.UserAiPreferences);
+            Assert.False(settings.StrictRedaction);
+            Assert.True(settings.SelectedDecisionModelOption?.IsBuiltIn);
+
+            // 3. A rejected save puts the stored choices back and tells the user why.
+            backend.CustomHandler = static (request, _) => Task.FromResult<IpcResponse?>(
+                request.Command == IpcCommands.SaveUserAiPreferences
+                    ? new IpcResponse(request.RequestId, Success: false, ErrorMessage: "The preference store is read-only.")
+                    : null);
+            settings.StrictRedaction = true;
+            await WaitForConditionAsync(() => viewModel.ActiveDialog is not null, window);
+            Assert.False(settings.StrictRedaction);
+            Assert.False(backend.UserAiPreferences.StrictRedaction);
+        }
+        finally
+        {
+            backend.CustomHandler = null;
+            window.AllowExit = true;
+            window.Close();
+        }
+
+        static ModelProfileSummaryDto CreateProfile(string id, ModelRoleKind role, ModelProtocolKind protocol) => new(
+            ProfileId: id,
+            DisplayName: id,
+            Role: role,
+            Protocol: protocol,
+            BaseUrl: "https://api.example.com/v1",
+            ModelId: id,
+            HasApiKey: true,
+            MaskedApiKey: "sv-…7890",
+            AllowPrivateLanGateway: false,
+            TimeoutSeconds: 0,
+            MaxTokens: 0,
+            IsBuiltIn: false);
     }
 
     [AvaloniaFact]

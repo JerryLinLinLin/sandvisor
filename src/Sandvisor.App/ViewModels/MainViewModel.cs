@@ -167,7 +167,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             NavigateHome,
             OpenSandboxGeneralSettings,
             launchIconCache,
-            OpenAiModelsModal,
+            role => OpenAiModelsModal(role, startAdding: false),
             () => RefreshStateAsync());
 
         Library = new LibraryViewModel(
@@ -233,7 +233,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         AiModelsModal = new AiModelsModalViewModel(
             _backend,
             uiCallbacks,
-            (profiles, prefs) => Settings.ApplyDetectionModelsAndPreferences(profiles, prefs),
+            () => Settings.ReloadAiModelProfilesAsync(),
+            (role, profileId) => Settings.ActivateAiModelAsync(role, profileId),
             CloseAiModelsModal);
 
         RulePacksModal = new RulePacksModalViewModel(
@@ -1854,8 +1855,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         IsAgentSkillModalOpen = false;
     }
 
-    [RelayCommand]
-    private void OpenAiModelsModal()
+    private void OpenAiModelsModal(Sandvisor.Core.Detection.ModelRoleKind role, bool startAdding)
     {
         if (IsAiModelsModalOpen)
         {
@@ -1863,7 +1863,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
 
         IsAiModelsModalOpen = true;
-        _ = AiModelsModal.OpenAsync();
+        _ = AiModelsModal.OpenAsync(role, startAdding);
     }
 
     [RelayCommand]
@@ -2343,7 +2343,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private void OnInspectorReportAnalysisModelChanged(string? profileId)
     {
-        _ = Settings.SelectAnalysisModelByIdAsync(profileId);
+        _ = Settings.ActivateAiModelAsync(Sandvisor.Core.Detection.ModelRoleKind.AnalysisLlm, profileId);
     }
 
     private void OnLanguageChanged()
