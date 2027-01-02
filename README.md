@@ -189,6 +189,12 @@ Third-party open-source components and their license notices are listed in [THIR
 
 Copyright © 2026 Hai Lin. Sandvisor is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for copyright and attribution details.
 
+## Contributors
+
+<a href="https://github.com/JerryLinLinLin/sandvisor/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=JerryLinLinLin/sandvisor" alt="Sandvisor contributors">
+</a>
+
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=JerryLinLinLin/sandvisor&type=Date)](https://star-history.com/#JerryLinLinLin/sandvisor&Date)

@@ -189,6 +189,12 @@ sandvisor skill install --detected
 
 Copyright © 2026 Hai Lin。Sandvisor 基于 [Apache License 2.0](LICENSE) 协议开源。版权与归属说明请参阅 [NOTICE](NOTICE)。
 
+## 贡献者
+
+<a href="https://github.com/JerryLinLinLin/sandvisor/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=JerryLinLinLin/sandvisor" alt="Sandvisor contributors">
+</a>
+
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=JerryLinLinLin/sandvisor&type=Date)](https://star-history.com/#JerryLinLinLin/sandvisor&Date)
