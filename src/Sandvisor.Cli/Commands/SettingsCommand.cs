@@ -51,6 +51,18 @@ internal static class SettingsCommand
         "home-file-delivery",
         "host-proxy-mode",
         "host-custom-proxy-url",
+        "app-launch-mode",
+        "app-reclick",
+        "app-behavior-monitoring",
+        "app-desktop-shortcut",
+        "app-start-menu-shortcut",
+        "app-isolation",
+        "app-network",
+        "app-vpn-adapter",
+        "app-bridge-adapter",
+        "app-clipboard",
+        "app-gpu",
+        "app-border-color",
         "context-menu-installed",
     ];
 
@@ -612,12 +624,210 @@ internal static class SettingsCommand
                 };
             }
 
+            case "app-launch-mode":
+            {
+                scope = "user";
+                AppLaunchModePreference mode = rawValue.Trim().ToLowerInvariant() switch
+                {
+                    "ask" => AppLaunchModePreference.Ask,
+                    "ephemeral" => AppLaunchModePreference.Ephemeral,
+                    "persistent" => AppLaunchModePreference.Persistent,
+                    _ => throw CliException.Usage(
+                        $"Invalid 'app-launch-mode' value '{rawValue}'. Valid values: ask, ephemeral, persistent.",
+                        command: "settings set"),
+                };
+                AppDefaultSettings defaults = current.EffectiveAppDefaults;
+                return current with
+                {
+                    AppDefaults = defaults with { LaunchMode = mode, ReclickMode = defaults.ReclickMode.AlignTo(mode) },
+                };
+            }
+
+            case "app-reclick":
+            {
+                scope = "user";
+                AppReclickPreference preference = rawValue.Trim().ToLowerInvariant() switch
+                {
+                    "ask" => AppReclickPreference.Ask,
+                    "focus" => AppReclickPreference.FocusExisting,
+                    "new" => AppReclickPreference.LaunchNewInstance,
+                    _ => throw CliException.Usage(
+                        $"Invalid 'app-reclick' value '{rawValue}'. Valid values: ask, focus, new.",
+                        command: "settings set"),
+                };
+                AppDefaultSettings defaults = current.EffectiveAppDefaults;
+                return current with { AppDefaults = defaults with { ReclickMode = preference.AlignTo(defaults.LaunchMode) } };
+            }
+
+            case "app-behavior-monitoring":
+                scope = "user";
+                return current with
+                {
+                    AppDefaults = current.EffectiveAppDefaults with
+                    {
+                        EnableBehaviorMonitoring = CliValueParsers.ParseBool(rawValue, key, "settings set"),
+                    },
+                };
+
+            case "app-desktop-shortcut":
+                scope = "user";
+                return current with
+                {
+                    AppDefaults = current.EffectiveAppDefaults with
+                    {
+                        CreateDesktopShortcut = CliValueParsers.ParseBool(rawValue, key, "settings set"),
+                    },
+                };
+
+            case "app-start-menu-shortcut":
+                scope = "user";
+                return current with
+                {
+                    AppDefaults = current.EffectiveAppDefaults with
+                    {
+                        CreateStartMenuShortcut = CliValueParsers.ParseBool(rawValue, key, "settings set"),
+                    },
+                };
+
+            case "app-isolation":
+                scope = "user";
+                return rawValue.Trim().ToLowerInvariant() switch
+                {
+                    "sandbox" => current with { AppDefaults = current.EffectiveAppDefaults with { UseSeparateIsolation = false } },
+                    "separate" => current.WithSeparateAppIsolation(),
+                    _ => throw CliException.Usage(
+                        $"Invalid 'app-isolation' value '{rawValue}'. Valid values: sandbox, separate.",
+                        command: "settings set"),
+                };
+
+            case "app-network":
+            {
+                scope = "user";
+                NetworkIsolationMode mode = CliValueParsers.ParseNetworkMode(rawValue, "settings set", key);
+                return WithAppIsolation(current, warnings, isolation => isolation with
+                {
+                    NetworkMode = mode,
+                    CustomNetworkProfile = isolation.CustomNetworkProfile is { } custom ? custom with { Mode = mode } : null,
+                });
+            }
+
+            case "app-vpn-adapter":
+                scope = "user";
+                if (IsClearToken(rawValue))
+                {
+                    return WithoutAppAdapter(current, warnings, static custom => custom with { VpnAdapterId = null, VpnAdapterName = null });
+                }
+
+                return WithAppIsolation(current, warnings, isolation => isolation with
+                {
+                    NetworkMode = NetworkIsolationMode.VpnTunnel,
+                    CustomNetworkProfile = BuildVpnCustomProfile(isolation.CustomNetworkProfile, rawValue),
+                });
+
+            case "app-bridge-adapter":
+                scope = "user";
+                if (IsClearToken(rawValue))
+                {
+                    return WithoutAppAdapter(current, warnings, static custom => custom with { ExternalAdapterName = null });
+                }
+
+                return WithAppIsolation(current, warnings, isolation => isolation with
+                {
+                    NetworkMode = NetworkIsolationMode.Transparent,
+                    CustomNetworkProfile = BuildBridgeCustomProfile(isolation.CustomNetworkProfile, rawValue),
+                });
+
+            case "app-clipboard":
+            {
+                scope = "user";
+                ClipboardMode mode = CliValueParsers.ParseClipboardMode(rawValue, "settings set", key);
+                return WithAppIsolation(current, warnings, isolation => isolation with { ClipboardMode = mode });
+            }
+
+            case "app-gpu":
+            {
+                scope = "user";
+                GpuMode mode = CliValueParsers.ParseGpuMode(rawValue, "settings set", allowSpecific: false, key);
+                return WithAppIsolation(current, warnings, isolation => isolation with { GpuMode = mode });
+            }
+
+            case "app-border-color":
+            {
+                scope = "user";
+                string accentHex = CliValueParsers.ValidateHexBorderColor(rawValue, "settings set", key);
+                return WithAppIsolation(current, warnings, isolation => isolation with { BorderAccentHex = accentHex });
+            }
+
             default:
                 throw UnknownSettingKey(key, "settings set");
         }
     }
 
+    /// <summary>
+    /// Changes one isolation value for apps. Apps stop following the sandbox defaults, because the value would have no
+    /// effect otherwise.
+    /// </summary>
+    private static SandvisorGlobalSettings WithAppIsolation(
+        SandvisorGlobalSettings current,
+        List<string> warnings,
+        Func<AppIsolationDefaults, AppIsolationDefaults> change)
+    {
+        if (!current.EffectiveAppDefaults.UseSeparateIsolation)
+        {
+            warnings.Add(
+                "Apps now use their own network, clipboard, GPU, and border values instead of the sandbox defaults. Run 'sandvisor settings set app-isolation sandbox' to undo this.");
+        }
+
+        SandvisorGlobalSettings separate = current.WithSeparateAppIsolation();
+        AppDefaultSettings defaults = separate.EffectiveAppDefaults;
+        return separate with { AppDefaults = defaults with { Isolation = change(defaults.Isolation!) } };
+    }
+
+    /// <summary>
+    /// Clears an adapter for apps. Nothing changes when apps use no such adapter now.
+    /// </summary>
+    private static SandvisorGlobalSettings WithoutAppAdapter(
+        SandvisorGlobalSettings current,
+        List<string> warnings,
+        Func<NetworkProfileConfig, NetworkProfileConfig> clear) =>
+        current.WithAppIsolationApplied().DefaultCustomNetworkProfile is { } applied && clear(applied) != applied
+            ? WithAppIsolation(current, warnings, isolation => isolation with
+            {
+                CustomNetworkProfile = isolation.CustomNetworkProfile is { } custom ? clear(custom) : null,
+            })
+            : current;
+
     private static List<CliSettingEntryDto> BuildEntries(SandvisorGlobalSettings s) =>
+    [
+        .. BuildSandboxEntries(s),
+        .. BuildAppEntries(s.EffectiveAppDefaults, s.WithAppIsolationApplied()),
+        new("context-menu-installed", s.ModernContextMenuInstalled ? "true" : "false", "readonly", false),
+    ];
+
+    private static CliSettingEntryDto[] BuildAppEntries(AppDefaultSettings defaults, SandvisorGlobalSettings applied) =>
+    [
+        new("app-launch-mode", defaults.LaunchMode.ToString().ToLowerInvariant(), "user", true),
+        new("app-reclick", FormatReclickMode(defaults.ReclickMode), "user", true),
+        new("app-behavior-monitoring", defaults.EnableBehaviorMonitoring ? "true" : "false", "user", true),
+        new("app-desktop-shortcut", defaults.CreateDesktopShortcut ? "true" : "false", "user", true),
+        new("app-start-menu-shortcut", defaults.CreateStartMenuShortcut ? "true" : "false", "user", true),
+        new("app-isolation", defaults.UseSeparateIsolation ? "separate" : "sandbox", "user", true),
+        new("app-network", CliValueParsers.FormatNetworkModeCli(applied.DefaultNetworkMode), "user", true),
+        new("app-vpn-adapter", applied.DefaultCustomNetworkProfile?.VpnAdapterName ?? applied.DefaultCustomNetworkProfile?.VpnAdapterId ?? "", "user", true),
+        new("app-bridge-adapter", applied.DefaultCustomNetworkProfile?.ExternalAdapterName ?? "", "user", true),
+        new("app-clipboard", CliValueParsers.FormatClipboardModeCli(applied.DefaultClipboardMode), "user", true),
+        new("app-gpu", CliValueParsers.FormatGpuModeCli(applied.DefaultGpuMode), "user", true),
+        new("app-border-color", applied.DefaultBorderAccentHex, "user", true),
+    ];
+
+    private static string FormatReclickMode(AppReclickPreference mode) => mode switch
+    {
+        AppReclickPreference.FocusExisting => "focus",
+        AppReclickPreference.LaunchNewInstance or AppReclickPreference.OpenWindowInSameSandbox => "new",
+        _ => "ask",
+    };
+
+    private static CliSettingEntryDto[] BuildSandboxEntries(SandvisorGlobalSettings s) =>
     [
         new("data-root", s.DataRootPath, "admin", true),
         new("warm-standby", s.EnableWarmStandby ? "true" : "false", "admin", true),
@@ -657,7 +867,6 @@ internal static class SettingsCommand
         new("home-file-delivery", DesktopAppActivator.FormatDeliveryModeCliValue(s.HomeFileDeliveryMode), "user", true),
         new("host-proxy-mode", s.HostProxyMode.ToString().ToLowerInvariant(), "user", true),
         new("host-custom-proxy-url", s.HostCustomProxyUrl ?? "", "user", true),
-        new("context-menu-installed", s.ModernContextMenuInstalled ? "true" : "false", "readonly", false),
     ];
 
     private static NetworkProfileConfig BuildVpnCustomProfile(NetworkProfileConfig? existing, string rawAdapter)

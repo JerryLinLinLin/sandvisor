@@ -88,39 +88,6 @@ public sealed partial class AppsViewModel
         return keys;
     }
 
-    /// <summary>
-    /// Returns, for each inventory entry, whether the user already has it on the Apps page or hid it.
-    /// </summary>
-    private static bool[] FindSavedApps(
-        string templateId,
-        IReadOnlyList<TemplateSoftwareEntry> inventory,
-        IReadOnlyList<SandboxAppEntry>? savedApps)
-    {
-        List<SandboxAppEntry> saved = savedApps is null
-            ? []
-            : [.. savedApps.Where(app => string.Equals(app.TemplateId, templateId, StringComparison.OrdinalIgnoreCase))];
-        var savedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < saved.Count; i++)
-        {
-            savedKeys.Add(saved[i].AppKey);
-            if (!string.IsNullOrWhiteSpace(saved[i].WingetId))
-            {
-                savedKeys.Add(GuestAppLaunchTargetValidator.ResolveCanonicalAppKey(saved[i].WingetId, saved[i].DisplayName));
-            }
-        }
-
-        int[] matches = TemplateSoftwareMerger.MatchSameApps(
-            ToIdentities(inventory),
-            [.. saved.Select(static app => new SoftwareIdentity(app.WingetId, app.DisplayName))]);
-        bool[] isSaved = new bool[inventory.Count];
-        for (int i = 0; i < inventory.Count; i++)
-        {
-            isSaved[i] = matches[i] >= 0 || savedKeys.Contains(ResolveCanonicalAppKey(inventory[i]));
-        }
-
-        return isSaved;
-    }
-
     private static SoftwareIdentity[] ToIdentities(IReadOnlyList<TemplateSoftwareEntry> inventory) =>
         [.. inventory.Select(static entry => new SoftwareIdentity(entry.WingetId, entry.DisplayName))];
 
@@ -325,7 +292,7 @@ public sealed partial class AppsViewModel
         IReadOnlyList<SandboxAppEntry>? savedApps)
     {
         IReadOnlyList<TemplateSoftwareEntry> inventory = after.SoftwareInventory ?? [];
-        bool[] isSaved = FindSavedApps(after.Id, inventory, savedApps);
+        bool[] isSaved = SandboxAppIdentity.FindSavedApps(after.Id, inventory, savedApps);
         int[] matches = TemplateSoftwareMerger.MatchSameApps(ToIdentities(inventory), ToIdentities(before.SoftwareInventory ?? []));
         for (int i = 0; i < inventory.Count; i++)
         {

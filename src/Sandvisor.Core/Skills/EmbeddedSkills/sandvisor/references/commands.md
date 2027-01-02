@@ -61,6 +61,7 @@ All commands use `sandvisor` and support global flags anywhere before `--`:
   - List the apps installed in software templates and how many instances run.
 - `sandvisor app run <id-or-name> [--mode ephemeral|persistent] [--sandbox <id-or-name>] [--monitoring|--no-monitoring] [--no-attach]` `[Owner or Admin]`
   - Start a template app in a temporary or persistent sandbox, or in an existing persistent sandbox that contains the app.
+  - Without `--mode` and `--sandbox`, the app opens in its own run mode (`ask` counts as temporary). When that mode is persistent, the first run creates a sandbox and saves it for the app, and later runs reuse it. Pass `--mode ephemeral` when a task needs a clean sandbox each time.
 - `sandvisor choose [--mode ...] [--delivery ...] [--paths-file <file>] [path...]` `[Standard User]`
 - `sandvisor launch cancel <operation-id>` `[Owner or Admin]`
 
@@ -152,6 +153,8 @@ All commands use `sandvisor` and support global flags anywhere before `--`:
 - `sandvisor settings get [key]` `[Standard User]`
 - `sandvisor settings set <key> <value> [--yes]` `[User keys: Standard User | Machine keys: Admin / UAC]`
   - Keys that affect automation and downloads: `keep-windows-in-background true|false`, `host-proxy-mode system|custom|direct`, `host-custom-proxy-url <url>` (host downloads only; never sandbox traffic).
+  - Defaults for apps that the user has not changed: `app-launch-mode ask|ephemeral|persistent`, `app-reclick ask|focus|new`, `app-behavior-monitoring true|false`, `app-desktop-shortcut true|false`, `app-start-menu-shortcut true|false`, `app-isolation sandbox|separate`.
+  - `app-network`, `app-vpn-adapter`, `app-bridge-adapter`, `app-clipboard`, `app-gpu`, and `app-border-color` take the same values as their `default-*` counterparts. Setting one switches `app-isolation` to `separate`.
 - `sandvisor activity list [--after <id> | --before <id> [--before-ts <ms>]] [--limit <1..200>] [--category ...] [--severity ...]` `[Standard User]`
 - `sandvisor activity clear [--yes]` `[Admin / UAC]`
 - `sandvisor diagnostics export [output-path] [-o|--output <path>] [--offline] [--no-fallback]` *(alias: `export-diagnostics`)* `[Online: Admin / UAC | Offline: Standard User]`

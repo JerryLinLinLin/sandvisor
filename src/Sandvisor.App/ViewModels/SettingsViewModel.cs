@@ -197,6 +197,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             DefaultBorderAccentHex = "#0066CC";
             ProcessExitGracePeriodSeconds = 30;
             DefaultDisableWindowsSecurity = true;
+            ApplyAppDefaults(AppDefaultSettings.Factory);
             TemplateCpuOption = CpuOptions[1];
             TemplateMemoryGbOption = MemoryGbOptions[1];
             TemplateNetworkMode = NetworkIsolationMode.InternetOnly;
@@ -449,6 +450,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanToggleDefaultGpu))]
     [NotifyPropertyChangedFor(nameof(DefaultGpuToggleTooltip))]
+    [NotifyPropertyChangedFor(nameof(CanToggleAppGpu))]
+    [NotifyPropertyChangedFor(nameof(AppGpuDisabledTooltip))]
     public partial bool HasHostGpus { get; set; }
 
     public bool CanToggleDefaultGpu => HasHostGpus || DefaultGpuEnabled;
@@ -923,6 +926,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(DefaultCustomNetworkButtonTooltip));
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonLabel));
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonTooltip));
+        RefreshAppDefaultsLocalizedText();
         RefreshUpdateLocalizedText();
         RefreshAgentSkillLocalizedText();
         RefreshDetectionLocalizedText();
@@ -2171,6 +2175,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         ApplyBorderAccentSelection(string.IsNullOrWhiteSpace(settings.DefaultBorderAccentHex) ? "#0066CC" : settings.DefaultBorderAccentHex);
         ProcessExitGracePeriodSeconds = Math.Clamp(settings.ProcessExitGracePeriodSeconds, 10, 300);
         DefaultDisableWindowsSecurity = settings.DefaultDisableWindowsSecurity;
+        ApplyAppDefaults(settings.EffectiveAppDefaults);
 
         TemplateCpuOption = FindNearestCpuOption(settings.TemplateProcessorCount);
         TemplateMemoryGbOption = FindNearestMemoryOption(Math.Max(2, settings.TemplateMemoryLimitMb / 1024));
@@ -2357,6 +2362,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             HomeFileDeliveryMode = _homeFileDeliveryMode,
             HostProxyMode = effectiveProxyMode,
             HostCustomProxyUrl = effectiveCustomProxyUrl,
+            AppDefaults = BuildAppDefaults(),
         };
     }
 
@@ -2407,7 +2413,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             && left.HomeFileDeliveryMode == right.HomeFileDeliveryMode
             && left.HostProxyMode == right.HostProxyMode
             && HostProxyPolicy.AreSameProxyUrl(left.HostCustomProxyUrl, right.HostCustomProxyUrl)
-            && left.AllowPrivateLanHostProxy == right.AllowPrivateLanHostProxy;
+            && left.AllowPrivateLanHostProxy == right.AllowPrivateLanHostProxy
+            && SandvisorStateNormalizer.AreAppDefaultsEquivalent(left.AppDefaults, right.AppDefaults);
     }
 
     private static void RunOnUiThread(Action action)

@@ -475,7 +475,58 @@ public sealed record SandvisorGlobalSettings(
     bool KeepSandboxWindowsInBackground = false,
     HostProxyMode HostProxyMode = HostProxyMode.System,
     string? HostCustomProxyUrl = null,
-    bool AllowPrivateLanHostProxy = false);
+    bool AllowPrivateLanHostProxy = false,
+    AppDefaultSettings? AppDefaults = null)
+{
+    [JsonIgnore]
+    public AppDefaultSettings EffectiveAppDefaults => AppDefaults ?? AppDefaultSettings.Factory;
+
+    /// <summary>
+    /// Returns the default network with its saved rules and adapter when they belong to the selected mode.
+    /// </summary>
+    public NetworkProfileConfig ResolveDefaultNetworkProfile() =>
+        DefaultCustomNetworkProfile is { } custom && custom.Mode == DefaultNetworkMode
+            ? custom
+            : new NetworkProfileConfig(DefaultNetworkMode);
+
+    /// <summary>
+    /// Returns the settings for new sandboxes that are started for an app. The sandbox defaults for network, clipboard,
+    /// GPU, and border are replaced when the user set separate values for apps.
+    /// </summary>
+    public SandvisorGlobalSettings WithAppIsolationApplied() =>
+        EffectiveAppDefaults is { UseSeparateIsolation: true, Isolation: { } isolation }
+            ? this with
+            {
+                DefaultNetworkMode = isolation.NetworkMode,
+                DefaultCustomNetworkProfile = isolation.CustomNetworkProfile,
+                DefaultClipboardMode = isolation.ClipboardMode,
+                DefaultGpuMode = isolation.GpuMode,
+                DefaultBorderAccentHex = isolation.BorderAccentHex,
+            }
+            : this;
+
+    /// <summary>
+    /// Turns on separate isolation for apps. Without earlier values it starts from the sandbox defaults, so turning it
+    /// on changes nothing by itself.
+    /// </summary>
+    public SandvisorGlobalSettings WithSeparateAppIsolation()
+    {
+        AppDefaultSettings defaults = EffectiveAppDefaults;
+        return this with
+        {
+            AppDefaults = defaults with
+            {
+                UseSeparateIsolation = true,
+                Isolation = defaults.Isolation ?? new AppIsolationDefaults(
+                    DefaultNetworkMode,
+                    DefaultCustomNetworkProfile,
+                    DefaultClipboardMode,
+                    DefaultGpuMode,
+                    DefaultBorderAccentHex),
+            },
+        };
+    }
+}
 
 public sealed record UserSettingsOverride(
     string? DefaultTemplateId = null,
@@ -505,7 +556,8 @@ public sealed record UserSettingsOverride(
     bool? KeepSandboxWindowsInBackground = null,
     HostProxyMode? HostProxyMode = null,
     string? HostCustomProxyUrl = null,
-    bool? AllowPrivateLanHostProxy = null)
+    bool? AllowPrivateLanHostProxy = null,
+    AppDefaultSettings? AppDefaults = null)
 {
     public bool IsEmpty() =>
         DefaultTemplateId is null
@@ -535,7 +587,8 @@ public sealed record UserSettingsOverride(
         && KeepSandboxWindowsInBackground is null
         && HostProxyMode is null
         && HostCustomProxyUrl is null
-        && AllowPrivateLanHostProxy != true;
+        && AllowPrivateLanHostProxy != true
+        && AppDefaults is null;
 }
 
 public sealed record SandvisorStateDocument(
@@ -613,6 +666,7 @@ public sealed record SandvisorStateDocument(
             HomeFileDeliveryMode = ov.HomeFileDeliveryMode ?? Settings.HomeFileDeliveryMode,
             DefaultDisableWindowsSecurity = ov.DefaultDisableWindowsSecurity ?? Settings.DefaultDisableWindowsSecurity,
             KeepSandboxWindowsInBackground = ov.KeepSandboxWindowsInBackground ?? Settings.KeepSandboxWindowsInBackground,
+            AppDefaults = ov.AppDefaults ?? Settings.AppDefaults,
             // Host proxy preferences are strictly per-SID (never inherited from machine-wide Settings).
             HostProxyMode = ov.HostProxyMode ?? HostProxyMode.System,
             HostCustomProxyUrl = string.IsNullOrWhiteSpace(ov.HostCustomProxyUrl) ? null : ov.HostCustomProxyUrl,

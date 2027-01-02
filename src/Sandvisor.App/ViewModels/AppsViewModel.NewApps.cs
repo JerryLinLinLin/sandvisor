@@ -211,9 +211,10 @@ public sealed partial class AppsViewModel
         IconKey: item.Entry.IconKey,
         NeedsLightBackdrop: item.NeedsLightBackdrop,
         LaunchTarget: item.Entry.LaunchTarget,
-        LaunchMode: item.IsSelected ? WizardDefaultLaunchMode : AppLaunchModePreference.Ask,
+        LaunchMode: item.IsSelected ? WizardDefaultLaunchMode : AppDefaults.LaunchMode,
+        ReclickMode: AppDefaults.ReclickMode.AlignTo(item.IsSelected ? WizardDefaultLaunchMode : AppDefaults.LaunchMode),
         Network: item.IsSelected ? _wizardCustomNetwork ?? new NetworkProfileConfig(WizardNetworkMode) : null,
-        EnableBehaviorMonitoring: item.IsSelected && WizardBehaviorMonitoring,
+        EnableBehaviorMonitoring: item.IsSelected ? WizardBehaviorMonitoring : AppDefaults.EnableBehaviorMonitoring,
         IsHidden: !item.IsSelected);
 
     private async Task<string?> SaveNewAppAsync(

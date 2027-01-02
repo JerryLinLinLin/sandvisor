@@ -207,7 +207,7 @@
                         Classes="SelectField"
                         HorizontalAlignment="Stretch"
                         IsVisible="{Binding ShowSettingsBoundSandboxPicker}"
-                        ItemsSource="{Binding CompatibleSandboxes}"
+                        ItemsSource="{Binding SettingsSandboxOptions}"
                         SelectedItem="{Binding SettingsBoundSandbox}">
                 <ComboBox.ItemTemplate>
                   <DataTemplate x:DataType="vm:CompatiblePersistentSandboxOption">

@@ -1,11 +1,16 @@
 using System.Buffers.Binary;
 using System.Text.Json;
+using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.Cli.Infrastructure;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Software;
+using Sandvisor.Core.Virtualization;
 using Sandvisor.GuestAgent.Services;
+using Sandvisor.Service.Orchestration;
 using Sandvisor.Tests.Helpers;
 using Xunit;
 
@@ -484,6 +489,332 @@ public sealed class AppsLauncherIntegrationTests : ServiceOrchestratorTestBase
             profileRoot: TempRoot,
             discovered: discovered);
         Assert.Null(updaterMatch);
+    }
+
+    [Fact]
+    public async Task AppDefaultsBelongToEachUserAsAWholeAndSurviveAReload()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+        var admin = new CallerIdentityInfo(ProcessId: 1000, Sid: "S-1-5-21-1000000000-1000000000-1000000000-500", IsElevatedAdmin: true);
+        var userA = new CallerIdentityInfo(ProcessId: 1001, Sid: UserASid, IsElevatedAdmin: false);
+        var userB = new CallerIdentityInfo(ProcessId: 1002, Sid: UserBSid, IsElevatedAdmin: false);
+
+        // A state file from an earlier version has no app defaults.
+        Assert.Null((await ConfigStore.GetStateAsync(ct)).Settings.AppDefaults);
+        Assert.Equal(AppDefaultSettings.Factory, (await GetSettingsAsync(userA)).EffectiveAppDefaults);
+
+        IpcResponse adminSave = await SaveAsync(admin, CreateMachineDefaults());
+        Assert.True(adminSave.Success, adminSave.ErrorMessage);
+
+        // User B changes another setting and sends the app defaults back unchanged, with its own copy of the rule list.
+        SandvisorGlobalSettings settingsB = (await GetSettingsAsync(userB)) with { UiTheme = "dark", AppDefaults = CreateMachineDefaults() };
+        IpcResponse themeSave = await Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.UpdateSettings, Settings: settingsB),
+            userB,
+            ct);
+        Assert.True(themeSave.Success, themeSave.ErrorMessage);
+
+        var ownDefaults = new AppDefaultSettings(
+            LaunchMode: AppLaunchModePreference.Persistent,
+            ReclickMode: AppReclickPreference.OpenWindowInSameSandbox,
+            CreateStartMenuShortcut: false);
+        IpcResponse userSave = await SaveAsync(userA, ownDefaults);
+        Assert.True(userSave.Success, userSave.ErrorMessage);
+
+        // A later machine-wide change reaches user B, who never changed the app defaults, and not user A.
+        AppDefaultSettings changedDefaults = CreateMachineDefaults() with { EnableBehaviorMonitoring = false };
+        Assert.True((await SaveAsync(admin, changedDefaults)).Success);
+        SandvisorStateDocument reloaded = await ConfigStore.ReloadAsync(ct);
+        Assert.Equal(ownDefaults, reloaded.GetEffectiveSettingsForUser(UserASid).EffectiveAppDefaults);
+        Assert.Null(reloaded.UserSettings![UserBSid].AppDefaults);
+        SandvisorGlobalSettings reloadedB = reloaded.GetEffectiveSettingsForUser(UserBSid);
+        Assert.Equal("dark", reloadedB.UiTheme);
+        Assert.True(SandvisorStateNormalizer.AreAppDefaultsEquivalent(changedDefaults, reloadedB.AppDefaults));
+
+        IpcResponse withoutValues = await SaveAsync(userA, new AppDefaultSettings(UseSeparateIsolation: true));
+        Assert.False(withoutValues.Success);
+        Assert.Equal(IpcErrorCodes.InvalidArgument, withoutValues.ErrorCode);
+
+        static AppDefaultSettings CreateMachineDefaults() => new(
+            LaunchMode: AppLaunchModePreference.Ephemeral,
+            EnableBehaviorMonitoring: true,
+            UseSeparateIsolation: true,
+            Isolation: new AppIsolationDefaults(NetworkIsolationMode.StandardNat, CreateNatProfile()));
+
+        async Task<SandvisorGlobalSettings> GetSettingsAsync(CallerIdentityInfo caller)
+        {
+            IpcResponse status = await Orchestrator.HandleRequestAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+                caller,
+                ct);
+            Assert.True(status.Success, status.ErrorMessage);
+            return status.State!.Settings;
+        }
+
+        async Task<IpcResponse> SaveAsync(CallerIdentityInfo caller, AppDefaultSettings defaults) =>
+            await Orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommandNames.UpdateSettings,
+                    Settings: await GetSettingsAsync(caller) with { AppDefaults = defaults }),
+                caller,
+                ct);
+    }
+
+    [Fact]
+    public async Task NewPersistentSandboxTakesTheAppIsolationOnlyWhenItIsStartedForAnApp()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-app-isolation", "Win11 Base", ct);
+        SoftwareTemplateRecord template = await CreateTemplateViaPipeAsync("App Isolation", baseImage.Id, ct);
+
+        string userSid = ProcessTokenHelper.GetCurrentUserSid();
+        SandvisorStateDocument state = await ConfigStore.GetStateAsync(ct);
+        await ConfigStore.UpdateUserSettingsAsync(
+            userSid,
+            state.GetEffectiveSettingsForUser(userSid) with
+            {
+                DefaultNetworkMode = NetworkIsolationMode.InternetOnly,
+                DefaultClipboardMode = ClipboardMode.Disabled,
+                DefaultBorderAccentHex = "#0066CC",
+                AppDefaults = new AppDefaultSettings(
+                    UseSeparateIsolation: true,
+                    Isolation: new AppIsolationDefaults(
+                        NetworkIsolationMode.StandardNat,
+                        CreateNatProfile(),
+                        ClipboardMode.Bidirectional,
+                        GpuMode.Disabled,
+                        "#0F766E")),
+            },
+            ct);
+
+        // The network manager is closed, so each start stops after the sandbox is saved and before a VM is created.
+        var hcs = new HcsComputeManager();
+        var hcn = new HcnNetworkManager();
+        hcn.Dispose();
+        await using var standby = new WarmStandbyPool(ConfigStore, hcs, hcn, VhdxManager);
+        var runtime = new SandboxRuntimeCoordinator(ConfigStore, hcs, hcn, VhdxManager, standby, new GuestControlClient(), NullLogger.Instance);
+        var caller = new CallerIdentityInfo(Environment.ProcessId, userSid);
+
+        var request = new LaunchSandboxRequest(
+            TargetPath: null,
+            Arguments: null,
+            LifecycleMode: LifecycleMode.Persistent,
+            TemplateId: template.Id,
+            GuestAppLaunch: new GuestLaunchDescriptor(ExecutablePath: @"C:\Windows\System32\notepad.exe"),
+            CustomSandboxName: "Notepad");
+
+        SandboxProfile forApp = await StartAsync(request with { AppId = "app-isolation-test" });
+        Assert.Equal(NetworkIsolationMode.StandardNat, forApp.Network.Mode);
+        Assert.Equal("192.168.1.10/32", Assert.Single(forApp.Network.WhitelistRules!).RemoteAddressPrefix);
+        Assert.Equal(ClipboardMode.Bidirectional, forApp.Redirection.Clipboard);
+        Assert.Equal("#0F766E", forApp.BorderAccentHex);
+
+        SandboxProfile withoutApp = await StartAsync(request);
+        Assert.Equal(NetworkIsolationMode.InternetOnly, withoutApp.Network.Mode);
+        Assert.Equal(ClipboardMode.Disabled, withoutApp.Redirection.Clipboard);
+        Assert.Equal("#0066CC", withoutApp.BorderAccentHex);
+
+        async Task<SandboxProfile> StartAsync(LaunchSandboxRequest launch)
+        {
+            HashSet<string> before = [.. (await ConfigStore.GetStateAsync(ct)).Sandboxes.Select(static sandbox => sandbox.Id)];
+            _ = await Assert.ThrowsAsync<ObjectDisposedException>(
+                () => runtime.HandleLaunchSandboxAsync(Guid.NewGuid().ToString("N"), launch, caller, ct));
+            return Assert.Single((await ConfigStore.GetStateAsync(ct)).Sandboxes, sandbox => !before.Contains(sandbox.Id));
+        }
+    }
+
+    [Fact]
+    public async Task RunningAppKeepsItsRunningStateWhenTheUserSavesItForTheFirstTime()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+        SoftwareTemplateRecord template = await SeedAppTemplateAsync(ct);
+        string autoId = SandboxAppIdentity.BuildAutoAppId(template.Id, "Notepad++.Notepad++");
+        var userA = new CallerIdentityInfo(ProcessId: 1001, Sid: UserASid, IsElevatedAdmin: false);
+        var admin = new CallerIdentityInfo(ProcessId: 1000, Sid: UserBSid, IsElevatedAdmin: true);
+        StartSession("eph-user-a", UserASid);
+        StartSession("eph-user-b", UserBSid);
+
+        string savedId = await SaveAppAsync(userA, "Notepad++");
+        string copyId = await SaveAppAsync(userA, "Notepad++ copy");
+        Assert.NotEqual(autoId, savedId);
+
+        RunningSandboxInfo running = Assert.Single(await GetRunningAsync(userA));
+        Assert.Equal(savedId, running.LaunchedAppId);
+        Assert.Equal([savedId], running.ActiveAppIds);
+        Assert.NotEqual(copyId, running.LaunchedAppId);
+
+        // The administrator has not saved the app and sees both sandboxes. The other user's one is no instance of their app.
+        IReadOnlyList<RunningSandboxInfo> seenByAdmin = await GetRunningAsync(admin);
+        Assert.Equal(autoId, seenByAdmin.Single(static sandbox => sandbox.SandboxId == "eph-user-b").LaunchedAppId);
+        RunningSandboxInfo otherUser = seenByAdmin.Single(static sandbox => sandbox.SandboxId == "eph-user-a");
+        Assert.Null(otherUser.LaunchedAppId);
+        Assert.Null(otherUser.ActiveAppIds);
+
+        void StartSession(string sandboxId, string ownerSid)
+        {
+            ActiveSandboxSession session = CreateSyntheticRunningSession(
+                sandboxId: sandboxId,
+                name: "Notepad++",
+                templateId: template.Id,
+                lifecycleMode: LifecycleMode.Ephemeral,
+                vhdxPath: Path.Combine(DataRoot, $"{sandboxId}.vhdx"),
+                network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                borderAccentHex: "#0066CC",
+                ownerSid: ownerSid,
+                isTemplateMaintenance: false,
+                maintenanceTemplateId: null,
+                hasPlan9Device: false);
+            session.RecordActiveAppId(autoId);
+            Orchestrator.RegisterRunningSessionForTesting(session);
+        }
+
+        async Task<string> SaveAppAsync(CallerIdentityInfo caller, string displayName)
+        {
+            IpcResponse response = await Orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommandNames.UpsertSandboxApp,
+                    AppEntry: new SandboxAppEntry(
+                        Id: string.Empty,
+                        OwnerSid: string.Empty,
+                        DisplayName: displayName,
+                        TemplateId: template.Id,
+                        AppKey: "Notepad++.Notepad++",
+                        WingetId: "Notepad++.Notepad++")),
+                caller,
+                ct);
+            Assert.True(response.Success, response.ErrorMessage);
+            return response.AppEntry!.Id;
+        }
+
+        async Task<IReadOnlyList<RunningSandboxInfo>> GetRunningAsync(CallerIdentityInfo caller)
+        {
+            IpcResponse status = await Orchestrator.HandleRequestAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+                caller,
+                ct);
+            Assert.True(status.Success, status.ErrorMessage);
+            return status.RunningSandboxes!;
+        }
+    }
+
+    [Fact]
+    public async Task CliReadsAndChangesTheAppDefaultsOverRealNamedPipe()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+        _ = await SeedAppTemplateAsync(ct);
+
+        Assert.Equal("sandbox", await GetAsync("app-isolation"));
+        await SetAsync("app-reclick", "new");
+        await SetAsync("app-launch-mode", "persistent");
+        await SetAsync("app-behavior-monitoring", "true");
+        Assert.Equal("new", await GetAsync("app-reclick"));
+        Assert.Equal(AppReclickPreference.OpenWindowInSameSandbox, (await GetDefaultsAsync()).ReclickMode);
+
+        // An isolation value has no effect while apps follow the sandbox defaults, so setting one separates them and says so.
+        await SetAsync("default-clipboard", "bidirectional");
+        string warning = await SetAsync("app-vpn-adapter", "WireGuard0");
+        Assert.Contains("app-isolation sandbox", warning, StringComparison.Ordinal);
+        Assert.Equal("separate", await GetAsync("app-isolation"));
+        Assert.Equal("vpn-tunnel", await GetAsync("app-network"));
+        Assert.Equal("WireGuard0", await GetAsync("app-vpn-adapter"));
+        Assert.Equal("bidirectional", await GetAsync("app-clipboard"));
+        Assert.DoesNotContain("app-isolation sandbox", await SetAsync("app-gpu", "off"), StringComparison.Ordinal);
+
+        // Following the sandbox defaults again keeps the values for later.
+        await SetAsync("app-isolation", "sandbox");
+        Assert.NotEqual("vpn-tunnel", await GetAsync("app-network"));
+        await SetAsync("app-isolation", "separate");
+        Assert.Equal("vpn-tunnel", await GetAsync("app-network"));
+
+        // Clearing an adapter that apps take from the sandbox defaults separates them too. Otherwise apps would keep it.
+        await SetAsync("default-vpn-adapter", "WireGuard1");
+        await SetAsync("app-isolation", "sandbox");
+        Assert.Equal("WireGuard1", await GetAsync("app-vpn-adapter"));
+        await SetAsync("app-bridge-adapter", "none");
+        Assert.Equal("sandbox", await GetAsync("app-isolation"));
+        Assert.Contains("app-isolation sandbox", await SetAsync("app-vpn-adapter", "none"), StringComparison.Ordinal);
+        Assert.Equal(string.Empty, await GetAsync("app-vpn-adapter"));
+        Assert.Equal("WireGuard1", await GetAsync("default-vpn-adapter"));
+
+        (int exitCode, string output, string error) = await RunCliAsync("settings", "set", "app-launch-mode", "sometimes");
+        Assert.Equal(CliExitCodes.UsageError, exitCode);
+        Assert.Contains("ask, ephemeral, persistent", error, StringComparison.Ordinal);
+
+        // An app that is not saved yet follows the defaults.
+        (exitCode, output, error) = await RunCliAsync("app", "list", "--json");
+        Assert.True(exitCode == 0, error);
+        using JsonDocument list = JsonDocument.Parse(output);
+        JsonElement app = list.RootElement.GetProperty("data").GetProperty("apps")[0];
+        Assert.Equal("persistent", app.GetProperty("launchMode").GetString(), ignoreCase: true);
+        Assert.True(app.GetProperty("enableBehaviorMonitoring").GetBoolean());
+
+        async Task<AppDefaultSettings> GetDefaultsAsync() =>
+            (await ConfigStore.GetStateAsync(ct)).GetEffectiveSettingsForUser(ProcessTokenHelper.GetCurrentUserSid()).EffectiveAppDefaults;
+
+        async Task<string> SetAsync(string key, string value)
+        {
+            (int setExit, string setOut, string setError) = await RunCliAsync("settings", "set", key, value);
+            Assert.True(setExit == 0, $"{key}={value}: {setError}");
+            return setOut + setError;
+        }
+
+        async Task<string?> GetAsync(string key)
+        {
+            (int getExit, string getOut, string getError) = await RunCliAsync("settings", "get", key, "--json");
+            Assert.True(getExit == 0, $"{key}: {getError}");
+            using JsonDocument doc = JsonDocument.Parse(getOut);
+            return FindValue(doc.RootElement.GetProperty("data"));
+        }
+
+        static string? FindValue(JsonElement data) => data.TryGetProperty("value", out JsonElement value)
+            ? value.GetString()
+            : data.GetProperty("settings")[0].GetProperty("value").GetString();
+
+        async Task<(int ExitCode, string Output, string Error)> RunCliAsync(params string[] args)
+        {
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+            int exit = await Sandvisor.Cli.Program.RunAsync(args, PipeName, stdout, stderr);
+            return (exit, stdout.ToString(), stderr.ToString());
+        }
+    }
+
+    private static NetworkProfileConfig CreateNatProfile() => new(
+        NetworkIsolationMode.StandardNat,
+        WhitelistRules: [new NetworkWhitelistRule("wl-proxy", "Local Proxy", "192.168.1.10/32", "TCP", "7890")]);
+
+    private async Task<SoftwareTemplateRecord> SeedAppTemplateAsync(CancellationToken cancellationToken)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-app-defaults", "Win11 Base", cancellationToken);
+        var template = new SoftwareTemplateRecord(
+            Id: "tpl-app-defaults",
+            Name: "Daily Apps",
+            Description: "Daily apps",
+            BaseImageId: baseImage.Id,
+            VhdxPath: Path.Combine(DataRoot, "tpl-app-defaults.vhdx"),
+            InstalledSoftware: ["Notepad++"],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion,
+            SoftwareInventory:
+            [
+                new TemplateSoftwareEntry(
+                    DisplayName: "Notepad++",
+                    WingetId: "Notepad++.Notepad++",
+                    Category: "dev",
+                    LaunchTarget: new GuestAppLaunchTarget(GuestAppLaunchKind.Executable, @"C:\Program Files\Notepad++\notepad++.exe"),
+                    IsLaunchableGuiApp: true),
+            ]);
+        await ConfigStore.UpsertTemplateAsync(template, cancellationToken);
+        return template;
     }
 
     [Fact]

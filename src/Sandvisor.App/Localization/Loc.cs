@@ -548,6 +548,18 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string NavInspector => GetApp("Nav.Inspector");
     public string SettingsSectionTemplateDefaults => GetApp("Settings.SectionTemplateDefaults");
     public string TipSettingsTemplateDefaults => GetApp("Tip.SettingsTemplateDefaults");
+    public string SettingsSectionAppDefaults => GetApp("Settings.SectionAppDefaults");
+    public string TipSettingsAppDefaults => GetApp("Tip.SettingsAppDefaults");
+    public string SettingsAppRunModeLabel => GetApp("Settings.AppRunModeLabel");
+    public string TipSettingsAppRunMode => GetApp("Tip.SettingsAppRunMode");
+    public string SettingsAppIsolationLabel => GetApp("Settings.AppIsolationLabel");
+    public string SettingsAppIsolationFollow => GetApp("Settings.AppIsolationFollow");
+    public string SettingsAppIsolationSeparate => GetApp("Settings.AppIsolationSeparate");
+    public string TipSettingsAppIsolation => GetApp("Tip.SettingsAppIsolation");
+    public string TipSettingsAppGpu => GetApp("Tip.SettingsAppGpu");
+    public string TipSettingsAppMonitoring => GetApp("Tip.SettingsAppMonitoring");
+    public string TipSettingsAppDesktopShortcut => GetApp("Tip.SettingsAppDesktopShortcut");
+    public string SettingsAppStartMenuShortcutLabel => GetApp("Settings.AppStartMenuShortcutLabel");
 
     public string SandboxesTabStatus => GetApp("Sandboxes.TabStatus");
     public string SandboxesStatusLiveTitle => GetApp("Sandboxes.StatusLiveTitle");
@@ -1586,6 +1598,7 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string AppsShowAllButton => GetApp("Apps.ShowAllButton");
     public string AppsSettingsTooltip => GetApp("Apps.SettingsTooltip");
     public string AppsTipLifecycleEphemeral => GetApp("Apps.TipLifecycleEphemeral");
+    public string AppsTipLifecyclePersistent => GetApp("Apps.TipLifecyclePersistent");
     public string AppsTipMonitoringOn => GetApp("Apps.TipMonitoringOn");
     public string AppsTipDesktopShortcut => GetApp("Apps.TipDesktopShortcut");
     public string AppsMenuOpen => GetApp("Apps.MenuOpen");

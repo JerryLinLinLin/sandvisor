@@ -152,7 +152,7 @@ internal static class HelpCommand
                 stdout.WriteLine("Run Options:");
                 stdout.WriteLine("  --mode <ephemeral|persistent>                 Override lifecycle mode");
                 stdout.WriteLine("  --sandbox <id-or-name>                        Launch into an existing compatible persistent sandbox");
-                stdout.WriteLine("  --monitoring | --no-monitoring                Override behavior monitoring (default: off for apps)");
+                stdout.WriteLine("  --monitoring | --no-monitoring                Override behavior monitoring (default: the setting of the app)");
                 stdout.WriteLine("  --no-attach                                   Boot VM and launch app without attaching RAIL display");
                 return 0;
 

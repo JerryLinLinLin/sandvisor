@@ -300,6 +300,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.DebugLoggingChanged += OnDebugLoggingChanged;
         Settings.RequestOpenCustomNetworkDialog += OnSettingsRequestOpenCustomNetworkDialogAsync;
         Settings.RequestOpenTemplateCustomNetworkDialog += OnSettingsRequestOpenTemplateCustomNetworkDialogAsync;
+        Settings.RequestOpenAppCustomNetworkDialog += OnSettingsRequestOpenAppCustomNetworkDialogAsync;
         Settings.RequestOpenLicensesDialog += OpenLicensesDialog;
         Settings.RequestOpenAgentSkillModal += OpenAgentSkillModal;
         Settings.RequestOpenAiModelsModal += OpenAiModelsModal;
@@ -1640,6 +1641,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.DebugLoggingChanged -= OnDebugLoggingChanged;
         Settings.RequestOpenCustomNetworkDialog -= OnSettingsRequestOpenCustomNetworkDialogAsync;
         Settings.RequestOpenTemplateCustomNetworkDialog -= OnSettingsRequestOpenTemplateCustomNetworkDialogAsync;
+        Settings.RequestOpenAppCustomNetworkDialog -= OnSettingsRequestOpenAppCustomNetworkDialogAsync;
         Settings.RequestOpenLicensesDialog -= OpenLicensesDialog;
         Settings.RequestOpenAgentSkillModal -= OpenAgentSkillModal;
         Settings.RequestOpenAiModelsModal -= OpenAiModelsModal;

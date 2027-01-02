@@ -192,6 +192,15 @@ internal static class AppCommand
         bool attached = false;
         List<string>? warnings = !string.IsNullOrWhiteSpace(resp.WarningMessage) ? [resp.WarningMessage!] : null;
 
+        if (string.IsNullOrWhiteSpace(resolvedSandboxId)
+            && !hasModeOverride
+            && matched.LaunchMode == AppLaunchModePreference.Persistent
+            && await TryBindSandboxAsync(ctx, matched, launched.SandboxId, cancellationToken).ConfigureAwait(false) is { } bindError)
+        {
+            warnings ??= [];
+            warnings.Add($"The next run of '{matched.DisplayName}' creates another persistent sandbox, because this one could not be saved for the app: {bindError}");
+        }
+
         if (!noAttach && launched.LocalRdpTunnelPort > 0)
         {
             (bool attachOk, string? attachErr) = await DesktopAppActivator.LaunchOrActivateAsync(
@@ -229,6 +238,78 @@ internal static class AppCommand
             warnings: warnings);
     }
 
+    /// <summary>
+    /// Saves the new persistent sandbox as the one this app opens in, so the next run reuses it.
+    /// Returns an error message when that failed.
+    /// </summary>
+    private static async Task<string?> TryBindSandboxAsync(
+        CliContext ctx,
+        CliAppDto app,
+        string sandboxId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            // A launch can take minutes. The app is read again, because the user may have saved or changed it since.
+            IpcResponse status = await ResourceResolver.FetchStatusAsync(ctx.Ipc, "app run", cancellationToken).ConfigureAwait(false);
+            SandboxAppEntry? entry = status.State?.Apps?.FirstOrDefault(saved =>
+                string.Equals(saved.Id, app.Id, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(SandboxAppIdentity.BuildAutoAppId(saved.TemplateId, saved.AppKey), app.Id, StringComparison.OrdinalIgnoreCase));
+            if (entry is not null
+                && (entry.LaunchMode != AppLaunchModePreference.Persistent || !string.IsNullOrWhiteSpace(entry.BoundPersistentSandboxId)))
+            {
+                return null;
+            }
+
+            entry ??= status.State is { } state ? BuildUnsavedApp(state, app) : null;
+            if (entry is null)
+            {
+                return "The app was not found in its template.";
+            }
+
+            IpcResponse response = await ctx.Ipc.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommandNames.UpsertSandboxApp,
+                    AppEntry: entry with { BoundPersistentSandboxId = sandboxId }),
+                "app run",
+                cancellationToken).ConfigureAwait(false);
+            return response.Success ? null : response.ErrorMessage ?? "Unknown error.";
+        }
+        catch (CliException ex)
+        {
+            return ex.Message;
+        }
+    }
+
+    private static SandboxAppEntry? BuildUnsavedApp(SandvisorStateDocument state, CliAppDto app)
+    {
+        TemplateSoftwareEntry? software = state.Templates
+            .FirstOrDefault(template => string.Equals(template.Id, app.TemplateId, StringComparison.OrdinalIgnoreCase))?
+            .SoftwareInventory?
+            .FirstOrDefault(entry => string.Equals(
+                GuestAppLaunchTargetValidator.ResolveCanonicalAppKey(entry.WingetId, entry.DisplayName),
+                app.AppKey,
+                StringComparison.OrdinalIgnoreCase));
+
+        // The ID stays empty because the service assigns it. An auto ID is the same for every Windows user.
+        return software is null
+            ? null
+            : new SandboxAppEntry(
+                Id: string.Empty,
+                OwnerSid: string.Empty,
+                DisplayName: app.DisplayName,
+                TemplateId: app.TemplateId,
+                AppKey: app.AppKey,
+                WingetId: app.WingetId,
+                IconKey: software.IconKey,
+                NeedsLightBackdrop: software.NeedsLightBackdrop,
+                LaunchTarget: app.LaunchTarget,
+                LaunchMode: app.LaunchMode,
+                ReclickMode: app.ReclickMode,
+                EnableBehaviorMonitoring: app.EnableBehaviorMonitoring);
+    }
+
     private static List<CliAppDto> BuildMergedAppsList(
         SandvisorStateDocument? state,
         IReadOnlyList<RunningSandboxInfo> running)
@@ -245,7 +326,7 @@ internal static class AppCommand
             templatesById[state.Templates[i].Id] = state.Templates[i];
         }
 
-        var persistedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        AppDefaultSettings defaults = state.Settings.EffectiveAppDefaults;
         var emittedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         if (state.Apps is { Count: > 0 })
@@ -260,7 +341,6 @@ internal static class AppCommand
                     continue;
                 }
 
-                persistedKeys.Add($"{saved.TemplateId}|{saved.AppKey}");
                 if (saved.IsHidden || !emittedIds.Add(saved.Id))
                 {
                     continue;
@@ -297,10 +377,12 @@ internal static class AppCommand
                 continue;
             }
 
+            bool[] isSaved = SandboxAppIdentity.FindSavedApps(tpl.Id, inv, state.Apps);
             for (int j = 0; j < inv.Count; j++)
             {
                 TemplateSoftwareEntry entry = inv[j];
-                if (string.IsNullOrWhiteSpace(entry.DisplayName)
+                if (isSaved[j]
+                    || string.IsNullOrWhiteSpace(entry.DisplayName)
                     || string.Equals(entry.Category, "builtin", StringComparison.OrdinalIgnoreCase)
                     || (entry.IsLaunchableGuiApp == false && entry.LaunchTarget is null))
                 {
@@ -308,14 +390,7 @@ internal static class AppCommand
                 }
 
                 string appKey = GuestAppLaunchTargetValidator.ResolveCanonicalAppKey(entry.WingetId, entry.DisplayName);
-                if (persistedKeys.Contains($"{tpl.Id}|{appKey}"))
-                {
-                    continue;
-                }
-
-                string raw = $"{tpl.Id}-{appKey}";
-                string safe = WingetIdValidator.SanitizeIconKey(raw);
-                string autoId = safe.Length <= 56 ? $"app-{safe}" : $"app-{safe[..56]}";
+                string autoId = SandboxAppIdentity.BuildAutoAppId(tpl.Id, appKey);
                 if (!emittedIds.Add(autoId))
                 {
                     continue;
@@ -329,10 +404,10 @@ internal static class AppCommand
                     TemplateName: tpl.Name,
                     AppKey: appKey,
                     WingetId: entry.WingetId,
-                    LaunchMode: AppLaunchModePreference.Ask,
+                    LaunchMode: defaults.LaunchMode,
                     BoundPersistentSandboxId: null,
-                    ReclickMode: AppReclickPreference.Ask,
-                    EnableBehaviorMonitoring: false,
+                    ReclickMode: defaults.ReclickMode,
+                    EnableBehaviorMonitoring: defaults.EnableBehaviorMonitoring,
                     RunningCount: runningCount,
                     LaunchTarget: entry.LaunchTarget,
                     Network: null,
@@ -375,6 +450,18 @@ internal static class AppCommand
         for (int i = 0; i < apps.Count; i++)
         {
             if (string.Equals(apps[i].Id, query, StringComparison.OrdinalIgnoreCase))
+            {
+                return apps[i];
+            }
+        }
+
+        // A saved app gets a new ID. Scripts that use the ID from before keep working.
+        for (int i = 0; i < apps.Count; i++)
+        {
+            if (string.Equals(
+                SandboxAppIdentity.BuildAutoAppId(apps[i].TemplateId, apps[i].AppKey),
+                query,
+                StringComparison.OrdinalIgnoreCase))
             {
                 return apps[i];
             }

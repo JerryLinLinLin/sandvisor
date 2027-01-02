@@ -168,6 +168,8 @@ internal sealed partial class TrayDaemonHost
                 return;
             }
 
+            SandvisorGlobalSettings newSandboxSettings = state.Settings.WithAppIsolationApplied();
+
             // Collect currently running instances belonging to this app.
             List<RunningSandboxInfo> runningForApp = [];
             for (int i = 0; i < runningList.Count; i++)
@@ -204,7 +206,7 @@ internal sealed partial class TrayDaemonHost
                         if (!focused && targetRunning.LocalRdpTunnelPort > 0)
                         {
                             DeviceRedirectionSettings redir = targetRunning.EffectiveRedirection
-                                ?? new DeviceRedirectionSettings(Clipboard: app.Clipboard ?? state.Settings.DefaultClipboardMode);
+                                ?? new DeviceRedirectionSettings(Clipboard: app.Clipboard ?? newSandboxSettings.DefaultClipboardMode);
                             int grace = Math.Clamp(state.Settings.ProcessExitGracePeriodSeconds, 10, 300);
                             await _railController.ConnectAndLaunchAsync(
                                 targetRunning,
@@ -276,7 +278,7 @@ internal sealed partial class TrayDaemonHost
             // Proceed silently in background with WinRT progress toast + RAIL worker!
             const string ToastGroup = "sandbox-launch";
             string toastTag = $"launch-{Guid.NewGuid():N}"[..24];
-            NetworkIsolationMode effectiveNetMode = app.Network?.Mode ?? state.Settings.DefaultNetworkMode;
+            NetworkIsolationMode effectiveNetMode = app.Network?.Mode ?? newSandboxSettings.DefaultNetworkMode;
             bool isVpnNetwork = effectiveNetMode == NetworkIsolationMode.VpnTunnel;
             bool isTargetAlreadyRunning = !string.IsNullOrWhiteSpace(targetExistingSandboxId)
                 && runningList.Any(r => string.Equals(r.SandboxId, targetExistingSandboxId, StringComparison.OrdinalIgnoreCase));
@@ -348,7 +350,7 @@ internal sealed partial class TrayDaemonHost
                 toastSession.AdvanceToLaunching();
 
                 DeviceRedirectionSettings redirection = launched.EffectiveRedirection
-                    ?? new DeviceRedirectionSettings(Clipboard: app.Clipboard ?? state.Settings.DefaultClipboardMode);
+                    ?? new DeviceRedirectionSettings(Clipboard: app.Clipboard ?? newSandboxSettings.DefaultClipboardMode);
                 GuestLaunchDescriptor? cmd = launched.LaunchCommand;
                 int graceSeconds = Math.Clamp(state.Settings.ProcessExitGracePeriodSeconds, 10, 300);
                 bool shouldWaitForReady = !launched.UseFullDesktopRdp && cmd is not null;

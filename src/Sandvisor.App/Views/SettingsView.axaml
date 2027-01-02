@@ -803,7 +803,262 @@
               </StackPanel>
             </Border>
 
-            <!-- SECTION 2B: TEMPLATE DEFAULTS -->
+            <!-- SECTION 2B: APP DEFAULTS -->
+            <StackPanel Orientation="Horizontal"
+                        Spacing="6"
+                        Classes="SettingsSectionHeaderRow"
+                        Classes.First="{Binding Search.IsAppDefaultsFirstVisible}"
+                        IsVisible="{Binding Search.ShowSectionAppDefaults}">
+              <TextBlock x:Name="AppDefaultsSectionHeader"
+                         Classes="SettingsSectionHeader"
+                         Margin="0"
+                         VerticalAlignment="Center"
+                         Text="{Binding SettingsSectionAppDefaults, Source={x:Static loc:Loc.Instance}}" />
+              <controls:InfoTip Tip="{Binding TipSettingsAppDefaults, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+
+            <Border Classes="FlatListHeader"
+                    IsVisible="{Binding Search.ShowSectionAppDefaults}">
+              <StackPanel Spacing="0">
+                <!-- Default Run Mode -->
+                <Border x:Name="AppRunModeRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowAppLaunchMode}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsAppRunModeLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip Tip="{Binding TipSettingsAppRunMode, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <Border Grid.Column="1" Classes="SegTrack">
+                      <StackPanel Orientation="Horizontal" Spacing="2">
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsAppModeAsk}"
+                                Command="{Binding SetAppModeAskCommand}"
+                                Content="{Binding AppsSettingsRunModeAsk, Source={x:Static loc:Loc.Instance}}" />
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsAppModeTemp}"
+                                Command="{Binding SetAppModeTempCommand}"
+                                Content="{Binding AppsSettingsRunModeTemp, Source={x:Static loc:Loc.Instance}}" />
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsAppModePersist}"
+                                Command="{Binding SetAppModePersistCommand}"
+                                Content="{Binding AppsSettingsRunModePersist, Source={x:Static loc:Loc.Instance}}" />
+                      </StackPanel>
+                    </Border>
+                  </Grid>
+                </Border>
+
+                <!-- When Already Running -->
+                <Border x:Name="AppReclickRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowAppReclick}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropKey"
+                               Text="{Binding AppsSettingsReclick, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <Border Grid.Column="1" Classes="SegTrack">
+                      <StackPanel Orientation="Horizontal" Spacing="2">
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsAppReclickAsk}"
+                                Command="{Binding SetAppReclickAskCommand}"
+                                Content="{Binding AppsSettingsReclickAsk, Source={x:Static loc:Loc.Instance}}" />
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsAppReclickFocus}"
+                                Command="{Binding SetAppReclickFocusCommand}"
+                                Content="{Binding AppsSettingsReclickFocus, Source={x:Static loc:Loc.Instance}}" />
+                        <Button Classes="SegBtn"
+                                Classes.Active="{Binding IsAppReclickNew}"
+                                Command="{Binding SetAppReclickNewCommand}"
+                                Content="{Binding AppReclickNewLabel}" />
+                      </StackPanel>
+                    </Border>
+                  </Grid>
+                </Border>
+
+                <!-- Default Isolation -->
+                <StackPanel IsVisible="{Binding Search.ShowAppIsolation}">
+                  <Border x:Name="AppIsolationRow"
+                          Classes="PropRow">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <TextBlock Classes="PropKey"
+                                   Text="{Binding SettingsAppIsolationLabel, Source={x:Static loc:Loc.Instance}}"
+                                   VerticalAlignment="Center" />
+                        <controls:InfoTip Tip="{Binding TipSettingsAppIsolation, Source={x:Static loc:Loc.Instance}}" />
+                      </StackPanel>
+                      <Border Grid.Column="1" Classes="SegTrack">
+                        <StackPanel Orientation="Horizontal" Spacing="2">
+                          <Button Classes="SegBtn"
+                                  Classes.Active="{Binding !UseSeparateAppIsolation}"
+                                  Command="{Binding FollowSandboxIsolationCommand}"
+                                  Content="{Binding SettingsAppIsolationFollow, Source={x:Static loc:Loc.Instance}}" />
+                          <Button Classes="SegBtn"
+                                  Classes.Active="{Binding UseSeparateAppIsolation}"
+                                  Command="{Binding SeparateAppIsolationCommand}"
+                                  Content="{Binding SettingsAppIsolationSeparate, Source={x:Static loc:Loc.Instance}}" />
+                        </StackPanel>
+                      </Border>
+                    </Grid>
+                  </Border>
+
+                  <!-- Separate Isolation Values -->
+                  <StackPanel x:Name="AppIsolationPanel" IsVisible="{Binding UseSeparateAppIsolation}">
+                    <!-- App Network -->
+                    <Border Classes="PropRow" Padding="20,11,2,11">
+                      <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Grid.Column="0"
+                                   Classes="PropKey"
+                                   Text="{Binding SettingsDefaultNetworkLabel, Source={x:Static loc:Loc.Instance}}"
+                                   VerticalAlignment="Center" />
+                        <Border Grid.Column="1" Classes="SegTrack">
+                          <StackPanel Orientation="Horizontal" Spacing="2">
+                            <Button Classes="SegBtn"
+                                    Classes.Active="{Binding IsAppNetOffline}"
+                                    Command="{Binding SetAppNetworkOfflineCommand}"
+                                    Content="{Binding HomePrefOffline, Source={x:Static loc:Loc.Instance}}" />
+                            <Button Classes="SegBtn"
+                                    Classes.Active="{Binding IsAppNetInternet}"
+                                    Command="{Binding SetAppNetworkInternetCommand}"
+                                    Content="{Binding HomePrefInternetOnly, Source={x:Static loc:Loc.Instance}}" />
+                            <Button Classes="SegBtn"
+                                    Classes.Active="{Binding IsAppNetCustom}"
+                                    Command="{Binding SetAppNetworkCustomCommand}"
+                                    Content="{Binding AppCustomNetworkButtonLabel}"
+                                    ToolTip.Tip="{Binding AppCustomNetworkButtonTooltip}" />
+                          </StackPanel>
+                        </Border>
+                      </Grid>
+                    </Border>
+
+                    <!-- App Clipboard -->
+                    <Border Classes="PropRow" Padding="20,11,2,11">
+                      <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Grid.Column="0"
+                                   Classes="PropKey"
+                                   Text="{Binding SettingsDefaultClipboardLabel, Source={x:Static loc:Loc.Instance}}"
+                                   VerticalAlignment="Center" />
+                        <ComboBox Grid.Column="1"
+                                  Classes="SelectField"
+                                  Width="210"
+                                  ItemsSource="{Binding ClipboardOptions}"
+                                  SelectedItem="{Binding SelectedAppClipboard}">
+                          <ComboBox.ItemTemplate>
+                            <DataTemplate x:DataType="vm:ClipboardOptionItem">
+                              <TextBlock Text="{Binding Label}" />
+                            </DataTemplate>
+                          </ComboBox.ItemTemplate>
+                        </ComboBox>
+                      </Grid>
+                    </Border>
+
+                    <!-- App GPU Acceleration -->
+                    <Border Classes="PropRow" Padding="20,11,2,11">
+                      <Grid ColumnDefinitions="*,Auto">
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                          <TextBlock Classes="PropKey"
+                                     Text="{Binding SettingsDefaultGpuLabel, Source={x:Static loc:Loc.Instance}}"
+                                     VerticalAlignment="Center" />
+                          <controls:InfoTip Tip="{Binding TipSettingsAppGpu, Source={x:Static loc:Loc.Instance}}" />
+                        </StackPanel>
+                        <ToggleButton x:Name="AppGpuToggle"
+                                      Grid.Column="1"
+                                      Classes="FlatToggle"
+                                      IsEnabled="{Binding CanToggleAppGpu}"
+                                      ToolTip.Tip="{Binding AppGpuDisabledTooltip}"
+                                      ToolTip.ShowOnDisabled="True"
+                                      IsChecked="{Binding AppGpuEnabled}" />
+                      </Grid>
+                    </Border>
+
+                    <!-- App Border Color -->
+                    <Border Classes="PropRow" Padding="20,11,2,11">
+                      <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Grid.Column="0"
+                                   Classes="PropKey"
+                                   Text="{Binding SettingsDefaultBorderColorLabel, Source={x:Static loc:Loc.Instance}}"
+                                   VerticalAlignment="Center" />
+                        <ItemsControl Grid.Column="1" ItemsSource="{Binding AppBorderColorSwatches}">
+                          <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                              <StackPanel Orientation="Horizontal" Spacing="6" />
+                            </ItemsPanelTemplate>
+                          </ItemsControl.ItemsPanel>
+                          <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:ColorSwatchItem">
+                              <Button Classes="SwatchBtn"
+                                      Classes.Selected="{Binding IsSelected}"
+                                      Command="{Binding $parent[UserControl].((vm:SettingsViewModel)DataContext).SelectAppBorderColorCommand}"
+                                      CommandParameter="{Binding}">
+                                <Ellipse Width="16"
+                                         Height="16"
+                                         Fill="{Binding Hex, Converter={StaticResource HexToBrush}}" />
+                              </Button>
+                            </DataTemplate>
+                          </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                      </Grid>
+                    </Border>
+                  </StackPanel>
+                </StackPanel>
+
+                <!-- Default Behavior Monitoring -->
+                <Border x:Name="AppMonitoringRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowAppMonitoring}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsEnableBehaviorMonitoringLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip Tip="{Binding TipSettingsAppMonitoring, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ToggleButton x:Name="AppMonitoringToggle"
+                                  Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsChecked="{Binding AppBehaviorMonitoring}" />
+                  </Grid>
+                </Border>
+
+                <!-- Desktop Shortcut -->
+                <Border x:Name="AppDesktopShortcutRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowAppDesktopShortcut}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding AppsSettingsDesktopShortcut, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip Tip="{Binding TipSettingsAppDesktopShortcut, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ToggleButton x:Name="AppDesktopShortcutToggle"
+                                  Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsChecked="{Binding AppDesktopShortcut}" />
+                  </Grid>
+                </Border>
+
+                <!-- Start Menu Shortcut -->
+                <Border x:Name="AppStartMenuShortcutRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowAppStartMenuShortcut}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropKey"
+                               Text="{Binding SettingsAppStartMenuShortcutLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
+                    <ToggleButton x:Name="AppStartMenuShortcutToggle"
+                                  Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsChecked="{Binding AppStartMenuShortcut}" />
+                  </Grid>
+                </Border>
+              </StackPanel>
+            </Border>
+
+            <!-- SECTION 2C: TEMPLATE DEFAULTS -->
             <StackPanel Orientation="Horizontal"
                         Spacing="6"
                         Classes="SettingsSectionHeaderRow"

@@ -29,9 +29,16 @@ public sealed partial class CompatiblePersistentSandboxOption : ObservableObject
 
     public bool IsRunning { get; }
 
-    public string DisplayLabel => IsRunning
-        ? $"{Name} ({Loc.Instance.SandboxesStatusRunning})"
-        : Name;
+    /// <summary>
+    /// Gets whether this is the choice without a sandbox yet. The app gets a new one the first time it opens.
+    /// </summary>
+    public bool IsNewSandbox => SandboxId.Length == 0;
+
+    public string DisplayLabel => IsNewSandbox
+        ? Loc.Instance.TopbarNewSandbox
+        : IsRunning
+            ? $"{Name} ({Loc.Instance.SandboxesStatusRunning})"
+            : Name;
 
     public void RefreshLocalizedText() => OnPropertyChanged(nameof(DisplayLabel));
 }
@@ -164,7 +171,9 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
 
     public GuestAppLaunchTarget? LaunchTarget { get; set; }
 
-    public bool IsPersisted { get; set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasRememberedChoice))]
+    public partial bool IsPersisted { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(TileTooltip))]
@@ -334,11 +343,11 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
 
     public bool ShowTemplateSubtitleFallback => !IsInstalling && !IsUnavailable && !HasAnyMicroCue;
 
-    public bool HasRememberedChoice => !IsInstalling && (LaunchMode != AppLaunchModePreference.Ask || ReclickMode != AppReclickPreference.Ask);
+    public bool HasRememberedChoice => IsPersisted && !IsInstalling && (LaunchMode != AppLaunchModePreference.Ask || ReclickMode != AppReclickPreference.Ask);
 
-    public string PersistentCueTooltip => Loc.FormatApp(
-        "Apps.TipLifecyclePersistentFormat",
-        string.IsNullOrWhiteSpace(BoundPersistentSandboxName) ? Loc.Instance.AppsSettingsRunModePersist : BoundPersistentSandboxName);
+    public string PersistentCueTooltip => string.IsNullOrWhiteSpace(BoundPersistentSandboxName)
+        ? Loc.Instance.AppsTipLifecyclePersistent
+        : Loc.FormatApp("Apps.TipLifecyclePersistentFormat", BoundPersistentSandboxName);
 
     public string DesktopShortcutMenuLabel => HasDesktopShortcut
         ? Loc.Instance.AppsMenuRemoveDesktopShortcut
@@ -488,10 +497,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             new ClipboardOptionItem(ClipboardMode.Bidirectional),
         ];
 
-        for (int i = 0; i < s_borderPalette.Length; i++)
-        {
-            SettingsBorderSwatches.Add(new ColorSwatchItem(s_borderPalette[i], i == 0));
-        }
+        ResetBorderSwatches(s_borderPalette[0]);
 
         TemplateFilterOptions.Add(new AppTemplateFilterOption(null, Loc.Instance.AppsFilterAllTemplates));
         SelectedTemplateFilter = TemplateFilterOptions[0];
@@ -530,6 +536,11 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     public ObservableCollection<AppTemplateFilterOption> TemplateFilterOptions { get; } = [];
 
     public ObservableCollection<CompatiblePersistentSandboxOption> CompatibleSandboxes { get; } = [];
+
+    /// <summary>
+    /// Gets the choices in the app settings: a new sandbox, then <see cref="CompatibleSandboxes"/>.
+    /// </summary>
+    public ObservableCollection<CompatiblePersistentSandboxOption> SettingsSandboxOptions { get; } = [];
 
     public ObservableCollection<AppRunningInstanceOption> SettingsRunningInstances { get; } = [];
 
@@ -807,7 +818,10 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     public bool IsSettingsNetCustom => SettingsNetworkMode is NetworkIsolationMode.StandardNat or NetworkIsolationMode.Transparent or NetworkIsolationMode.VpnTunnel;
 
     private NetworkProfileConfig? _settingsCustomNetwork;
+    private NetworkProfileConfig? _settingsInitialNetwork;
     private bool _settingsInitialGpuEnabled;
+    private ClipboardMode _settingsInitialClipboard;
+    private string _settingsInitialBorderAccentHex = string.Empty;
 
     [ObservableProperty]
     public partial bool SettingsBehaviorMonitoring { get; set; }
@@ -1126,6 +1140,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
             // Previously bound persistent sandbox was deleted -> clear stale binding and prompt gently (pre-selecting Persistent).
             tile.LaunchMode = AppLaunchModePreference.Ask;
+            tile.ReclickMode = tile.ReclickMode.AlignTo(tile.LaunchMode);
             tile.BoundPersistentSandboxId = null;
             tile.BoundPersistentSandboxName = null;
             _ = PersistTilePreferencesAsync(tile);
@@ -1232,9 +1247,9 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             IconKey: tile.IconKey,
             NeedsLightBackdrop: tile.NeedsLightBackdrop,
             LaunchTarget: tile.LaunchTarget,
-            LaunchMode: AppLaunchModePreference.Ask,
+            LaunchMode: AppDefaults.LaunchMode,
             BoundPersistentSandboxId: null,
-            ReclickMode: AppReclickPreference.Ask,
+            ReclickMode: AppDefaults.ReclickMode,
             Network: tile.Network,
             EnableBehaviorMonitoring: tile.EnableBehaviorMonitoring,
             Gpu: tile.Gpu,
@@ -1485,6 +1500,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             if (remember)
             {
                 tile.LaunchMode = AppLaunchModePreference.Ephemeral;
+                tile.ReclickMode = tile.ReclickMode.AlignTo(tile.LaunchMode);
                 tile.BoundPersistentSandboxId = null;
                 tile.BoundPersistentSandboxName = null;
                 await PersistTilePreferencesAsync(tile);
@@ -1499,6 +1515,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             if (remember)
             {
                 tile.LaunchMode = AppLaunchModePreference.Persistent;
+                tile.ReclickMode = tile.ReclickMode.AlignTo(tile.LaunchMode);
                 tile.BoundPersistentSandboxId = existingSandboxId;
                 tile.BoundPersistentSandboxName = FirstLaunchSelectedSandbox?.Name;
                 await PersistTilePreferencesAsync(tile);
@@ -1513,6 +1530,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         if (launched is not null && remember)
         {
             tile.LaunchMode = AppLaunchModePreference.Persistent;
+            tile.ReclickMode = tile.ReclickMode.AlignTo(tile.LaunchMode);
             tile.BoundPersistentSandboxId = launched.SandboxId;
             tile.BoundPersistentSandboxName = launched.Name;
             await PersistTilePreferencesAsync(tile);
@@ -1619,23 +1637,31 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         SettingsDisplayName = tile.DisplayName;
         SettingsLaunchMode = tile.LaunchMode;
         PopulateCompatibleSandboxes(tile.TemplateId, tile.BoundPersistentSandboxId);
-        SettingsBoundSandbox = !string.IsNullOrWhiteSpace(tile.BoundPersistentSandboxId)
-            ? CompatibleSandboxes.FirstOrDefault(s => string.Equals(s.SandboxId, tile.BoundPersistentSandboxId, StringComparison.OrdinalIgnoreCase))
-            : CompatibleSandboxes.FirstOrDefault();
 
+        SettingsBoundSandbox = SettingsSandboxOptions.FirstOrDefault(
+            s => string.Equals(s.SandboxId, tile.BoundPersistentSandboxId, StringComparison.OrdinalIgnoreCase))
+            ?? SettingsSandboxOptions.FirstOrDefault();
+
+        // A value that the app does not have comes from its own sandbox, or from the defaults while it has no sandbox.
+        SandboxProfile? sandbox = string.IsNullOrWhiteSpace(tile.BoundPersistentSandboxId)
+            ? null
+            : FindCompatiblePersistentSandbox(tile.TemplateId, tile.BoundPersistentSandboxId);
         SettingsReclickMode = tile.ReclickMode;
-        _settingsCustomNetwork = tile.Network;
-        SettingsNetworkMode = tile.Network?.Mode ?? (_lastState?.Settings.DefaultNetworkMode ?? NetworkIsolationMode.InternetOnly);
+        NetworkProfileConfig effectiveNetwork = tile.Network ?? sandbox?.Network ?? DefaultAppNetwork;
+        _settingsCustomNetwork = tile.Network ?? KeepCustomNetwork(effectiveNetwork);
+        _settingsInitialNetwork = _settingsCustomNetwork;
+        SettingsNetworkMode = effectiveNetwork.Mode;
         SettingsBehaviorMonitoring = tile.EnableBehaviorMonitoring;
-        bool effectiveGpuEnabled = (tile.Gpu?.Mode ?? (_lastState?.Settings.DefaultGpuMode ?? GpuMode.Disabled)) != GpuMode.Disabled;
+        bool effectiveGpuEnabled = ((tile.Gpu ?? sandbox?.Gpu)?.Mode ?? NewSandboxSettings?.DefaultGpuMode ?? GpuMode.Disabled) != GpuMode.Disabled;
         SettingsGpuEnabled = effectiveGpuEnabled;
         _settingsInitialGpuEnabled = effectiveGpuEnabled;
-        ClipboardMode effectiveClip = tile.Clipboard ?? (_lastState?.Settings.DefaultClipboardMode ?? ClipboardMode.Disabled);
-        SettingsSelectedClipboard = SettingsClipboardOptions.FirstOrDefault(o => o.Value == effectiveClip) ?? SettingsClipboardOptions[0];
-        SettingsBorderAccentHex = string.IsNullOrWhiteSpace(tile.BorderAccentHex)
-            ? (_lastState?.Settings.DefaultBorderAccentHex ?? "#0066CC")
+        _settingsInitialClipboard = tile.Clipboard ?? sandbox?.Redirection.Clipboard ?? DefaultAppClipboard;
+        SettingsSelectedClipboard = SettingsClipboardOptions.FirstOrDefault(o => o.Value == _settingsInitialClipboard) ?? SettingsClipboardOptions[0];
+        _settingsInitialBorderAccentHex = string.IsNullOrWhiteSpace(tile.BorderAccentHex)
+            ? sandbox?.BorderAccentHex ?? NewSandboxSettings?.DefaultBorderAccentHex ?? "#0066CC"
             : tile.BorderAccentHex;
-        SyncBorderSwatchSelection(SettingsBorderAccentHex);
+        SettingsBorderAccentHex = _settingsInitialBorderAccentHex;
+        ResetBorderSwatches(SettingsBorderAccentHex);
 
         AppShortcutStatus shortcutStatus = _shortcutService.GetShortcutStatus(tile.Id);
         tile.HasDesktopShortcut = shortcutStatus.HasDesktopShortcut;
@@ -1683,35 +1709,21 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     private void SetSettingsModeAsk()
     {
         SettingsLaunchMode = AppLaunchModePreference.Ask;
-        if (SettingsReclickMode == AppReclickPreference.OpenWindowInSameSandbox)
-        {
-            SettingsReclickMode = AppReclickPreference.LaunchNewInstance;
-        }
+        SettingsReclickMode = SettingsReclickMode.AlignTo(SettingsLaunchMode);
     }
 
     [RelayCommand]
     private void SetSettingsModeTemp()
     {
         SettingsLaunchMode = AppLaunchModePreference.Ephemeral;
-        if (SettingsReclickMode == AppReclickPreference.OpenWindowInSameSandbox)
-        {
-            SettingsReclickMode = AppReclickPreference.LaunchNewInstance;
-        }
+        SettingsReclickMode = SettingsReclickMode.AlignTo(SettingsLaunchMode);
     }
 
     [RelayCommand]
     private void SetSettingsModePersist()
     {
         SettingsLaunchMode = AppLaunchModePreference.Persistent;
-        if (SettingsReclickMode == AppReclickPreference.LaunchNewInstance)
-        {
-            SettingsReclickMode = AppReclickPreference.OpenWindowInSameSandbox;
-        }
-
-        if (SettingsBoundSandbox is null && CompatibleSandboxes.Count > 0)
-        {
-            SettingsBoundSandbox = CompatibleSandboxes[0];
-        }
+        SettingsReclickMode = SettingsReclickMode.AlignTo(SettingsLaunchMode);
     }
 
     [RelayCommand]
@@ -1721,9 +1733,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     private void SetSettingsReclickFocus() => SettingsReclickMode = AppReclickPreference.FocusExisting;
 
     [RelayCommand]
-    private void SetSettingsReclickNew() => SettingsReclickMode = SettingsLaunchMode == AppLaunchModePreference.Persistent
-        ? AppReclickPreference.OpenWindowInSameSandbox
-        : AppReclickPreference.LaunchNewInstance;
+    private void SetSettingsReclickNew() => SettingsReclickMode = AppReclickPreference.LaunchNewInstance.AlignTo(SettingsLaunchMode);
 
     [RelayCommand]
     private void SetSettingsNetworkOffline()
@@ -1813,18 +1823,31 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             ? tile.DisplayName
             : SettingsDisplayName.Trim();
 
-        string? nextBoundId = SettingsLaunchMode == AppLaunchModePreference.Persistent
-            ? SettingsBoundSandbox?.SandboxId
-            : null;
-        string? nextBoundName = SettingsLaunchMode == AppLaunchModePreference.Persistent
-            ? SettingsBoundSandbox?.Name
-            : null;
-        NetworkProfileConfig nextNetwork = _settingsCustomNetwork ?? new NetworkProfileConfig(SettingsNetworkMode);
-        GpuSettings? nextGpu = tile.Gpu is not null || SettingsGpuEnabled != _settingsInitialGpuEnabled
-            ? new GpuSettings(SettingsGpuEnabled ? GpuMode.Default : GpuMode.Disabled)
-            : tile.Gpu;
-        ClipboardMode? nextClipboard = SettingsSelectedClipboard?.Value;
-        string nextAccent = SettingsBorderAccentHex;
+        CompatiblePersistentSandboxOption? nextSandbox = SettingsLaunchMode == AppLaunchModePreference.Persistent
+            && SettingsBoundSandbox is { IsNewSandbox: false } selected
+                ? selected
+                : null;
+        string? nextBoundId = nextSandbox?.SandboxId;
+        string? nextBoundName = nextSandbox?.Name;
+
+        // The dialog shows the values of the app's own sandbox. While the app stays in it, the app only gets the values
+        // that the user changed. In any other sandbox, the app gets everything that the dialog shows.
+        bool keepSandboxValues = nextSandbox is not null
+            && string.Equals(nextSandbox.SandboxId, tile.BoundPersistentSandboxId, StringComparison.OrdinalIgnoreCase);
+        NetworkProfileConfig? nextNetwork = keepSandboxValues && tile.Network is null && ReferenceEquals(_settingsCustomNetwork, _settingsInitialNetwork)
+            ? null
+            : _settingsCustomNetwork ?? new NetworkProfileConfig(SettingsNetworkMode);
+        GpuSettings? nextGpu = keepSandboxValues && tile.Gpu is null && SettingsGpuEnabled == _settingsInitialGpuEnabled
+            ? null
+            : new GpuSettings(SettingsGpuEnabled ? GpuMode.Default : GpuMode.Disabled);
+        ClipboardMode? nextClipboard = keepSandboxValues && tile.Clipboard is null && SettingsSelectedClipboard?.Value == _settingsInitialClipboard
+            ? null
+            : SettingsSelectedClipboard?.Value;
+        string? nextAccent = keepSandboxValues
+            && string.IsNullOrWhiteSpace(tile.BorderAccentHex)
+            && string.Equals(SettingsBorderAccentHex, _settingsInitialBorderAccentHex, StringComparison.OrdinalIgnoreCase)
+                ? null
+                : SettingsBorderAccentHex;
 
         // Persist candidate entry first; only mutate live tile state after backend acceptance.
         SandboxAppEntry candidate = BuildEntryFromTile(tile) with
@@ -1900,7 +1923,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             if (running is not null)
             {
                 DeviceRedirectionSettings redirection = running.EffectiveRedirection
-                    ?? new DeviceRedirectionSettings(Clipboard: tile.Clipboard ?? _lastState?.Settings.DefaultClipboardMode ?? ClipboardMode.Disabled);
+                    ?? new DeviceRedirectionSettings(Clipboard: tile.Clipboard ?? DefaultAppClipboard);
                 await _attachRailAsync(running with { LaunchCommand = null }, redirection, CancellationToken.None);
                 _ = await _railController.FocusSandboxWindowsAsync(target.SandboxId);
             }
@@ -1979,7 +2002,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
             RunningSandboxInfo launched = response.LaunchedSandbox;
             DeviceRedirectionSettings redirection = launched.EffectiveRedirection
-                ?? new DeviceRedirectionSettings(Clipboard: tile.Clipboard ?? _lastState?.Settings.DefaultClipboardMode ?? ClipboardMode.Disabled);
+                ?? new DeviceRedirectionSettings(Clipboard: tile.Clipboard ?? DefaultAppClipboard);
             await _attachRailAsync(launched, redirection, CancellationToken.None);
             await _refreshStateAsync();
             _ui.ShowInfoToast(Loc.FormatApp("Apps.ToastLaunchedTitleFormat", tile.DisplayName), launched.Name);
@@ -2153,6 +2176,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         }
 
         // 2. Auto-discover launchable GUI apps. Apps that a check has just found wait for the user's choice first.
+        AppDefaultSettings appDefaults = state.Settings.EffectiveAppDefaults;
         var newAppsByTemplate = new Dictionary<string, IReadOnlyList<TemplateSoftwareEntry>>(StringComparer.OrdinalIgnoreCase);
         for (int t = 0; t < state.Templates.Count; t++)
         {
@@ -2164,7 +2188,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                 continue;
             }
 
-            bool[] isSaved = FindSavedApps(tpl.Id, inventory, state.Apps);
+            bool[] isSaved = SandboxAppIdentity.FindSavedApps(tpl.Id, inventory, state.Apps);
             List<TemplateSoftwareEntry> newApps = [];
             for (int j = 0; j < inventory.Count; j++)
             {
@@ -2187,7 +2211,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                     continue;
                 }
 
-                string autoId = BuildAutoAppId(tpl.Id, appKey);
+                string autoId = SandboxAppIdentity.BuildAutoAppId(tpl.Id, appKey);
                 if (!emittedIds.Add(autoId))
                 {
                     continue;
@@ -2205,12 +2229,12 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                     entry.NeedsLightBackdrop,
                     entry.LaunchTarget,
                     false,
-                    AppLaunchModePreference.Ask,
+                    appDefaults.LaunchMode,
                     null,
                     null,
-                    AppReclickPreference.Ask,
+                    appDefaults.ReclickMode,
                     null,
-                    false, // Apps Launcher default: Behavior Monitoring OFF
+                    appDefaults.EnableBehaviorMonitoring,
                     null,
                     null,
                     null,
@@ -2687,9 +2711,9 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                 }
             }
 
-            for (int i = 0; i < CompatibleSandboxes.Count; i++)
+            for (int i = 0; i < SettingsSandboxOptions.Count; i++)
             {
-                CompatibleSandboxes[i].RefreshLocalizedText();
+                SettingsSandboxOptions[i].RefreshLocalizedText();
             }
 
             OnPropertyChanged(nameof(FilterAllText));
@@ -2742,6 +2766,8 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     private void PopulateCompatibleSandboxes(string templateId, string? preferredSandboxId)
     {
         CompatibleSandboxes.Clear();
+        SettingsSandboxOptions.Clear();
+        SettingsSandboxOptions.Add(new CompatiblePersistentSandboxOption(string.Empty, string.Empty, isRunning: false));
         if (_lastState is null)
         {
             return;
@@ -2763,10 +2789,9 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                 continue;
             }
 
-            CompatibleSandboxes.Add(new CompatiblePersistentSandboxOption(
-                sb.Id,
-                sb.Name,
-                runningIds.Contains(sb.Id)));
+            var option = new CompatiblePersistentSandboxOption(sb.Id, sb.Name, runningIds.Contains(sb.Id));
+            CompatibleSandboxes.Add(option);
+            SettingsSandboxOptions.Add(option);
         }
 
         if (!string.IsNullOrWhiteSpace(preferredSandboxId))
@@ -2846,6 +2871,26 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         }
 
         return $"{baseName} ({Guid.NewGuid().ToString("N")[..4]})";
+    }
+
+    /// <summary>
+    /// Fills the swatches for an app. Its color can come from the Settings page, which has other colors, and is then
+    /// offered as an extra swatch.
+    /// </summary>
+    private void ResetBorderSwatches(string activeHex)
+    {
+        SettingsBorderSwatches.Clear();
+        foreach (string hex in s_borderPalette)
+        {
+            SettingsBorderSwatches.Add(new ColorSwatchItem(hex));
+        }
+
+        if (!s_borderPalette.Contains(activeHex, StringComparer.OrdinalIgnoreCase))
+        {
+            SettingsBorderSwatches.Add(new ColorSwatchItem(activeHex));
+        }
+
+        SyncBorderSwatchSelection(activeHex);
     }
 
     private void SyncBorderSwatchSelection(string activeHex)
@@ -2937,13 +2982,6 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         return GuestAppLaunchTargetValidator.ResolveCanonicalAppKey(entry.WingetId, entry.DisplayName);
     }
 
-    internal static string BuildAutoAppId(string templateId, string appKey)
-    {
-        string raw = $"{templateId}-{appKey}";
-        string safe = WingetIdValidator.SanitizeIconKey(raw);
-        return safe.Length <= 56 ? $"app-{safe}" : $"app-{safe[..56]}";
-    }
-
     private static string BuildTemplateAppCompositeKey(string templateId, string appKey) =>
         $"{templateId.Trim()}|{appKey.Trim()}";
 
@@ -2980,14 +3018,32 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                 Arguments: target.Arguments);
     }
 
-    private string FormatNetworkShortLabel(NetworkProfileConfig? network)
+    private AppDefaultSettings AppDefaults => _lastState?.Settings.EffectiveAppDefaults ?? AppDefaultSettings.Factory;
+
+    /// <summary>
+    /// Gets the settings that the service uses for a new app sandbox where the app has no value of its own.
+    /// </summary>
+    private SandvisorGlobalSettings? NewSandboxSettings => _lastState?.Settings.WithAppIsolationApplied();
+
+    private NetworkProfileConfig DefaultAppNetwork => NewSandboxSettings?.ResolveDefaultNetworkProfile()
+        ?? new NetworkProfileConfig(NetworkIsolationMode.InternetOnly);
+
+    private ClipboardMode DefaultAppClipboard => NewSandboxSettings?.DefaultClipboardMode ?? ClipboardMode.Disabled;
+
+    /// <summary>
+    /// Returns a network with its own rules or adapter, or null when the mode alone says everything.
+    /// </summary>
+    private static NetworkProfileConfig? KeepCustomNetwork(NetworkProfileConfig network) =>
+        network.Mode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.InternetOnly ? null : network;
+
+    private string FormatNetworkShortLabel(NetworkProfileConfig? appNetwork)
     {
-        NetworkIsolationMode mode = network?.Mode ?? (_lastState?.Settings.DefaultNetworkMode ?? NetworkIsolationMode.InternetOnly);
-        return mode switch
+        NetworkProfileConfig network = appNetwork ?? DefaultAppNetwork;
+        return network.Mode switch
         {
             NetworkIsolationMode.AirGapped => Loc.Instance.HomePrefOffline,
             NetworkIsolationMode.InternetOnly => Loc.Instance.HomePrefInternetOnly,
-            NetworkIsolationMode.VpnTunnel => !string.IsNullOrWhiteSpace(network?.VpnAdapterName)
+            NetworkIsolationMode.VpnTunnel => !string.IsNullOrWhiteSpace(network.VpnAdapterName)
                 ? $"VPN ({network.VpnAdapterName})"
                 : "VPN",
             _ => Loc.Instance.HomePrefCustomNet,
