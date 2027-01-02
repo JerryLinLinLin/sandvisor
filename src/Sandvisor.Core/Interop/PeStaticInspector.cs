@@ -104,50 +104,6 @@ public static class PeStaticInspector
     private readonly record struct SectionRange(long RawStart, long RawSize, int OriginalIndex);
 
     /// <summary>
-    /// Inspects an on-disk PE image without enforcing a cross-file sandbox hashing budget.
-    /// </summary>
-    public static PeStaticInspectionResult InspectFile(string filePath, bool yieldEvery1MiB = false)
-    {
-        long budget = MaxFileHashBytes;
-        return InspectFile(filePath, ref budget, yieldEvery1MiB);
-    }
-
-    /// <summary>
-    /// Inspects an on-disk PE image while debiting <paramref name="sandboxRemainingBudgetBytes"/>
-    /// for Authenticode hashing of signed images. Unsigned images hit the 4 KB fast path with 0 bytes hashed.
-    /// </summary>
-    public static PeStaticInspectionResult InspectFile(
-        string filePath,
-        ref long sandboxRemainingBudgetBytes,
-        bool yieldEvery1MiB = false)
-    {
-        if (string.IsNullOrWhiteSpace(filePath))
-        {
-            return CreateFailedResult(PeStaticAnomalies.InspectionReadFailed, 0);
-        }
-
-        try
-        {
-            using var stream = new FileStream(
-                filePath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete,
-                bufferSize: FastPathHeaderReadBytes,
-                FileOptions.None);
-            return InspectStream(stream, ref sandboxRemainingBudgetBytes, yieldEvery1MiB);
-        }
-        catch (Exception ex) when (ex is IOException
-            or UnauthorizedAccessException
-            or ArgumentException
-            or NotSupportedException
-            or PathTooLongException)
-        {
-            return CreateFailedResult(PeStaticAnomalies.InspectionReadFailed, 0);
-        }
-    }
-
-    /// <summary>
     /// Inspects an already-open non-reparse pinned <see cref="SafeFileHandle"/> using <see cref="RandomAccess"/>
     /// without mutating the handle's OS file pointer or taking ownership of the handle.
     /// </summary>
@@ -257,19 +213,19 @@ public static class PeStaticInspector
 
             // Wrap the single 4 KB read so PEReader never performs extra I/O on the unsigned fast path.
             using var prefixStream = new BufferedPrefixStream(stream, headerBuffer, headerRead, fileLength);
-            PEReader peReader;
-            try
+            using (var peReader = new PEReader(prefixStream, PEStreamOptions.LeaveOpen))
             {
-                peReader = new PEReader(prefixStream, PEStreamOptions.LeaveOpen);
-            }
-            catch (BadImageFormatException)
-            {
-                return CreateNonPeResult(fileLength);
-            }
+                PEHeaders headers;
+                try
+                {
+                    // The headers are parsed here and not in the constructor.
+                    headers = peReader.PEHeaders;
+                }
+                catch (BadImageFormatException)
+                {
+                    return CreateNonPeResult(fileLength);
+                }
 
-            using (peReader)
-            {
-                PEHeaders headers = peReader.PEHeaders;
                 PEHeader? optHeader = headers.PEHeader;
                 if (optHeader is null)
                 {
@@ -2642,38 +2598,6 @@ public static class PeStaticInspector
     /// invoking Win32 <c>version.dll</c> (<c>FileVersionInfo.GetVersionInfo</c>), preventing external MUI
     /// companion symlink resolution on untrusted guest VHDX volumes.
     /// </summary>
-    public static bool TryReadFixedFileVersion(
-        string fullFilePath,
-        out int major,
-        out int minor,
-        out int build,
-        out int revision)
-    {
-        major = 0;
-        minor = 0;
-        build = 0;
-        revision = 0;
-
-        if (string.IsNullOrWhiteSpace(fullFilePath))
-        {
-            return false;
-        }
-
-        try
-        {
-            using var fs = new FileStream(
-                fullFilePath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete);
-            return TryReadFixedFileVersion(fs, out major, out minor, out build, out revision);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        {
-            return false;
-        }
-    }
-
     public static bool TryReadFixedFileVersion(
         Stream stream,
         out int major,

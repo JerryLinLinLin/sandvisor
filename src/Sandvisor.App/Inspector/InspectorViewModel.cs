@@ -39,6 +39,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     private readonly ISandvisorBackendClient _backend;
     private readonly Action<string, string, bool> _showToast;
+    private readonly Action<string, string, ToastSeverity> _showToastWithSeverity;
     private readonly Action<string> _showErrorDialog;
     private readonly Action<ModalDialogViewModel> _showDialog;
     private readonly Action _closeDialog;
@@ -105,6 +106,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
         _backend = backend;
         _showToast = ui.ShowToastWithErrorFlag;
+        _showToastWithSeverity = ui.ShowToast;
         _showErrorDialog = ui.ShowErrorDialog;
         _showDialog = ui.ShowDialog;
         _closeDialog = ui.CloseDialog;
@@ -3922,15 +3924,26 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            _showToast(
+            ShowResultToast(
                 Loc.Instance.InspectorEndAnalysisButton,
                 Loc.FormatApp(stopOnly ? "Sandboxes.StoppedStatus" : "Inspector.EndAnalysisCompletedToast", sandboxName),
-                false);
+                response.WarningMessage);
         }
         finally
         {
             IsEndingAnalysis = false;
         }
+    }
+
+    private void ShowResultToast(string title, string body, string? warning)
+    {
+        if (string.IsNullOrWhiteSpace(warning))
+        {
+            _showToastWithSeverity(title, body, ToastSeverity.Info);
+            return;
+        }
+
+        _showToastWithSeverity(title, $"{body}\n{warning}", ToastSeverity.Warning);
     }
 
     [RelayCommand]
@@ -3972,10 +3985,10 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 }
             }
 
-            _showToast(
+            ShowResultToast(
                 Loc.Instance.InspectorOfflineScan,
                 Loc.FormatApp("Inspector.OfflineScanCompletedToast", sandboxName),
-                false);
+                response.WarningMessage);
         }
         finally
         {
@@ -4019,10 +4032,10 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 ? targetPath
                 : response.ExtractedArtifactPath;
 
-            _showToast(
+            ShowResultToast(
                 Loc.Instance.InspectorExportArtifactsTitle,
-                Loc.FormatApp("Inspector.ExportSavedFormat", savedPath),
-                false);
+                Loc.FormatApp("Inspector.ArtifactsSavedFormat", savedPath, ArtifactArchiveFormat.Password),
+                response.WarningMessage);
         }
         finally
         {
@@ -4108,10 +4121,10 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 ? targetPath
                 : response.ExtractedArtifactPath;
 
-            _showToast(
+            ShowResultToast(
                 Loc.Instance.InspectorExportArtifactsTitle,
-                Loc.FormatApp("Inspector.ExportSavedFormat", savedPath),
-                false);
+                Loc.FormatApp("Inspector.ArtifactsSavedFormat", savedPath, ArtifactArchiveFormat.Password),
+                response.WarningMessage);
         }
         finally
         {

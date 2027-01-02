@@ -1278,7 +1278,9 @@ internal sealed partial class SandboxTelemetryCoordinator
                 try
                 {
                     var fi = new FileInfo(filePath);
-                    if (fi.Exists && (fi.Attributes & FileAttributes.ReparsePoint) == 0)
+                    if (fi.Exists
+                        && (fi.Attributes & FileAttributes.ReparsePoint) == 0
+                        && !MemoryCaptureFile.IsConversionTempFile(filePath))
                     {
                         total += fi.Length;
                     }

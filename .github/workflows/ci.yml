@@ -307,6 +307,10 @@ jobs:
 
           exit 0
 
+      - name: Download 7-Zip Library
+        shell: pwsh
+        run: .\scripts\Get-SevenZip.ps1
+
       - name: Build (Release, Warnings as Errors)
         run: dotnet build Sandvisor.slnx -c Release --no-restore -p:TreatWarningsAsErrors=true --nologo
 

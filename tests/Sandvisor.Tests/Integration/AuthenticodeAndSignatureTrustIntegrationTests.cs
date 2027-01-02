@@ -22,6 +22,7 @@ using Sandvisor.GuestAgent.Hooks;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.Service.Detection;
 using Sandvisor.Service.Orchestration;
+using Sandvisor.Tests.Helpers;
 using Xunit;
 
 namespace Sandvisor.Tests.Integration;
@@ -62,7 +63,7 @@ public sealed class AuthenticodeAndSignatureTrustIntegrationTests : IAsyncDispos
     {
         string signedBinary = ResolveRealEmbeddedSignedWindowsBinary();
 
-        PeStaticInspectionResult staticResult = PeStaticInspector.InspectFile(signedBinary);
+        PeStaticInspectionResult staticResult = PeTestHelper.InspectFile(signedBinary);
         Assert.True(staticResult.IsPe);
         Assert.True(staticResult.HasEmbeddedSignature);
         Assert.False(staticResult.IsUnsigned);
@@ -476,7 +477,7 @@ public sealed class AuthenticodeAndSignatureTrustIntegrationTests : IAsyncDispos
         string? currentExe = Environment.ProcessPath;
         if (!string.IsNullOrWhiteSpace(currentExe) && File.Exists(currentExe))
         {
-            PeStaticInspectionResult selfDisk = PeStaticInspector.InspectFile(currentExe);
+            PeStaticInspectionResult selfDisk = PeTestHelper.InspectFile(currentExe);
             ulong selfStartKey = ApiHookInjector.TryQueryCurrentProcessStartKey();
             DateTimeOffset selfStartUtc = GuestSystemNative.TryGetProcessCreationTimeUtc(Environment.ProcessId)
                 ?? DateTimeOffset.UtcNow;
@@ -872,7 +873,7 @@ public sealed class AuthenticodeAndSignatureTrustIntegrationTests : IAsyncDispos
         await File.WriteAllBytesAsync(patchedPath, signedPe, TestContext.Current.CancellationToken);
 
         // Host pre-verification while copying a file in keeps its present 64 MiB limit.
-        PeStaticInspectionResult hostCopyInspection = PeStaticInspector.InspectFile(signedPath);
+        PeStaticInspectionResult hostCopyInspection = PeTestHelper.InspectFile(signedPath);
         Assert.True(hostCopyInspection.IsOversizedDigestSkipped);
 
         using var completed = new SemaphoreSlim(0);
@@ -2284,7 +2285,7 @@ public sealed class AuthenticodeAndSignatureTrustIntegrationTests : IAsyncDispos
                 continue;
             }
 
-            PeStaticInspectionResult inspected = PeStaticInspector.InspectFile(candidate);
+            PeStaticInspectionResult inspected = PeTestHelper.InspectFile(candidate);
             if (inspected.IsPe && inspected.HasEmbeddedSignature && !inspected.IsUnsigned)
             {
                 return candidate;
@@ -2294,7 +2295,7 @@ public sealed class AuthenticodeAndSignatureTrustIntegrationTests : IAsyncDispos
         // Fallback: scan System32 executables for any embedded-signed Microsoft binary.
         foreach (string exe in Directory.EnumerateFiles(sys32, "*.exe"))
         {
-            PeStaticInspectionResult inspected = PeStaticInspector.InspectFile(exe);
+            PeStaticInspectionResult inspected = PeTestHelper.InspectFile(exe);
             if (inspected.IsPe && inspected.HasEmbeddedSignature && !inspected.IsUnsigned)
             {
                 return exe;

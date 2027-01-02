@@ -416,7 +416,8 @@ internal sealed record CliTelemetryEventsDto(
 
 internal sealed record CliArtifactExtractDto(
     string SandboxId,
-    string OutputZipPath);
+    string OutputZipPath,
+    string Password);
 
 internal sealed record CliMemoryDumpDto(
     string SandboxId,

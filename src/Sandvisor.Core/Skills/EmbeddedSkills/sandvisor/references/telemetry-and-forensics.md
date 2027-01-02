@@ -49,7 +49,7 @@ Repeatable; combine with `--logic and` (default) or `--logic or`. Split strictly
    ```powershell
    sandvisor telemetry dump-memory <id> --pid <guest-pid> -o "C:\Temp\proc.dmp" --json
    ```
-4. Stop sandbox and run bounded offline VHDX disk diff + Artifact extraction:
+4. Stop sandbox and run bounded offline VHDX disk diff + Artifact extraction (the ZIP is encrypted with the password `infected`; a `warnings` entry means that host security software may have blocked some files):
    ```powershell
    sandvisor sandbox stop <id> --json
    sandvisor telemetry scan <id> --json

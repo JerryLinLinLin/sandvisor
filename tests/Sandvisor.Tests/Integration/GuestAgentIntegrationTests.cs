@@ -6458,7 +6458,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         string imagePath = Path.Combine(Environment.SystemDirectory, "sort.exe");
-        PeHeaderIdentity onDisk = PeStaticInspector.InspectFile(imagePath).HeaderIdentity;
+        PeHeaderIdentity onDisk = PeTestHelper.InspectFile(imagePath).HeaderIdentity;
         using Process genuine = StartWaitingSort(imagePath);
         using Process replaced = StartWaitingSort(imagePath);
         try
@@ -6655,8 +6655,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         string movedPath = Path.Combine(_tempRoot, "tool.moved.exe");
         string decoyPath = Path.Combine(Environment.SystemDirectory, "where.exe");
         File.Copy(Path.Combine(Environment.SystemDirectory, "sort.exe"), imagePath);
-        PeHeaderIdentity running = PeStaticInspector.InspectFile(imagePath).HeaderIdentity;
-        PeHeaderIdentity decoy = PeStaticInspector.InspectFile(decoyPath).HeaderIdentity;
+        PeHeaderIdentity running = PeTestHelper.InspectFile(imagePath).HeaderIdentity;
+        PeHeaderIdentity decoy = PeTestHelper.InspectFile(decoyPath).HeaderIdentity;
         Assert.NotEqual(running, decoy);
 
         using Process process = StartWaitingSort(imagePath);

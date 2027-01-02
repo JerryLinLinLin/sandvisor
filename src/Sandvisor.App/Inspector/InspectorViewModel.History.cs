@@ -702,6 +702,7 @@ public sealed partial class InspectorViewModel
             int succeeded = 0;
             string? lastPath = null;
             string? lastError = null;
+            string? lastWarning = null;
 
             for (int i = 0; i < targets.Count; i++)
             {
@@ -723,6 +724,7 @@ public sealed partial class InspectorViewModel
                     lastPath = string.IsNullOrWhiteSpace(response.ExtractedArtifactPath)
                         ? targetPath
                         : response.ExtractedArtifactPath;
+                    lastWarning = response.WarningMessage ?? lastWarning;
                 }
                 else
                 {
@@ -736,17 +738,17 @@ public sealed partial class InspectorViewModel
             }
             else if (succeeded == 1 && !string.IsNullOrWhiteSpace(lastPath))
             {
-                _showToast(
+                ShowResultToast(
                     Loc.Instance.InspectorExportArtifactsTitle,
-                    Loc.FormatApp("Inspector.ExportSavedFormat", lastPath),
-                    false);
+                    Loc.FormatApp("Inspector.ArtifactsSavedFormat", lastPath, ArtifactArchiveFormat.Password),
+                    lastWarning);
             }
             else
             {
-                _showToast(
+                ShowResultToast(
                     Loc.Instance.InspectorExportArtifactsTitle,
-                    Loc.FormatApp("Inspector.BatchExtractSavedFormat", succeeded, desktopDir),
-                    false);
+                    Loc.FormatApp("Inspector.BatchExtractSavedFormat", succeeded, desktopDir, ArtifactArchiveFormat.Password),
+                    lastWarning);
             }
         }
         finally

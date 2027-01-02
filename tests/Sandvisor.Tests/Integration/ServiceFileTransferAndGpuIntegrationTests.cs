@@ -612,7 +612,7 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
         Assert.Equal(Path.GetFullPath(artifactZipPath), extractResp.ExtractedArtifactPath, StringComparer.OrdinalIgnoreCase);
         Assert.True(File.Exists(artifactZipPath));
 
-        using (ZipArchive zip = ZipFile.OpenRead(artifactZipPath))
+        using (ZipArchive zip = EncryptedZipTestReader.OpenDecrypted(artifactZipPath, ArtifactArchiveFormat.Password))
         {
             string manifestText = await ReadZipEntryTextAsync(zip, "manifest.txt", ct);
             Assert.Contains(@"C:\Users\admin\Desktop\dropped.exe", manifestText, StringComparison.OrdinalIgnoreCase);
@@ -1068,7 +1068,7 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
             Assert.True(mixedExtractResp.Success, mixedExtractResp.ErrorMessage);
             Assert.True(File.Exists(mixedZipPath));
 
-            using ZipArchive mixedZip = ZipFile.OpenRead(mixedZipPath);
+            using ZipArchive mixedZip = EncryptedZipTestReader.OpenDecrypted(mixedZipPath, ArtifactArchiveFormat.Password);
             ZipArchiveEntry onlyArtifact = Assert.Single(
                 mixedZip.Entries,
                 e => e.FullName.StartsWith("files/", StringComparison.Ordinal));
@@ -1082,6 +1082,132 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
         {
             TryDeleteJunction(fileJunctionPath);
             TryDeleteJunction(userJunctionPath);
+        }
+    }
+
+    [Fact]
+    public async Task ArtifactArchiveStreamsGuestFilesAndKeepsGoingWhenOneCannotBeRead()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        // Larger than the transfer buffer, so the transfer has to wait for the ZIP writer.
+        byte[] largeFile = RandomNumberGenerator.GetBytes(3 * 1024 * 1024);
+        byte[] partialFile = RandomNumberGenerator.GetBytes(200_000);
+        ArtifactExportArchive archive = CreateArchive();
+        archive.Add(@"C:\Users\admin\Desktop\样本1.exe", sizeHint: 0, DateTimeOffset.UtcNow, _ => OpenTransfer(largeFile));
+        archive.Add(@"C:\gone.bin", sizeHint: 0, DateTimeOffset.UtcNow, _ => OpenTransfer([], new IOException("File not found in guest")));
+        archive.Add(@"C:\cut-off.bin", sizeHint: 0, DateTimeOffset.UtcNow, _ => OpenTransfer(partialFile, new IOException("Connection closed")));
+        archive.Add(@"C:\empty.txt", sizeHint: 0, DateTimeOffset.UtcNow, _ => OpenTransfer([]));
+
+        string zipPath = Path.Combine(TempRoot, "streamed-artifacts.zip");
+        await using (var output = new FileStream(zipPath, FileMode.CreateNew, FileAccess.ReadWrite))
+        {
+            await Task.Run(() => archive.Write(output, onWriting: _ => { }, ct), ct);
+        }
+
+        Assert.Equal(2, archive.CompleteFileCount);
+        Assert.Equal(2, archive.SkippedCount);
+        using (ZipArchive zip = EncryptedZipTestReader.OpenDecrypted(zipPath, ArtifactArchiveFormat.Password))
+        {
+            Assert.Equal(
+                ["files/001_样本1.exe.artifact", "files/003_cut-off.bin.artifact", "files/004_empty.txt.artifact", "manifest.txt"],
+                zip.Entries.Select(e => e.FullName));
+            Assert.Equal(largeFile, ReadEntry(zip.Entries[0]));
+            Assert.Equal(partialFile, ReadEntry(zip.Entries[1]));
+
+            string manifest = await ReadZipEntryTextAsync(zip, "manifest.txt", ct);
+            Assert.Contains("ExtractedCount: 2", manifest, StringComparison.Ordinal);
+            Assert.Contains(Convert.ToHexStringLower(SHA256.HashData(largeFile)), manifest, StringComparison.Ordinal);
+            Assert.Contains("Status: INCOMPLETE (Connection closed)", manifest, StringComparison.Ordinal);
+            Assert.Contains(@"C:\gone.bin (File not found in guest)", manifest, StringComparison.Ordinal);
+        }
+
+        // Files over the size limit, sent by a real guest agent, take nothing from the space for the other files.
+        string bigPath = Path.Combine(TempRoot, "too-big.bin");
+        string smallPath = Path.Combine(TempRoot, "small.bin");
+        await File.WriteAllBytesAsync(bigPath, new byte[6_000_000], ct);
+        await File.WriteAllBytesAsync(smallPath, partialFile, ct);
+        await using var guestServer = new GuestControlServer(
+            new TcpListener(IPAddress.Loopback, 0),
+            ensureUserProfileForPathOverride: null,
+            resolveGuestUserProfilePathOverride: () => null);
+        guestServer.Start();
+        int guestPort = Assert.NotNull(guestServer.LocalListenPort);
+        var guestClient = new GuestControlClient(
+            logger: null,
+            customStreamConnector: async (_, token) =>
+            {
+                var tcp = new TcpClient();
+                await tcp.ConnectAsync(IPAddress.Loopback, guestPort, token);
+                return tcp.GetStream();
+            });
+        var limited = new ArtifactExportArchive(
+            "sbx-archive",
+            "Archive Box",
+            maxFileBytes: 5_000_000,
+            maxTotalBytes: 10_000_000,
+            onReadFailed: (_, _) => { });
+        foreach (string path in new[] { bigPath, bigPath, bigPath, smallPath })
+        {
+            limited.Add(path, sizeHint: 0, DateTimeOffset.UtcNow, limit => GuestFileReadStream.Open(
+                (destination, transferToken) => guestClient.ReadFileToStreamAsync(
+                    Guid.NewGuid(),
+                    path,
+                    destination,
+                    maxBytes: limit,
+                    cancellationToken: transferToken),
+                ct));
+        }
+
+        string limitedZipPath = Path.Combine(TempRoot, "limited-artifacts.zip");
+        await using (var output = new FileStream(limitedZipPath, FileMode.CreateNew, FileAccess.ReadWrite))
+        {
+            await Task.Run(() => limited.Write(output, onWriting: _ => { }, ct), ct);
+        }
+
+        Assert.Equal(1, limited.CompleteFileCount);
+        Assert.Equal(3, limited.SkippedCount);
+        using (ZipArchive zip = EncryptedZipTestReader.OpenDecrypted(limitedZipPath, ArtifactArchiveFormat.Password))
+        {
+            Assert.Equal(["files/004_small.bin.artifact", "manifest.txt"], zip.Entries.Select(e => e.FullName));
+            Assert.Equal(partialFile, ReadEntry(zip.Entries[0]));
+        }
+
+        // A full host disk stops the export, and the transfer that is still running ends with it.
+        ArtifactExportArchive stopped = CreateArchive();
+        stopped.Add(@"C:\large.bin", sizeHint: 0, DateTimeOffset.UtcNow, _ => OpenTransfer(largeFile));
+        IOException diskFull = await Assert.ThrowsAsync<IOException>(() => Task.Run(
+            () => stopped.Write(new MemoryStream(), onWriting: _ => throw new IOException("Disk full"), ct),
+            ct).WaitAsync(TimeSpan.FromSeconds(30), ct));
+        Assert.Equal("Disk full", diskFull.Message);
+
+        static ArtifactExportArchive CreateArchive() => new(
+            "sbx-archive",
+            "Archive Box",
+            maxFileBytes: 16 * 1024 * 1024,
+            maxTotalBytes: 64 * 1024 * 1024,
+            onReadFailed: (_, _) => { });
+
+        GuestFileReadStream OpenTransfer(byte[] content, IOException? failure = null) => GuestFileReadStream.Open(
+            async (destination, transferToken) =>
+            {
+                foreach (byte[] chunk in content.Chunk(64 * 1024))
+                {
+                    await destination.WriteAsync(chunk, transferToken);
+                }
+
+                if (failure is not null)
+                {
+                    throw failure;
+                }
+            },
+            ct);
+
+        static byte[] ReadEntry(ZipArchiveEntry entry)
+        {
+            using Stream stream = entry.Open();
+            using var content = new MemoryStream();
+            stream.CopyTo(content);
+            return content.ToArray();
         }
     }
 

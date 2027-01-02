@@ -40,6 +40,14 @@ internal struct IO_STATUS_BLOCK
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal unsafe struct UNICODE_STRING
+{
+    public ushort Length;
+    public ushort MaximumLength;
+    public char* Buffer;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct FILE_PIPE_LOCAL_INFORMATION
 {
     public uint NamedPipeType;
@@ -256,6 +264,19 @@ internal static partial class Kernel32
         out uint lpBytesReturned,
         nint lpOverlapped);
 
+    [LibraryImport(Kernel32Dll, EntryPoint = "DeviceIoControl", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static unsafe partial bool DeviceIoControl(
+        SafeFileHandle hDevice,
+        uint dwIoControlCode,
+        void* lpInBuffer,
+        uint nInBufferSize,
+        void* lpOutBuffer,
+        uint nOutBufferSize,
+        out uint lpBytesReturned,
+        nint lpOverlapped);
+
     [LibraryImport(Kernel32Dll, EntryPoint = "FlushFileBuffers", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -278,4 +299,23 @@ internal static partial class Kernel32
         void* fileInformation,
         uint length,
         uint fileInformationClass);
+
+    [LibraryImport(NtdllDll, EntryPoint = "NtQueryDirectoryFile")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static unsafe partial int NtQueryDirectoryFile(
+        SafeFileHandle fileHandle,
+        nint eventHandle,
+        nint apcRoutine,
+        nint apcContext,
+        out IO_STATUS_BLOCK ioStatusBlock,
+        void* fileInformation,
+        uint length,
+        uint fileInformationClass,
+        byte returnSingleEntry,
+        UNICODE_STRING* fileName,
+        byte restartScan);
+
+    [LibraryImport(NtdllDll, EntryPoint = "RtlNtStatusToDosError")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial uint RtlNtStatusToDosError(int status);
 }

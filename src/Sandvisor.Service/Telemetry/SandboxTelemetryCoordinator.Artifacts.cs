@@ -22,20 +22,20 @@ namespace Sandvisor.Service.Orchestration;
 
 internal sealed partial class SandboxTelemetryCoordinator
 {
-    private sealed class ReadOnlyVhdxVolumeAdapter(ReadOnlyVhdxVolumeMount mount) : IOfflineVolumeMount
+    private sealed class ReadOnlyVhdxVolumeAdapter(
+        ReadOnlyVhdxVolumeMount mount,
+        NtfsVolumeReader reader) : IOfflineVolumeMount
     {
         public string VolumeRootPath => mount.VolumeRootPath;
 
-        public void Dispose() => mount.Dispose();
-    }
+        public Stream OpenRead(string fullPath) => reader.OpenRead(fullPath);
 
-    private sealed record StagedArtifact(
-        string OriginalGuestPath,
-        string StagedHostPath,
-        string LeafFileName,
-        long SizeBytes,
-        string Sha256,
-        DateTimeOffset TimestampUtc);
+        public void Dispose()
+        {
+            reader.Dispose();
+            mount.Dispose();
+        }
+    }
 
     public async Task<IpcResponse> HandleRunOfflineDiskScanAsync(
         string requestId,
@@ -215,6 +215,7 @@ internal sealed partial class SandboxTelemetryCoordinator
             }
 
             LogOfflineDiskScanCompleted(_logger, profile.Id, profile.ActiveVhdxPath, diff.Files.Count);
+            string? unreadFilesWarning = ReportUnreadFiles(profile.Id, diff);
 
             bool isMonitoringEnabled = profile.EnableBehaviorMonitoring ?? stateDoc.Settings.EnableBehaviorMonitoring;
             long memBytes = ComputeSandboxMemoryCapturesBytes(profile.Id);
@@ -294,14 +295,15 @@ internal sealed partial class SandboxTelemetryCoordinator
                 titleArgs: [profile.Name],
                 diagnosticTrace: string.Create(
                     CultureInfo.InvariantCulture,
-                    $"sandboxId={profile.Id}\nvhdx={profile.ActiveVhdxPath}\nfileArtifacts={diff.Files.Count}"),
+                    $"sandboxId={profile.Id}\nvhdx={profile.ActiveVhdxPath}\nfileArtifacts={diff.Files.Count}\nunreadFiles={diff.UnreadableFileCount}"),
                 ownerSid: profile.OwnerSid);
 
             return new IpcResponse(
                 RequestId: requestId,
                 Success: true,
                 Telemetry: snapshot,
-                TelemetrySummary: summary);
+                TelemetrySummary: summary,
+                WarningMessage: unreadFilesWarning);
         }
     }
 
@@ -310,7 +312,8 @@ internal sealed partial class SandboxTelemetryCoordinator
     /// and BEFORE stop/archive final report generation, so both Ephemeral and Persistent sandboxes receive
     /// full offline disk artifacts and static profiles in their final report when ending analysis.
     /// </summary>
-    public async Task RunOfflineDiskScanForTeardownSessionAsync(
+    /// <returns>A warning for the user when some files could not be read; otherwise null.</returns>
+    public async Task<string?> RunOfflineDiskScanForTeardownSessionAsync(
         ActiveSandboxSession session,
         CancellationToken cancellationToken)
     {
@@ -320,7 +323,7 @@ internal sealed partial class SandboxTelemetryCoordinator
             || !ResourceIdValidator.IsPathWithinDirectory(session.VhdxPath, _configStore.DataRootPath)
             || !File.Exists(session.VhdxPath))
         {
-            return;
+            return null;
         }
 
         string? templateVhdxPath = session.Template?.VhdxPath;
@@ -399,6 +402,7 @@ internal sealed partial class SandboxTelemetryCoordinator
         }
 
         LogOfflineDiskScanCompleted(_logger, session.SandboxId, session.VhdxPath, diff.Files.Count);
+        string? unreadFilesWarning = ReportUnreadFiles(session.SandboxId, diff);
 
         _activityLog?.Record(
             ActivityCategory.Sandbox,
@@ -412,8 +416,21 @@ internal sealed partial class SandboxTelemetryCoordinator
             titleArgs: [session.Name],
             diagnosticTrace: string.Create(
                 CultureInfo.InvariantCulture,
-                $"sandboxId={session.SandboxId}\nvhdx={session.VhdxPath}\nfileArtifacts={diff.Files.Count}\ntrigger=EndSandboxAnalysis"),
+                $"sandboxId={session.SandboxId}\nvhdx={session.VhdxPath}\nfileArtifacts={diff.Files.Count}\nunreadFiles={diff.UnreadableFileCount}\ntrigger=EndSandboxAnalysis"),
             ownerSid: session.OwnerSid);
+
+        return unreadFilesWarning;
+    }
+
+    private string? ReportUnreadFiles(string sandboxId, OfflineDiffResult diff)
+    {
+        if (diff.UnreadableFileCount == 0)
+        {
+            return null;
+        }
+
+        LogOfflineDiskFilesUnread(_logger, sandboxId, diff.UnreadableFileCount, diff.FirstReadError);
+        return SandvisorLocalizer.Format("ServiceWarn.OfflineScanFilesUnread", diff.UnreadableFileCount);
     }
 
     public async Task<IpcResponse> HandleExtractArtifactsAsync(
@@ -538,292 +555,73 @@ internal sealed partial class SandboxTelemetryCoordinator
                     ErrorCode: IpcErrorCodes.AccessDenied);
             }
 
-            string stagingDir = DirectoryAclHelper.CreateSecureAdminTempDirectory("sandvisor-artifacts");
-
-            List<StagedArtifact> stagedArtifacts = [];
-            List<string> skippedEntries = [];
-            int omittedSkippedCount = 0;
-
-            void RecordSkippedEntry(string entry)
+            if (!EncryptedZipWriter.IsAvailable)
             {
-                if (skippedEntries.Count < MaxManifestSkippedEntries)
-                {
-                    skippedEntries.Add(entry);
-                }
-                else
-                {
-                    omittedSkippedCount++;
-                }
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.ExportComponentMissing", EncryptedZipWriter.LibraryFileName),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
+
+            // Holds the finished, encrypted ZIP only. The artifacts may be live malware, so their plain content
+            // never touches the host disk.
+            string stagingDir = DirectoryAclHelper.CreateSecureAdminTempDirectory("sandvisor-artifacts");
+            var archive = new ArtifactExportArchive(
+                trimmedId,
+                sandboxName,
+                MaxArtifactFileBytes,
+                MaxArtifactBatchBytes,
+                onReadFailed: (path, ex) => LogArtifactExtractionSkipped(_logger, trimmedId, path, ex));
+            IOfflineVolumeMount? mountedVolume = null;
 
             try
             {
-                long remainingBatchBytes = MaxArtifactBatchBytes;
-                string dataRootPath = Path.GetFullPath(_configStore.DataRootPath);
-                string telemetryDirPath = Path.Combine(dataRootPath, "telemetry");
-                string allMemoryCapturesRoot = Path.Combine(telemetryDirPath, MemoryCapturesDirectoryName);
-                string captureDir = GetSandboxMemoryCapturesDirectoryPath(trimmedId);
-
-                List<(int Index, string GuestPath)> guestOnlyPaths = [];
-
-                // Classify and handle host-staged memcaptures/ directly on the host (for BOTH running
-                // and stopped sandboxes) and NEVER forward any _dataRootPath / memcaptures path to
-                // the guest control client or offline VHDX volume mapper.
-                for (int i = 0; i < requestedGuestPaths.Count; i++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    string candidatePath = requestedGuestPaths[i];
-
-                    if (ResourceIdValidator.IsPathWithinDirectory(candidatePath, captureDir))
-                    {
-                        if (stagedArtifacts.Count >= MaxArtifactExtractCount)
-                        {
-                            RecordSkippedEntry($"{candidatePath} (Exceeded artifact item limit)");
-                            continue;
-                        }
-
-                        if (remainingBatchBytes <= 0)
-                        {
-                            RecordSkippedEntry($"{candidatePath} (Exceeded artifact batch size limit)");
-                            continue;
-                        }
-
-                        try
-                        {
-                            if (!TryValidateHostMemoryCaptureFile(
-                                telemetryDirPath,
-                                allMemoryCapturesRoot,
-                                captureDir,
-                                candidatePath,
-                                out string? verifiedHostPath,
-                                out string? rejectionReason))
-                            {
-                                RecordSkippedEntry($"{candidatePath} ({rejectionReason})");
-                                continue;
-                            }
-
-                            string stagedFile = Path.Combine(stagingDir, $"item-{i:D4}.bin");
-                            DateTime lastWriteUtc = File.GetLastWriteTimeUtc(verifiedHostPath!);
-                            long perFileLimit = Math.Min(MaxArtifactFileBytes, remainingBatchBytes);
-                            await CopyFileAsync(verifiedHostPath!, stagedFile, perFileLimit, cancellationToken)
-                                .ConfigureAwait(false);
-
-                            StagedArtifact artifact = await BuildStagedArtifactMetadataAsync(
-                                candidatePath,
-                                stagedFile,
-                                new DateTimeOffset(DateTime.SpecifyKind(lastWriteUtc, DateTimeKind.Utc)),
-                                cancellationToken).ConfigureAwait(false);
-                            long chargedBytes = Math.Max(MinArtifactBudgetChargeBytes, artifact.SizeBytes);
-                            remainingBatchBytes = Math.Max(0L, remainingBatchBytes - chargedBytes);
-                            stagedArtifacts.Add(artifact);
-                        }
-                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                        {
-                            throw;
-                        }
-                        catch (Exception ex) when (ex is IOException
-                            or UnauthorizedAccessException
-                            or ArgumentException
-                            or NotSupportedException
-                            or PathTooLongException)
-                        {
-                            LogArtifactExtractionSkipped(_logger, trimmedId, candidatePath, ex);
-                            RecordSkippedEntry($"{candidatePath} ({ex.Message})");
-                        }
-
-                        continue;
-                    }
-
-                    if (ResourceIdValidator.IsPathWithinDirectory(candidatePath, dataRootPath)
-                        || ResourceIdValidator.IsPathWithinDirectory(candidatePath, allMemoryCapturesRoot))
-                    {
-                        RecordSkippedEntry($"{candidatePath} (Blocked host data path)");
-                        continue;
-                    }
-
-                    guestOnlyPaths.Add((i, candidatePath));
-                }
-
+                List<string> guestOnlyPaths = AddHostMemoryCaptures(archive, trimmedId, requestedGuestPaths);
                 if (guestOnlyPaths.Count > 0)
                 {
                     if (isRunning)
                     {
-                        for (int idx = 0; idx < guestOnlyPaths.Count; idx++)
+                        AddRunningGuestFiles(archive, runningSession!.RuntimeVmId, guestOnlyPaths, cancellationToken);
+                    }
+                    else if (string.IsNullOrWhiteSpace(profile?.ActiveVhdxPath)
+                        || !ResourceIdValidator.IsPathWithinDirectory(profile.ActiveVhdxPath, _configStore.DataRootPath)
+                        || !File.Exists(profile.ActiveVhdxPath))
+                    {
+                        foreach (string guestPath in guestOnlyPaths)
                         {
-                            cancellationToken.ThrowIfCancellationRequested();
-                            (int i, string guestPath) = guestOnlyPaths[idx];
-                            if (stagedArtifacts.Count >= MaxArtifactExtractCount)
-                            {
-                                RecordSkippedEntry($"{guestPath} (Exceeded artifact item limit)");
-                                continue;
-                            }
-
-                            if (remainingBatchBytes <= 0)
-                            {
-                                RecordSkippedEntry($"{guestPath} (Exceeded artifact batch size limit)");
-                                continue;
-                            }
-
-                            string stagedFile = Path.Combine(stagingDir, $"item-{i:D4}.bin");
-
-                            try
-                            {
-                                long perFileLimit = Math.Min(MaxArtifactFileBytes, remainingBatchBytes);
-                                await _guestControlClient
-                                    .ReadFileAsync(
-                                        runningSession!.RuntimeVmId,
-                                        guestPath,
-                                        stagedFile,
-                                        maxBytes: perFileLimit,
-                                        cancellationToken: cancellationToken)
-                                    .ConfigureAwait(false);
-
-                                StagedArtifact artifact = await BuildStagedArtifactMetadataAsync(
-                                    guestPath,
-                                    stagedFile,
-                                    DateTimeOffset.UtcNow,
-                                    cancellationToken).ConfigureAwait(false);
-                                long chargedBytes = Math.Max(MinArtifactBudgetChargeBytes, artifact.SizeBytes);
-                                remainingBatchBytes = Math.Max(0L, remainingBatchBytes - chargedBytes);
-                                stagedArtifacts.Add(artifact);
-                            }
-                            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                            {
-                                throw;
-                            }
-                            catch (Exception ex) when (ex is IOException
-                                or InvalidDataException
-                                or TimeoutException
-                                or InvalidOperationException
-                                or UnauthorizedAccessException
-                                or ArgumentException
-                                or NotSupportedException
-                                or PathTooLongException)
-                            {
-                                LogArtifactExtractionSkipped(_logger, trimmedId, guestPath, ex);
-                                RecordSkippedEntry($"{guestPath} ({ex.Message})");
-                            }
+                            archive.Skip(guestPath, "Offline disk unavailable");
                         }
                     }
                     else
                     {
-                        string activeVhdxPath = profile?.ActiveVhdxPath ?? string.Empty;
-                        if (string.IsNullOrWhiteSpace(activeVhdxPath)
-                            || !ResourceIdValidator.IsPathWithinDirectory(activeVhdxPath, _configStore.DataRootPath)
-                            || !File.Exists(activeVhdxPath))
-                        {
-                            if (stagedArtifacts.Count == 0)
-                            {
-                                return new IpcResponse(
-                                    requestId,
-                                    Success: false,
-                                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.NoExtractableArtifacts"),
-                                    ErrorCode: IpcErrorCodes.PreconditionFailed);
-                            }
-
-                            for (int idx = 0; idx < guestOnlyPaths.Count; idx++)
-                            {
-                                RecordSkippedEntry($"{guestOnlyPaths[idx].GuestPath} (Offline disk unavailable)");
-                            }
-                        }
-                        else
-                        {
-                            using IOfflineVolumeMount mountedVolume = await _openOfflineVolumeAsync(activeVhdxPath, cancellationToken)
-                                .ConfigureAwait(false);
-
-                            string normalizedVolumeRoot = Path.GetFullPath(mountedVolume.VolumeRootPath);
-                            string fullVolumeRoot = Path.EndsInDirectorySeparator(normalizedVolumeRoot)
-                                ? normalizedVolumeRoot
-                                : normalizedVolumeRoot + Path.DirectorySeparatorChar;
-
-                            for (int idx = 0; idx < guestOnlyPaths.Count; idx++)
-                            {
-                                cancellationToken.ThrowIfCancellationRequested();
-                                (int i, string guestPath) = guestOnlyPaths[idx];
-                                if (stagedArtifacts.Count >= MaxArtifactExtractCount)
-                                {
-                                    RecordSkippedEntry($"{guestPath} (Exceeded artifact item limit)");
-                                    continue;
-                                }
-
-                                try
-                                {
-                                    string? resolvedSourcePath = TryMapGuestPathIntoVolume(fullVolumeRoot, guestPath);
-                                    if (string.IsNullOrWhiteSpace(resolvedSourcePath))
-                                    {
-                                        RecordSkippedEntry($"{guestPath} (Not found on offline disk)");
-                                        continue;
-                                    }
-
-                                    string relativeTargetPath = resolvedSourcePath[fullVolumeRoot.Length..];
-                                    if (VhdxOfflineDiffer.ContainsReparsePointInRelativePath(fullVolumeRoot, relativeTargetPath))
-                                    {
-                                        RecordSkippedEntry($"{guestPath} (Blocked reparse point)");
-                                        continue;
-                                    }
-
-                                    if (!File.Exists(resolvedSourcePath))
-                                    {
-                                        RecordSkippedEntry($"{guestPath} (Not found on offline disk)");
-                                        continue;
-                                    }
-
-                                    if (remainingBatchBytes <= 0)
-                                    {
-                                        RecordSkippedEntry($"{guestPath} (Exceeded artifact batch size limit)");
-                                        continue;
-                                    }
-
-                                    string stagedFile = Path.Combine(stagingDir, $"item-{i:D4}.bin");
-                                    DateTime lastWriteUtc = File.GetLastWriteTimeUtc(resolvedSourcePath);
-                                    long perFileLimit = Math.Min(MaxArtifactFileBytes, remainingBatchBytes);
-                                    await CopyFileAsync(resolvedSourcePath, stagedFile, perFileLimit, cancellationToken)
-                                        .ConfigureAwait(false);
-
-                                    StagedArtifact artifact = await BuildStagedArtifactMetadataAsync(
-                                        guestPath,
-                                        stagedFile,
-                                        new DateTimeOffset(DateTime.SpecifyKind(lastWriteUtc, DateTimeKind.Utc)),
-                                        cancellationToken).ConfigureAwait(false);
-                                    long chargedBytes = Math.Max(MinArtifactBudgetChargeBytes, artifact.SizeBytes);
-                                    remainingBatchBytes = Math.Max(0L, remainingBatchBytes - chargedBytes);
-                                    stagedArtifacts.Add(artifact);
-                                }
-                                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                                {
-                                    throw;
-                                }
-                                catch (Exception ex) when (ex is IOException
-                                    or UnauthorizedAccessException
-                                    or ArgumentException
-                                    or NotSupportedException
-                                    or PathTooLongException)
-                                {
-                                    LogArtifactExtractionSkipped(_logger, trimmedId, guestPath, ex);
-                                    RecordSkippedEntry($"{guestPath} ({ex.Message})");
-                                }
-                            }
-                        }
+                        mountedVolume = await _openOfflineVolumeAsync(profile.ActiveVhdxPath, cancellationToken)
+                            .ConfigureAwait(false);
+                        AddOfflineGuestFiles(archive, mountedVolume, guestOnlyPaths);
                     }
                 }
 
-                if (stagedArtifacts.Count == 0)
+                string stagedZipPath = Path.Combine(stagingDir, "artifacts.zip");
+                if (archive.CandidateCount > 0)
+                {
+                    // 7-Zip pulls the data through blocking callbacks, so it gets a thread of its own.
+                    await Task.Factory.StartNew(
+                        () => WriteArtifactArchive(archive, stagedZipPath, cancellationToken),
+                        CancellationToken.None,
+                        TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
+                        TaskScheduler.Default).ConfigureAwait(false);
+                }
+
+                if (archive.CompleteFileCount == 0)
                 {
                     return new IpcResponse(
                         requestId,
                         Success: false,
-                        ErrorMessage: SandvisorLocalizer.Get("ServiceErr.NoExtractableArtifacts"));
+                        ErrorMessage: SandvisorLocalizer.Get(archive.MayBeBlockedByHostSecurity
+                            ? "ServiceErr.ArtifactsBlockedByHostSecurity"
+                            : "ServiceErr.NoExtractableArtifacts"),
+                        ErrorCode: IpcErrorCodes.PreconditionFailed);
                 }
-
-                string stagedZipPath = Path.Combine(stagingDir, "artifacts.zip");
-                await PackageArtifactsZipAsync(
-                    stagedZipPath,
-                    trimmedId,
-                    sandboxName,
-                    stagedArtifacts,
-                    skippedEntries,
-                    omittedSkippedCount,
-                    cancellationToken).ConfigureAwait(false);
 
                 try
                 {
@@ -893,6 +691,7 @@ internal sealed partial class SandboxTelemetryCoordinator
             }
             finally
             {
+                mountedVolume?.Dispose();
                 HostEnvironmentService.TryDeleteDirectoryBestEffort(stagingDir);
             }
 
@@ -906,14 +705,17 @@ internal sealed partial class SandboxTelemetryCoordinator
                 titleArgs: [sandboxName],
                 diagnosticTrace: string.Create(
                     CultureInfo.InvariantCulture,
-                    $"sandboxId={trimmedId}\nzipPath={outputZipPath}\nartifactCount={stagedArtifacts.Count}\nskippedCount={skippedEntries.Count}"),
+                    $"sandboxId={trimmedId}\nzipPath={outputZipPath}\nartifactCount={archive.CompleteFileCount}\nskippedCount={archive.SkippedCount}"),
                 ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid);
 
-            LogArtifactsExtracted(_logger, trimmedId, stagedArtifacts.Count, skippedEntries.Count, outputZipPath);
+            LogArtifactsExtracted(_logger, trimmedId, archive.CompleteFileCount, archive.SkippedCount, outputZipPath);
             return new IpcResponse(
                 RequestId: requestId,
                 Success: true,
-                ExtractedArtifactPath: outputZipPath);
+                ExtractedArtifactPath: outputZipPath,
+                WarningMessage: archive.MayBeBlockedByHostSecurity
+                    ? SandvisorLocalizer.Get("ServiceWarn.ArtifactsPartlyBlocked")
+                    : null);
         }
     }
 
@@ -1188,239 +990,208 @@ internal sealed partial class SandboxTelemetryCoordinator
             : null;
     }
 
-    private static async Task CopyFileAsync(
-        string sourcePath,
-        string destinationPath,
-        long maxBytes,
-        CancellationToken cancellationToken)
-    {
-        GuestControlClient.EnsureHostFreeSpaceReserve(destinationPath, MinHostFreeDiskReserveBytes);
-
-        var sourceInfo = new FileInfo(sourcePath);
-        if (sourceInfo.Length > maxBytes)
-        {
-            throw new IOException(
-                $"File '{sourcePath}' ({sourceInfo.Length} bytes) exceeds the maximum allowed extraction limit ({maxBytes} bytes).");
-        }
-
-        await using var sourceStream = new FileStream(
-            sourcePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            bufferSize: CopyBufferSizeBytes,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-
-        await using var destStream = new FileStream(
-            destinationPath,
-            FileMode.CreateNew,
-            FileAccess.Write,
-            FileShare.None,
-            bufferSize: CopyBufferSizeBytes,
-            FileOptions.Asynchronous);
-
-        byte[] buffer = new byte[CopyBufferSizeBytes];
-        long totalCopied = 0;
-        long copiedSinceSpaceCheck = 0;
-        while (true)
-        {
-            int bytesRead = await sourceStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-            if (bytesRead <= 0)
-            {
-                break;
-            }
-
-            totalCopied += bytesRead;
-            if (totalCopied > maxBytes)
-            {
-                throw new IOException(
-                    $"File '{sourcePath}' exceeded the maximum allowed extraction limit ({maxBytes} bytes) during copy.");
-            }
-
-            copiedSinceSpaceCheck += bytesRead;
-            if (copiedSinceSpaceCheck >= FreeSpaceCheckIntervalBytes)
-            {
-                GuestControlClient.EnsureHostFreeSpaceReserve(destinationPath, MinHostFreeDiskReserveBytes);
-                copiedSinceSpaceCheck = 0;
-            }
-
-            await destStream.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken).ConfigureAwait(false);
-        }
-
-        await destStream.FlushAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private static async Task<StagedArtifact> BuildStagedArtifactMetadataAsync(
-        string originalGuestPath,
-        string stagedHostPath,
-        DateTimeOffset timestampUtc,
-        CancellationToken cancellationToken)
-    {
-        var fileInfo = new FileInfo(stagedHostPath);
-        await using var stream = new FileStream(
-            stagedHostPath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read,
-            bufferSize: CopyBufferSizeBytes,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-
-        byte[] hash = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
-        string sha256 = Convert.ToHexStringLower(hash);
-        string leafName = Path.GetFileName(originalGuestPath.Replace('/', '\\'));
-        if (string.IsNullOrWhiteSpace(leafName))
-        {
-            leafName = "artifact.bin";
-        }
-
-        return new StagedArtifact(
-            OriginalGuestPath: originalGuestPath,
-            StagedHostPath: stagedHostPath,
-            LeafFileName: leafName,
-            SizeBytes: fileInfo.Length,
-            Sha256: sha256,
-            TimestampUtc: timestampUtc);
-    }
-
-    private static async Task PackageArtifactsZipAsync(
-        string outputZipPath,
+    /// <summary>
+    /// Adds the requested memory captures from the host and returns the paths that belong to the guest. Paths in
+    /// the service's own data folder never reach the guest client or the offline volume.
+    /// </summary>
+    private List<string> AddHostMemoryCaptures(
+        ArtifactExportArchive archive,
         string sandboxId,
-        string sandboxName,
-        List<StagedArtifact> artifacts,
-        List<string> skippedEntries,
-        int omittedSkippedCount,
-        CancellationToken cancellationToken)
+        List<string> requestedPaths)
     {
-        string? parentDir = Path.GetDirectoryName(outputZipPath);
-        if (!string.IsNullOrWhiteSpace(parentDir))
+        string dataRootPath = Path.GetFullPath(_configStore.DataRootPath);
+        string telemetryDirPath = Path.Combine(dataRootPath, "telemetry");
+        string allMemoryCapturesRoot = Path.Combine(telemetryDirPath, MemoryCapturesDirectoryName);
+        string captureDir = GetSandboxMemoryCapturesDirectoryPath(sandboxId);
+        ConvertLegacyMemoryCapturesLocked(sandboxId);
+
+        List<string> guestPaths = [];
+        foreach (string path in requestedPaths)
         {
-            Directory.CreateDirectory(parentDir);
-        }
-
-        string tempZipPath = outputZipPath + string.Create(CultureInfo.InvariantCulture, $".{Guid.NewGuid():N}.tmp");
-        GuestControlClient.EnsureHostFreeSpaceReserve(tempZipPath, MinHostFreeDiskReserveBytes);
-
-        try
-        {
-            var entryNames = new string[artifacts.Count];
-            long zippedBytesSinceSpaceCheck = 0;
-
-            await using (var zipStream = new FileStream(
-                tempZipPath,
-                FileMode.CreateNew,
-                FileAccess.Write,
-                FileShare.None,
-                bufferSize: CopyBufferSizeBytes))
-            using (var archive = new ZipArchive(
-                zipStream,
-                ZipArchiveMode.Create,
-                leaveOpen: false,
-                entryNameEncoding: Encoding.UTF8))
+            if (!ResourceIdValidator.IsPathWithinDirectory(path, captureDir))
             {
-                byte[] copyBuffer = new byte[CopyBufferSizeBytes];
-                for (int i = 0; i < artifacts.Count; i++)
+                if (ResourceIdValidator.IsPathWithinDirectory(path, dataRootPath)
+                    || ResourceIdValidator.IsPathWithinDirectory(path, allMemoryCapturesRoot))
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    StagedArtifact artifact = artifacts[i];
-                    int index = i + 1;
-                    string safeLeaf = SanitizeFileName(artifact.LeafFileName);
-                    string entryName = string.Create(CultureInfo.InvariantCulture, $"files/{index:D3}_{safeLeaf}.artifact");
-                    entryNames[i] = entryName;
-
-                    ZipArchiveEntry fileEntry = archive.CreateEntry(entryName, CompressionLevel.Optimal);
-                    await using (Stream entryStream = fileEntry.Open())
-                    await using (var sourceStream = new FileStream(
-                        artifact.StagedHostPath,
-                        FileMode.Open,
-                        FileAccess.Read,
-                        FileShare.Read,
-                        bufferSize: CopyBufferSizeBytes,
-                        FileOptions.Asynchronous | FileOptions.SequentialScan))
-                    {
-                        while (true)
-                        {
-                            int read = await sourceStream.ReadAsync(copyBuffer, cancellationToken).ConfigureAwait(false);
-                            if (read <= 0)
-                            {
-                                break;
-                            }
-
-                            zippedBytesSinceSpaceCheck += read;
-                            if (zippedBytesSinceSpaceCheck >= FreeSpaceCheckIntervalBytes)
-                            {
-                                GuestControlClient.EnsureHostFreeSpaceReserve(tempZipPath, MinHostFreeDiskReserveBytes);
-                                zippedBytesSinceSpaceCheck = 0;
-                            }
-
-                            await entryStream.WriteAsync(copyBuffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
-                        }
-                    }
+                    archive.Skip(path, "Blocked host data path");
+                }
+                else
+                {
+                    guestPaths.Add(path);
                 }
 
-                // Stream manifest.txt directly into the ZIP entry (never materializing a giant StringBuilder)
-                // and neutralize CR/LF/ANSI/bidi characters on guest-controlled strings to prevent line forging.
-                ZipArchiveEntry manifestEntry = archive.CreateEntry("manifest.txt", CompressionLevel.Optimal);
-                await using Stream manifestStream = manifestEntry.Open();
-                await using var manifestWriter = new StreamWriter(manifestStream, s_utf8NoBom, bufferSize: 16384, leaveOpen: false);
-
-                await manifestWriter.WriteLineAsync("Sandvisor Extracted Artifacts Manifest").ConfigureAwait(false);
-                await manifestWriter.WriteLineAsync("======================================").ConfigureAwait(false);
-                await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"SandboxId: {DiagnosticExceptionFormatter.SanitizeInlineText(sandboxId)}")).ConfigureAwait(false);
-                await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"SandboxName: {DiagnosticExceptionFormatter.SanitizeInlineText(sandboxName)}")).ConfigureAwait(false);
-                await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"ExportedAtUtc: {DateTimeOffset.UtcNow:O}")).ConfigureAwait(false);
-                await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"ExtractedCount: {artifacts.Count}")).ConfigureAwait(false);
-                await manifestWriter.WriteLineAsync("Note: Files are stored with a .artifact suffix to prevent accidental host execution.").ConfigureAwait(false);
-                await manifestWriter.WriteLineAsync().ConfigureAwait(false);
-
-                for (int i = 0; i < artifacts.Count; i++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    StagedArtifact artifact = artifacts[i];
-                    int index = i + 1;
-                    await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"[{index:D3}] {DiagnosticExceptionFormatter.SanitizeInlineText(entryNames[i])}")).ConfigureAwait(false);
-                    await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"  OriginalGuestPath: {DiagnosticExceptionFormatter.SanitizeInlineText(artifact.OriginalGuestPath)}")).ConfigureAwait(false);
-                    await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"  SizeBytes: {artifact.SizeBytes}")).ConfigureAwait(false);
-                    await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"  Sha256: {DiagnosticExceptionFormatter.SanitizeInlineText(artifact.Sha256)}")).ConfigureAwait(false);
-                    await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"  TimestampUtc: {artifact.TimestampUtc:O}")).ConfigureAwait(false);
-                    await manifestWriter.WriteLineAsync().ConfigureAwait(false);
-                }
-
-                if (skippedEntries.Count > 0 || omittedSkippedCount > 0)
-                {
-                    await manifestWriter.WriteLineAsync("Skipped Paths").ConfigureAwait(false);
-                    await manifestWriter.WriteLineAsync("-------------").ConfigureAwait(false);
-                    for (int i = 0; i < skippedEntries.Count; i++)
-                    {
-                        await manifestWriter.WriteLineAsync($"- {DiagnosticExceptionFormatter.SanitizeInlineText(skippedEntries[i])}").ConfigureAwait(false);
-                    }
-
-                    if (omittedSkippedCount > 0)
-                    {
-                        await manifestWriter.WriteLineAsync(
-                            string.Create(CultureInfo.InvariantCulture, $"... and {omittedSkippedCount} additional skipped path(s) omitted.")).ConfigureAwait(false);
-                    }
-                }
-
-                await manifestWriter.FlushAsync(cancellationToken).ConfigureAwait(false);
+                continue;
             }
 
-            File.Move(tempZipPath, outputZipPath, overwrite: true);
+            try
+            {
+                if (!TryValidateHostMemoryCaptureFile(
+                    telemetryDirPath,
+                    allMemoryCapturesRoot,
+                    captureDir,
+                    path,
+                    out string? verifiedHostPath,
+                    out string? rejectionReason,
+                    out bool isMissing))
+                {
+                    archive.Skip(path, rejectionReason!, mayBeBlockedByHostSecurity: isMissing);
+                    continue;
+                }
+
+                var file = new FileInfo(verifiedHostPath!);
+                AddArtifactWithinItemLimit(
+                    archive,
+                    path,
+                    Math.Max(0, file.Length - MemoryCaptureFile.HeaderBytes),
+                    file.LastWriteTimeUtc,
+                    limit => new MemoryStream(MemoryCaptureFile.Read(verifiedHostPath!, limit), writable: false));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                LogArtifactExtractionSkipped(_logger, sandboxId, path, ex);
+                archive.Skip(path, ex.Message);
+            }
         }
-        catch
+
+        return guestPaths;
+    }
+
+    private void AddRunningGuestFiles(
+        ArtifactExportArchive archive,
+        Guid runtimeVmId,
+        List<string> guestPaths,
+        CancellationToken cancellationToken)
+    {
+        foreach (string guestPath in guestPaths)
         {
-            HostEnvironmentService.TryDeleteFileBestEffort(tempZipPath);
-            throw;
+            AddArtifactWithinItemLimit(
+                archive,
+                guestPath,
+                sizeHint: 0,
+                DateTimeOffset.UtcNow,
+                limit => GuestFileReadStream.Open(
+                    (destination, transferToken) => _guestControlClient.ReadFileToStreamAsync(
+                        runtimeVmId,
+                        guestPath,
+                        destination,
+                        maxBytes: limit,
+                        cancellationToken: transferToken),
+                    cancellationToken));
         }
     }
 
-    private static async Task<IOfflineVolumeMount> AttachVhdxReadOnlyAsync(
+    private void AddOfflineGuestFiles(
+        ArtifactExportArchive archive,
+        IOfflineVolumeMount mountedVolume,
+        List<string> guestPaths)
+    {
+        string normalizedVolumeRoot = Path.GetFullPath(mountedVolume.VolumeRootPath);
+        string fullVolumeRoot = Path.EndsInDirectorySeparator(normalizedVolumeRoot)
+            ? normalizedVolumeRoot
+            : normalizedVolumeRoot + Path.DirectorySeparatorChar;
+
+        foreach (string guestPath in guestPaths)
+        {
+            try
+            {
+                string? sourcePath = TryMapGuestPathIntoVolume(fullVolumeRoot, guestPath);
+                if (string.IsNullOrWhiteSpace(sourcePath))
+                {
+                    archive.Skip(guestPath, "Not found on offline disk");
+                    continue;
+                }
+
+                if (VhdxOfflineDiffer.ContainsReparsePointInRelativePath(fullVolumeRoot, sourcePath[fullVolumeRoot.Length..]))
+                {
+                    archive.Skip(guestPath, "Blocked reparse point");
+                    continue;
+                }
+
+                var file = new FileInfo(sourcePath);
+                if (!file.Exists)
+                {
+                    archive.Skip(guestPath, "Not found on offline disk");
+                    continue;
+                }
+
+                AddArtifactWithinItemLimit(
+                    archive,
+                    guestPath,
+                    file.Length,
+                    file.LastWriteTimeUtc,
+                    limit => OpenOfflineGuestFile(mountedVolume, sourcePath, limit));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                archive.Skip(guestPath, ex.Message);
+            }
+        }
+    }
+
+    private static Stream OpenOfflineGuestFile(IOfflineVolumeMount volume, string path, long maxBytes)
+    {
+        Stream stream = volume.OpenRead(path);
+        if (stream.Length > maxBytes)
+        {
+            long length = stream.Length;
+            stream.Dispose();
+            throw new IOException($"The file ({length} bytes) exceeds the maximum allowed extraction limit ({maxBytes} bytes).");
+        }
+
+        return stream;
+    }
+
+    private static void AddArtifactWithinItemLimit(
+        ArtifactExportArchive archive,
+        string guestPath,
+        long sizeHint,
+        DateTimeOffset timestampUtc,
+        Func<long, Stream> open)
+    {
+        if (archive.CandidateCount >= MaxArtifactExtractCount)
+        {
+            archive.Skip(guestPath, "Exceeded artifact item limit");
+            return;
+        }
+
+        archive.Add(guestPath, sizeHint, timestampUtc, open);
+    }
+
+    private static void WriteArtifactArchive(
+        ArtifactExportArchive archive,
+        string zipPath,
+        CancellationToken cancellationToken)
+    {
+        GuestControlClient.EnsureHostFreeSpaceReserve(zipPath, MinHostFreeDiskReserveBytes);
+        using var output = new FileStream(
+            zipPath,
+            FileMode.CreateNew,
+            FileAccess.ReadWrite,
+            FileShare.None,
+            bufferSize: CopyBufferSizeBytes);
+        long writtenSinceSpaceCheck = 0;
+        archive.Write(
+            output,
+            onWriting: count =>
+            {
+                writtenSinceSpaceCheck += count;
+                if (writtenSinceSpaceCheck >= FreeSpaceCheckIntervalBytes)
+                {
+                    GuestControlClient.EnsureHostFreeSpaceReserve(zipPath, MinHostFreeDiskReserveBytes);
+                    writtenSinceSpaceCheck = 0;
+                }
+            },
+            cancellationToken);
+    }
+
+    internal static async Task<IOfflineVolumeMount> AttachVhdxReadOnlyAsync(
         string vhdxPath,
         CancellationToken cancellationToken)
     {
         ReadOnlyVhdxVolumeMount mount = await ReadOnlyVhdxVolumeMount
             .AttachAsync(vhdxPath, cancellationToken)
             .ConfigureAwait(false);
-        return new ReadOnlyVhdxVolumeAdapter(mount);
+        return new ReadOnlyVhdxVolumeAdapter(mount, new NtfsVolumeReader(mount.VolumeRootPath));
     }
 
     private static (string OutputPath, bool WriteAsCaller) ResolveArtifactZipOutputPath(
@@ -1486,7 +1257,7 @@ internal sealed partial class SandboxTelemetryCoordinator
         }
     }
 
-    private static string SanitizeFileName(string rawName)
+    internal static string SanitizeFileName(string rawName)
     {
         if (string.IsNullOrWhiteSpace(rawName))
         {
@@ -1542,6 +1313,16 @@ internal sealed partial class SandboxTelemetryCoordinator
         string sandboxId,
         string vhdxPath,
         int fileCount);
+
+    [LoggerMessage(
+        EventId = 2329,
+        Level = LogLevel.Warning,
+        Message = "The offline disk scan of sandbox {SandboxId} could not read {UnreadFileCount} file(s). First error: {FirstReadError}")]
+    private static partial void LogOfflineDiskFilesUnread(
+        ILogger logger,
+        string sandboxId,
+        int unreadFileCount,
+        string? firstReadError);
 
     [LoggerMessage(
         EventId = 2325,

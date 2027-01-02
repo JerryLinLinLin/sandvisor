@@ -163,49 +163,6 @@ public sealed class StaticIntentAnalyzer
     }
 
     /// <summary>
-    /// Analyzes an on-disk file read-only with shared read/write/delete access.
-    /// </summary>
-    public StaticCapabilityProfile AnalyzeFile(
-        string filePath,
-        string guestPath,
-        StaticArtifactSourceKind sourceKind,
-        bool allowTier2 = false)
-    {
-        string safeRef = guestPath ?? filePath ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(filePath))
-        {
-            return CreateEmptyProfile(string.Empty, safeRef, sourceKind, 0);
-        }
-
-        try
-        {
-            using var stream = new FileStream(
-                filePath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete,
-                bufferSize: HeaderProbeBytes,
-                FileOptions.None);
-            return AnalyzeSeekableStreamCore(
-                stream,
-                stream.Length,
-                safeRef,
-                sourceKind,
-                allowTier2,
-                linkedProcessId: null,
-                linkedProcessStartKey: 0);
-        }
-        catch (Exception ex) when (ex is IOException
-            or UnauthorizedAccessException
-            or ArgumentException
-            or NotSupportedException
-            or PathTooLongException)
-        {
-            return CreateEmptyProfile(string.Empty, safeRef, sourceKind, 0);
-        }
-    }
-
-    /// <summary>
     /// Analyzes an in-memory capture buffer (unpacked PE, raw shellcode, or AMSI script content).
     /// Automatically enables Tier-2 opcode pattern scanning for <see cref="StaticArtifactSourceKind.MemoryCapturePe"/>
     /// and <see cref="StaticArtifactSourceKind.MemoryCaptureShellcode"/>, and runs the script analyzer

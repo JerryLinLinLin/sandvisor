@@ -495,7 +495,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             Assert.Equal(outputZipPath, extractResp.ExtractedArtifactPath);
             Assert.True(File.Exists(outputZipPath));
 
-            using (ZipArchive archive = ZipFile.OpenRead(outputZipPath))
+            using (ZipArchive archive = EncryptedZipTestReader.OpenDecrypted(outputZipPath, ArtifactArchiveFormat.Password))
             {
                 ZipArchiveEntry? manifestEntry = archive.GetEntry("manifest.txt");
                 Assert.NotNull(manifestEntry);
@@ -1431,6 +1431,40 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             Assert.Contains(
                 diff.Files,
                 f => string.Equals(f.Path, @"C:\Users\admin\Desktop\dropped-artifact.bin", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(0, diff.UnreadableFileCount);
+
+            // Security software can block the host from reading a copied-in file. The scan then cannot prove that
+            // the file is unchanged, so it stays in the list and is counted once.
+            var hashedBaseline = new Dictionary<string, CopiedInBaselineEntry>(StringComparer.OrdinalIgnoreCase)
+            {
+                [@"C:\Users\admin\Desktop\Project\readme.txt"] = new(
+                    unmodifiedBytes.Length,
+                    copiedTimestamp,
+                    Convert.ToHexStringLower(SHA256.HashData(unmodifiedBytes))),
+            };
+            using (new FileStream(unmodifiedPath, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                OfflineDiffResult blockedDiff = VhdxOfflineDiffer.DiffDirectories(
+                    templateRoot,
+                    activeRoot,
+                    createdAfterUtc: new DateTimeOffset(copiedTimestamp.AddHours(-1)),
+                    additionalExcludedPrefixes: null,
+                    copiedInBaselineFiles: hashedBaseline,
+                    guestAgentExecutablePath: @"C:\Users\admin\Desktop\Project\readme.txt",
+                    expectedGuestAgentSha256: Convert.ToHexStringLower(SHA256.HashData(unmodifiedBytes)),
+                    cancellationToken: ct);
+
+                TelemetryFileEvent blocked = Assert.Single(
+                    blockedDiff.Files,
+                    f => string.Equals(f.Path, @"C:\Users\admin\Desktop\Project\readme.txt", StringComparison.OrdinalIgnoreCase));
+                Assert.Null(blocked.Sha256);
+                Assert.Equal(1, blockedDiff.UnreadableFileCount);
+                Assert.Contains("readme.txt", blockedDiff.FirstReadError, StringComparison.Ordinal);
+
+                // The alert about the guest agent says that the file could not be read, not that it was changed.
+                Assert.True(blockedDiff.GuestAgentBinaryTampered);
+                Assert.EndsWith(blockedDiff.FirstReadError!.Split("readme.txt: ")[1], blockedDiff.GuestAgentBinaryTamperDetail, StringComparison.Ordinal);
+            }
         }
         finally
         {
@@ -5235,9 +5269,59 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 ct);
             Assert.True(extractResp.Success, extractResp.ErrorMessage);
             Assert.True(File.Exists(extractZip));
-            using (ZipArchive zip = ZipFile.OpenRead(extractZip))
+            using (ZipArchive zip = EncryptedZipTestReader.OpenDecrypted(extractZip, ArtifactArchiveFormat.Password))
             {
-                Assert.Contains(zip.Entries, e => e.FullName.Contains("unpacked-stage.bin", StringComparison.OrdinalIgnoreCase));
+                ZipArchiveEntry memEntry = Assert.Single(
+                    zip.Entries,
+                    e => e.FullName.Contains("unpacked-stage.bin", StringComparison.OrdinalIgnoreCase));
+                await using Stream memStream = memEntry.Open();
+                using var memContent = new MemoryStream();
+                await memStream.CopyToAsync(memContent, ct);
+                Assert.Equal(memBytes, memContent.ToArray());
+            }
+
+            // The capture was planted as plain bytes, like an older release left it. The export encrypts it first.
+            AssertEncryptedCapture(memFile, memBytes);
+
+            // The background conversion after startup does the same for every sandbox, keeps the file time and
+            // cleans up after an interrupted run.
+            string legacyDir = Path.Combine(dataRoot, "telemetry", "memcaptures", "sbx-legacy-captures");
+            Directory.CreateDirectory(legacyDir);
+            string legacyFile = Path.Combine(legacyDir, "legacy.pe.bin");
+            string staleTempFile = legacyFile + ".converting";
+            DateTime legacyTimeUtc = new(2026, 3, 4, 5, 6, 7, DateTimeKind.Utc);
+            await File.WriteAllBytesAsync(legacyFile, memBytes, ct);
+            await File.WriteAllBytesAsync(staleTempFile, memBytes, ct);
+            File.SetLastWriteTimeUtc(legacyFile, legacyTimeUtc);
+            Assert.True(MemoryCaptureFile.IsConversionTempFile(staleTempFile));
+            Assert.Equal(memBytes.Length, orchestrator.TelemetryCoordinator.ComputeSandboxMemoryCapturesBytes("sbx-legacy-captures"));
+
+            // A program that keeps the file open stops the conversion. The plain file stays and nothing is left over.
+            using (new FileStream(legacyFile, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                await orchestrator.TelemetryCoordinator.ConvertLegacyMemoryCapturesAsync(ct);
+                Assert.Equal([legacyFile], Directory.GetFiles(legacyDir));
+                Assert.Equal(memBytes, await File.ReadAllBytesAsync(legacyFile, ct));
+            }
+
+            await orchestrator.TelemetryCoordinator.ConvertLegacyMemoryCapturesAsync(ct);
+            AssertEncryptedCapture(legacyFile, memBytes);
+            Assert.Equal(legacyTimeUtc, File.GetLastWriteTimeUtc(legacyFile));
+            Assert.False(File.Exists(staleTempFile));
+
+            // A second run leaves the container alone, and a changed container is rejected.
+            byte[] container = await File.ReadAllBytesAsync(legacyFile, ct);
+            await orchestrator.TelemetryCoordinator.ConvertLegacyMemoryCapturesAsync(ct);
+            Assert.Equal(container, await File.ReadAllBytesAsync(legacyFile, ct));
+            container[^1] ^= 1;
+            await File.WriteAllBytesAsync(legacyFile, container, ct);
+            Assert.Throws<InvalidDataException>(() => MemoryCaptureFile.Read(legacyFile, maxContentBytes: 1024));
+            Directory.Delete(legacyDir, recursive: true);
+
+            static void AssertEncryptedCapture(string path, byte[] expectedContent)
+            {
+                Assert.Equal(-1, File.ReadAllBytes(path).AsSpan().IndexOf(expectedContent));
+                Assert.Equal(expectedContent, MemoryCaptureFile.Read(path, maxContentBytes: 1024));
             }
 
             // 5. ExportBehaviorReport (HTML XSS-encoded + JSON + multi-sandbox ZIP).
