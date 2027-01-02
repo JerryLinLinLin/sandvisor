@@ -42,6 +42,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
 
     private static readonly TimeSpan s_gpuCacheTtl = TimeSpan.FromMinutes(10);
 
+    private static readonly TimeSpan s_leftoverDiskRetryDelay = TimeSpan.FromMinutes(2);
+
     private static readonly TimeSpan s_runningVhdxSizeCacheTtl = TimeSpan.FromSeconds(15);
 
     private static readonly TimeSpan s_stoppedVhdxSizeCacheTtl = TimeSpan.FromSeconds(60);
@@ -483,6 +485,13 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 _logger,
                 cancellationToken).ConfigureAwait(false);
 
+            // Listed before the service creates new ones.
+            string[] leftoverDisks = ListLeftoverDisks();
+            if (leftoverDisks.Length > 0)
+            {
+                _ = DeleteLeftoverDisksAsync(leftoverDisks, s_leftoverDiskRetryDelay, _orchestratorCts.Token);
+            }
+
             _telemetryCoordinator.ReconcileUnclosedEphemeralDatabasesOnStartup();
 
             _ = _hcnNetworkManager.TryStartWfpNetEventAudit(_runtimeCoordinator.OnHostWfpBlockedPacket);
@@ -550,6 +559,66 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         }
 
         _updateStagingCoordinator.RecordVersionTransitionAndScheduleCleanup(_activityLog, _orchestratorCts.Token);
+    }
+
+    private string[] ListLeftoverDisks()
+    {
+        try
+        {
+            return Directory.Exists(_configStore.EphemeralDirectory)
+                ? Directory.GetFiles(_configStore.EphemeralDirectory, "*.vhdx")
+                : [];
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LogLeftoverDiskCheckFailed(_logger, ex);
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// Tries once more to delete temporary disks that were in use when the service started. Windows normally needs a
+    /// moment to let go of them. When it still has not, only a restart of the PC helps, and the user has to know.
+    /// </summary>
+    internal async Task DeleteLeftoverDisksAsync(
+        string[] diskPaths,
+        TimeSpan delay,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+
+            int inUseCount = 0;
+            foreach (string diskPath in diskPaths)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, diskPath, _logger);
+                HostEnvironmentService.TryDeleteFileBestEffort(Path.ChangeExtension(diskPath, ".vmgs"), _logger);
+                if (HostEnvironmentService.IsFileInUse(diskPath))
+                {
+                    inUseCount++;
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (inUseCount > 0)
+            {
+                _activityLog.Record(
+                    ActivityCategory.System,
+                    ActivitySeverity.Warning,
+                    SandvisorLocalizer.Get("Activity.LeftoverSandboxFiles"),
+                    SandvisorLocalizer.Get("Activity.LeftoverSandboxFilesDetail"),
+                    titleKey: "Activity.LeftoverSandboxFiles",
+                    detailKey: "Activity.LeftoverSandboxFilesDetail",
+                    diagnosticTrace: string.Create(CultureInfo.InvariantCulture, $"disksInUse={inUseCount}"),
+                    isPublicSystemEvent: true);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // The service stops. The next start looks again.
+        }
     }
 
     public async Task<IpcResponse> HandleRequestAsync(
@@ -918,11 +987,17 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         await _orchestratorCts.CancelAsync().ConfigureAwait(false);
         _hcnNetworkManager.StopWfpNetEventAudit();
         DisposeSystemPowerMonitor();
-        await _remediationService.DisposeAsync().ConfigureAwait(false);
-        await _provisioningService.DisposeAsync().ConfigureAwait(false);
-        await _templateProvisioningService.DisposeAsync().ConfigureAwait(false);
-        await _softwareJobCoordinator.DisposeAsync().ConfigureAwait(false);
+
+        // These run side by side: the time for a stop is limited, and one that hangs must not use up that of the others.
+        // A software job ends before its virtual machine, so that it can leave the template in order.
+        Task sandboxes = _runtimeCoordinator.StopAllSessionsBestEffortAsync(skipSoftwareJobs: true);
+        await Task.WhenAll(
+            _remediationService.DisposeAsync().AsTask(),
+            _provisioningService.DisposeAsync().AsTask(),
+            _templateProvisioningService.DisposeAsync().AsTask(),
+            _softwareJobCoordinator.DisposeAsync().AsTask()).ConfigureAwait(false);
         await _runtimeCoordinator.StopAllSessionsBestEffortAsync().ConfigureAwait(false);
+        await sandboxes.ConfigureAwait(false);
         await _warmStandbyPool.DisposeAsync().ConfigureAwait(false);
         _telemetryCoordinator.Dispose();
         _hostProxyResolver.Dispose();
@@ -2268,6 +2343,12 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         bool behaviorMonitoring,
         int maxTelemetryMb,
         int maxActivityMb);
+
+    [LoggerMessage(
+        EventId = 2072,
+        Level = LogLevel.Warning,
+        Message = "Checking the temporary disks of earlier sandboxes failed.")]
+    private static partial void LogLeftoverDiskCheckFailed(ILogger logger, Exception exception);
 
     [LoggerMessage(
         EventId = 2044,

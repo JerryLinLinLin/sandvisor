@@ -74,6 +74,17 @@ internal sealed class KeyedAsyncLock
         }
     }
 
+    /// <summary>
+    /// The keys that someone holds or waits for right now.
+    /// </summary>
+    internal string[] GetActiveKeys()
+    {
+        lock (_gate)
+        {
+            return [.. _entries.Keys];
+        }
+    }
+
     public async Task<IDisposable> AcquireAsync(string key, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);

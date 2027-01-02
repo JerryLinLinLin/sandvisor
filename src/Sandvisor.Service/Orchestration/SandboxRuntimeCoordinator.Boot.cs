@@ -1557,7 +1557,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     LogVmDidNotEnd(_logger, session.ComputeSystemId, session.SandboxId, ex);
                 }
 
-                await CloseVmHandleAsync(session).ConfigureAwait(false);
+                await CloseVmHandleAsync(session.SystemHandle, session.SandboxId).ConfigureAwait(false);
 
                 if (session.NetworkEndpoint is not null)
                 {
@@ -1567,7 +1567,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 session.State = SandboxInstanceState.SavedState;
                 if (isVmLeftOver)
                 {
-                    FollowLeftoverVm(session);
+                    FollowLeftoverVm(LeftoverVm.FromSession(session));
                 }
 
                 removed = _runningSessions.TryRemove(trimmedId, out _);
@@ -1603,12 +1603,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                     {
                         isVmLeftOver = true;
                         LogVmDidNotEnd(_logger, session.ComputeSystemId, session.SandboxId, terminateException);
-                        FollowLeftoverVm(session);
+                        FollowLeftoverVm(LeftoverVm.FromSession(session));
                     }
                     finally
                     {
                         _guestControlClient.UnregisterVmSessionKey(session.RuntimeVmId);
-                        await CloseVmHandleAsync(session).ConfigureAwait(false);
+                        await CloseVmHandleAsync(session.SystemHandle, session.SandboxId).ConfigureAwait(false);
 
                         if (!string.IsNullOrWhiteSpace(session.GpuDriverDiffVhdxPath))
                         {
@@ -3075,6 +3075,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                         effectiveProfile = effectiveProfile with { SavedStateFilePath = null };
                         bootProfile = effectiveProfile with { SharedFolders = [] };
 
+                        // The machine that could not be restored may not have ended, and then still holds the disk.
+                        await EnsureSandboxDiskIsFreeAsync(profile, cancellationToken).ConfigureAwait(false);
+
                         vmGuid = Guid.NewGuid();
                         computeSystemId = vmGuid.ToString("D");
 
@@ -3102,19 +3105,30 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
                 else
                 {
-                    systemHandle = await _hcsComputeManager.CreateAndStartVmAsync(
-                        computeSystemId: computeSystemId,
-                        profile: bootProfile,
-                        vhdxPath: vhdxPath,
-                        vmgsPath: vmgsPath,
-                        guestOwnerSid: caller.Sid,
-                        endpointId: endpoint?.EndpointId,
-                        plan9Shares: bootSeedShares,
-                        gpuDriverCacheVhdxPath: gpuDriverDiffVhdxPath,
-                        restoreSaveStatePath: null,
-                        templateSystemId: null,
-                        stopOnReset: stopOnReset,
-                        cancellationToken: cancellationToken).ConfigureAwait(false);
+                    // A virtual machine that never ended can hold the disk, also after a restart of the service.
+                    bool isDiskInUse = profile.LifecycleMode == LifecycleMode.Persistent
+                        && !isTemplateMaintenance
+                        && HostEnvironmentService.IsFileInUse(vhdxPath);
+                    try
+                    {
+                        systemHandle = await _hcsComputeManager.CreateAndStartVmAsync(
+                            computeSystemId: computeSystemId,
+                            profile: bootProfile,
+                            vhdxPath: vhdxPath,
+                            vmgsPath: vmgsPath,
+                            guestOwnerSid: caller.Sid,
+                            endpointId: endpoint?.EndpointId,
+                            plan9Shares: bootSeedShares,
+                            gpuDriverCacheVhdxPath: gpuDriverDiffVhdxPath,
+                            restoreSaveStatePath: null,
+                            templateSystemId: null,
+                            stopOnReset: stopOnReset,
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (HcsOperationException ex) when (isDiskInUse)
+                    {
+                        throw new IOException(SandvisorLocalizer.Format("ServiceErr.SandboxDiskInUse", profile.Name), ex);
+                    }
                 }
 
                 for (int i = 0; i < plannedMounts.Count; i++)
@@ -4234,34 +4248,62 @@ internal sealed partial class SandboxRuntimeCoordinator
                     }
                     catch (HcsOperationException ex)
                     {
-                        // Best-effort rollback of failed launch.
                         LogLaunchRollbackTerminateWarning(_logger, profile.Id, computeSystemId, ex);
                     }
                     finally
                     {
-                        systemHandle.Dispose();
+                        await CloseVmHandleAsync(systemHandle, profile.Id).ConfigureAwait(false);
                     }
                 }
 
-                if (admissionReserved)
-                {
-                    ReleaseVmAdmission(profile.Id);
-                }
+                // A machine that could not start is ended where it was created, and there is no handle for it here.
+                bool isVmLeftOver = _hcsComputeManager.HasVmTimedOut(computeSystemId)
+                    && (!_hcsComputeManager.WaitForLeftoverVmAsync(computeSystemId).IsCompleted
+                        || HostEnvironmentService.IsFileInUse(vhdxPath));
 
                 if (endpoint is not null)
                 {
                     await DeleteEndpointBestEffortAsync(endpoint.EndpointId).ConfigureAwait(false);
                 }
 
-                if (profile.LifecycleMode == LifecycleMode.Ephemeral)
+                void DeleteTemporaryDisks()
                 {
-                    HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, vhdxPath, _logger);
-                    HostEnvironmentService.TryDeleteFileBestEffort(vmgsPath, _logger);
+                    if (profile.LifecycleMode == LifecycleMode.Ephemeral)
+                    {
+                        HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, vhdxPath, _logger);
+                        HostEnvironmentService.TryDeleteFileBestEffort(vmgsPath, _logger);
+                    }
                 }
 
-                if (!string.IsNullOrWhiteSpace(gpuDriverDiffVhdxPath))
+                if (isVmLeftOver)
                 {
-                    HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, gpuDriverDiffVhdxPath, _logger);
+                    FollowLeftoverVm(
+                        new LeftoverVm(
+                            profile.Id,
+                            profile.Name,
+                            computeSystemId,
+                            vhdxPath,
+                            gpuDriverDiffVhdxPath,
+                            isTemplateMaintenance,
+                            !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid),
+                        () =>
+                        {
+                            DeleteTemporaryDisks();
+                            return Task.CompletedTask;
+                        });
+                }
+                else
+                {
+                    if (admissionReserved)
+                    {
+                        ReleaseVmAdmission(profile.Id);
+                    }
+
+                    DeleteTemporaryDisks();
+                    if (!string.IsNullOrWhiteSpace(gpuDriverDiffVhdxPath))
+                    {
+                        HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, gpuDriverDiffVhdxPath, _logger);
+                    }
                 }
 
                 foreach (CachedPlan9AuthorizerToken token in bootPlan9AuthorizerTokens.Values)

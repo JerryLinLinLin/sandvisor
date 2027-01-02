@@ -65,6 +65,39 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
     }
 
     [Fact]
+    public async Task SetupEndsAServiceProcessThatKeepsRunningAfterTheServiceStopped()
+    {
+        // The next service must not start while the last one still works on the same sandboxes.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
+        MethodInfo ensureProcessExited = setupAssembly
+            .GetType("Sandvisor.Setup.Engine.ServiceControlManager", throwOnError: true)!
+            .GetMethod("EnsureProcessExitedAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
+        Type diagnosticLog = setupAssembly.GetType("Sandvisor.Setup.Engine.SetupDiagnosticLog", throwOnError: true)!;
+        using Process process = Process.Start(new ProcessStartInfo("ping.exe", "-n 120 127.0.0.1")
+        {
+            CreateNoWindow = true,
+            UseShellExecute = false,
+        })!;
+        try
+        {
+            // The log of Setup has a fixed place on the PC, where a test must not write.
+            _ = diagnosticLog.GetMethod("SuppressWrites", BindingFlags.Static | BindingFlags.Public)!.Invoke(null, null);
+            await ((Task)ensureProcessExited.Invoke(null, [process.SafeHandle, (uint)process.Id, TimeSpan.Zero, ct])!)
+                .WaitAsync(TimeSpan.FromSeconds(30), ct);
+            Assert.True(process.HasExited);
+        }
+        finally
+        {
+            _ = diagnosticLog.GetMethod("ResetSuppressionForTesting", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, null);
+            if (!process.HasExited)
+            {
+                process.Kill();
+            }
+        }
+    }
+
+    [Fact]
     public void RuntimeBootstrapSha256HelperAcceptsValidBytesAndRejectsTamperedFile()
     {
         Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();

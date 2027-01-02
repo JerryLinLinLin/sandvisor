@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using Sandvisor.Setup.Interop;
 
 namespace Sandvisor.Setup.Engine;
@@ -17,6 +18,14 @@ internal static class ServiceControlManager
     private const uint RestartDelayFirstMs = 2000;
     private const uint RestartDelaySecondMs = 5000;
     private const uint RestartDelayThirdMs = 10000;
+
+    /// <summary>
+    /// How long the service gets to stop. It has to be longer than the service itself allows for its clean-up, which
+    /// includes shutting down Windows in the persistent sandboxes.
+    /// </summary>
+    public static readonly TimeSpan ServiceStopTimeout = TimeSpan.FromSeconds(45);
+
+    private static readonly TimeSpan s_processExitMinTimeout = TimeSpan.FromSeconds(5);
 
     public static bool ServiceExists(string serviceName = SandvisorServiceName)
     {
@@ -199,6 +208,7 @@ internal static class ServiceControlManager
 
         ConfigureDescription(serviceHandle.DangerousGetHandle(), SandvisorServiceDescription);
         ConfigureFailureActions(serviceHandle.DangerousGetHandle());
+        ConfigurePreshutdownTimeout(serviceHandle.DangerousGetHandle());
     }
 
     public static async Task StartServiceAsync(
@@ -300,17 +310,18 @@ internal static class ServiceControlManager
             return;
         }
 
+        uint processId = status.dwProcessId;
+        using SafeProcessHandle? process = TryOpenProcess(processId);
         if (status.dwCurrentState != Advapi32.SERVICE_STOP_PENDING)
         {
             if (Advapi32.ControlService(serviceHandle.DangerousGetHandle(), Advapi32.SERVICE_CONTROL_STOP, out _) == 0)
             {
+                // A service that has just stopped by itself can still have its process, which the code below waits for.
                 int error = Marshal.GetLastPInvokeError();
-                if (error == Advapi32.ERROR_SERVICE_NOT_ACTIVE)
+                if (error != Advapi32.ERROR_SERVICE_NOT_ACTIVE)
                 {
-                    return;
+                    throw new Win32Exception(error, $"Failed to send stop control to Windows service '{serviceName}' (Win32 error {error}).");
                 }
-
-                throw new Win32Exception(error, $"Failed to send stop control to Windows service '{serviceName}' (Win32 error {error}).");
             }
         }
 
@@ -327,6 +338,12 @@ internal static class ServiceControlManager
 
             if (status.dwCurrentState == Advapi32.SERVICE_STOPPED)
             {
+                if (process is not null)
+                {
+                    await EnsureProcessExitedAsync(process, processId, timeout - stopwatch.Elapsed, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
                 return;
             }
 
@@ -555,6 +572,24 @@ internal static class ServiceControlManager
             (nint)(&flag));
     }
 
+    private static unsafe void ConfigurePreshutdownTimeout(nint serviceHandle)
+    {
+        var info = new Advapi32.SERVICE_PRESHUTDOWN_INFO
+        {
+            dwPreshutdownTimeout = (uint)ServiceStopTimeout.TotalMilliseconds,
+        };
+
+        if (Advapi32.ChangeServiceConfig2W(
+            serviceHandle,
+            Advapi32.SERVICE_CONFIG_PRESHUTDOWN_INFO,
+            (nint)(&info)) == 0)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            SetupDiagnosticLog.Warning(
+                $"Could not set how long Windows waits for the service when the PC shuts down (Win32 error {error}).");
+        }
+    }
+
     private static unsafe bool TryQueryServiceConfig(
         nint serviceHandle,
         out uint startType,
@@ -619,6 +654,69 @@ internal static class ServiceControlManager
             out status,
             (uint)sizeof(Advapi32.SERVICE_STATUS_PROCESS),
             out _) != 0;
+    }
+
+    private static SafeProcessHandle? TryOpenProcess(uint processId)
+    {
+        if (processId == 0)
+        {
+            return null;
+        }
+
+        nint rawHandle = Kernel32.OpenProcess(Kernel32.SYNCHRONIZE, 0, processId);
+        if (rawHandle == nint.Zero)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            SetupDiagnosticLog.Warning($"Could not open service process {processId} to wait for its end (Win32 error {error}).");
+            return null;
+        }
+
+        return new SafeProcessHandle(rawHandle, ownsHandle: true);
+    }
+
+    /// <summary>
+    /// Waits for a service process to end, and ends it when it takes too long. It can go on after it has reported that
+    /// the service stopped. It then locks its files, and works on the same sandboxes as the next service.
+    /// </summary>
+    internal static async Task EnsureProcessExitedAsync(
+        SafeProcessHandle process,
+        uint processId,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        TimeSpan exitTimeout = timeout > s_processExitMinTimeout ? timeout : s_processExitMinTimeout;
+        if (await WaitForProcessExitAsync(process, exitTimeout, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        // The open handle keeps Windows from giving the process ID to another process.
+        SetupDiagnosticLog.Warning($"Service process {processId} did not end after the service stopped. Ending it.");
+        TryTerminateProcess((int)processId);
+        if (!await WaitForProcessExitAsync(process, s_processExitMinTimeout, cancellationToken).ConfigureAwait(false))
+        {
+            // A process that was ended and still exists hangs inside Windows. It runs none of its own code any more.
+            SetupDiagnosticLog.Warning($"Windows has not released service process {processId} yet.");
+        }
+    }
+
+    private static async Task<bool> WaitForProcessExitAsync(
+        SafeProcessHandle process,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        while (Kernel32.WaitForSingleObject(process.DangerousGetHandle(), 0) != Kernel32.WAIT_OBJECT_0)
+        {
+            if (stopwatch.Elapsed >= timeout)
+            {
+                return false;
+            }
+
+            await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+        }
+
+        return true;
     }
 
     private static void TryTerminateProcess(int processId)

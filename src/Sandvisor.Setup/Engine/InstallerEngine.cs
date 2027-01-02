@@ -135,7 +135,7 @@ internal sealed partial class InstallerEngine
         HostPrerequisiteEvaluator.RebootPendingMarkerFileName,
     };
 
-    private static readonly TimeSpan s_serviceStopTimeout = TimeSpan.FromSeconds(45);
+    private static readonly TimeSpan s_serviceStopTimeout = ServiceControlManager.ServiceStopTimeout;
 
     // Obsolete install-root files from older releases:
     // - <= v1.5.0 deployed Sandvisor.ShellExt.{dll,msix} directly in the install root.

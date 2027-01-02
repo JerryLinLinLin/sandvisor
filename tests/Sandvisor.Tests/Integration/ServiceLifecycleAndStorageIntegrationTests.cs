@@ -6,14 +6,19 @@ using System.IO.Compression;
 using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using System.ServiceProcess;
 using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.App.Services;
 using Sandvisor.Core.Diagnostics;
@@ -26,6 +31,7 @@ using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.GuestAgent.WinFsp;
+using Sandvisor.Service.Hosting;
 using Sandvisor.Service.Ipc;
 using Sandvisor.Service.Orchestration;
 using Sandvisor.Tests.Helpers;
@@ -35,6 +41,272 @@ namespace Sandvisor.Tests.Integration;
 
 public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestratorTestBase
 {
+    private const int ServiceStoppedEventId = 4004;
+    private const int ServiceStopTimedOutEventId = 4005;
+
+    private sealed class NeverDisposed : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync() => await Task.Delay(Timeout.Infinite);
+    }
+
+    private sealed class StoppedWhileStarting(IHostApplicationLifetime lifetime) : IHostedService
+    {
+        public bool IsStopped { get; private set; }
+
+        public async Task StartAsync(CancellationToken cancellationToken)
+        {
+            lifetime.StopApplication();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+        }
+
+        public Task StopAsync(CancellationToken cancellationToken)
+        {
+            IsStopped = true;
+            return Task.CompletedTask;
+        }
+    }
+
+    private IHost BuildServiceHost(ServiceStopLimits limits, EventRecorder events)
+    {
+        return new HostBuilder()
+            .ConfigureLogging(logging => logging.AddProvider(events))
+            .ConfigureServices(services =>
+            {
+                services.Configure<HostOptions>(options => options.ShutdownTimeout = limits.HostShutdown);
+                services.AddSingleton<NeverDisposed>();
+                services.AddSingleton<IHostedService>(provider =>
+                {
+                    _ = provider.GetRequiredService<NeverDisposed>();
+                    return new SandvisorControlHostedService(
+                        Orchestrator,
+                        IpcServer,
+                        new ServiceHostOptions(ConsoleMode: false, DataRoot, PipeName, ShowHelp: false),
+                        limits,
+                        provider.GetRequiredService<ILogger<SandvisorControlHostedService>>());
+                });
+            })
+            .Build();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ServiceStopWaitsForWorkOnASandboxButNotLongerThanItsLimit(bool isStuck)
+    {
+        // A stop that a user asked for just before is still running, and its sandbox is no longer in the list.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var limits = new ServiceStopLimits(
+            RequestDrain: TimeSpan.FromMilliseconds(200),
+            Cleanup: isStuck ? TimeSpan.FromSeconds(1) : TimeSpan.FromSeconds(20),
+            HostShutdown: TimeSpan.FromSeconds(30),
+            HostDispose: TimeSpan.FromMilliseconds(200));
+        using var events = new EventRecorder();
+        IHost host = BuildServiceHost(limits, events);
+        IHostApplicationLifetime lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
+        Task run = ServiceHostRunner.RunAsync(host, limits.HostDispose);
+        await WaitForConditionAsync(() => lifetime.ApplicationStarted.IsCancellationRequested, TimeSpan.FromSeconds(20), ct);
+
+        IDisposable sandboxWork = await Orchestrator.RuntimeCoordinator.AcquireSandboxLockAsync("sbx-busy", ct);
+        try
+        {
+            lifetime.StopApplication();
+            if (!isStuck)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                Assert.False(run.IsCompleted);
+                sandboxWork.Dispose();
+            }
+
+            // No error may leave here, because it would end the service process as a crash.
+            await run.WaitAsync(TimeSpan.FromSeconds(15), ct);
+            Assert.Equal(isStuck ? 1 : 0, events.Count(ServiceStopTimedOutEventId, LogLevel.Warning));
+            Assert.Equal(isStuck ? 0 : 1, events.Count(ServiceStoppedEventId, LogLevel.Information));
+        }
+        finally
+        {
+            // The clean-up goes on after the limit. The test folder can only be deleted once it has closed its files.
+            sandboxWork.Dispose();
+            string activityDatabase = Path.Combine(DataRoot, "activity", "activity.db");
+            await WaitForConditionAsync(
+                () => !HostEnvironmentService.IsFileInUse(activityDatabase),
+                TimeSpan.FromSeconds(15),
+                CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task ServiceStopWhileTheServiceStillStartsCleansUpWithoutAnError()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        IHost host = new HostBuilder()
+            .ConfigureServices(static services => services.AddHostedService<StoppedWhileStarting>())
+            .Build();
+        var service = (StoppedWhileStarting)host.Services.GetRequiredService<IHostedService>();
+
+        await ServiceHostRunner.RunAsync(host, TimeSpan.FromSeconds(5)).WaitAsync(TimeSpan.FromSeconds(15), ct);
+
+        Assert.True(service.IsStopped);
+    }
+
+    [Fact]
+    public async Task ServiceStopsWhenWindowsAnnouncesAShutdown()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using IHost host = new HostBuilder()
+            .ConfigureServices(static services =>
+            {
+                services.Configure<HostOptions>(static options => options.ShutdownTimeout = TimeSpan.FromMilliseconds(100));
+                services.AddSingleton<SandvisorServiceLifetime>();
+            })
+            .Build();
+        SandvisorServiceLifetime lifetime = host.Services.GetRequiredService<SandvisorServiceLifetime>();
+        lifetime.AutoLog = false;
+        Assert.True(lifetime.AcceptsPreshutdown);
+
+        // Only Windows can send this control, and only to a service that it started.
+        MethodInfo onCustomCommand = typeof(ServiceBase).GetMethod("OnCustomCommand", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        await Task.Run(() => onCustomCommand.Invoke(lifetime, [0x0F]), ct).WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.True(host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task ServiceStopEndsASoftwareJobBeforeItsVirtualMachine()
+    {
+        string sid = ProcessTokenHelper.GetCurrentUserSid();
+        var hcs = new HcsComputeManager();
+        using var hcn = new HcnNetworkManager();
+        await using var standby = new WarmStandbyPool(ConfigStore, hcs, hcn, VhdxManager);
+        var coordinator = new SandboxRuntimeCoordinator(
+            ConfigStore,
+            hcs,
+            hcn,
+            VhdxManager,
+            standby,
+            new GuestControlClient(),
+            NullLogger.Instance);
+        coordinator.AttachSoftwareJobGuard(static templateId => templateId == "tpl-job");
+        ActiveSandboxSession Register(string sandboxId, string? maintenanceTemplateId)
+        {
+            ActiveSandboxSession session = CreateSyntheticRunningSession(
+                sandboxId,
+                sandboxId,
+                "tpl-job",
+                LifecycleMode.Persistent,
+                Path.Combine(TempRoot, $"{sandboxId}.vhdx"),
+                new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                "#0071E3",
+                sid,
+                isTemplateMaintenance: maintenanceTemplateId is not null,
+                maintenanceTemplateId,
+                hasPlan9Device: false);
+            coordinator.RegisterRunningSessionInternal(session);
+            return session;
+        }
+
+        ActiveSandboxSession job = Register("maint-job", "tpl-job");
+        ActiveSandboxSession sandbox = Register("sbx-plain", maintenanceTemplateId: null);
+
+        await coordinator.StopAllSessionsBestEffortAsync(skipSoftwareJobs: true);
+        Assert.True(coordinator.IsRunning(job.SandboxId));
+        Assert.False(coordinator.IsRunning(sandbox.SandboxId));
+
+        await coordinator.StopAllSessionsBestEffortAsync();
+        Assert.False(coordinator.IsRunning(job.SandboxId));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LeftoverVmKeepsItsSandboxFromStartingUntilWindowsReleasesTheDisk(bool isVmLeftOver)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sid = ProcessTokenHelper.GetCurrentUserSid();
+        var caller = new CallerIdentityInfo(Environment.ProcessId, sid, IsElevatedAdmin: true);
+        var hcs = new HcsComputeManager();
+        using var hcn = new HcnNetworkManager();
+        await using var standby = new WarmStandbyPool(ConfigStore, hcs, hcn, VhdxManager);
+        var coordinator = new SandboxRuntimeCoordinator(
+            ConfigStore,
+            hcs,
+            hcn,
+            VhdxManager,
+            standby,
+            new GuestControlClient(),
+            NullLogger.Instance);
+        bool TryReserve() => coordinator.TryReserveVmAdmission(
+            "sbx-leftover",
+            sid,
+            isAdminCaller: true,
+            isTemplateMaintenance: false,
+            new ResourceQuotaSettings(),
+            out _);
+        string diskPath = Path.Combine(TempRoot, "leftover.vhdx");
+        ActiveSandboxSession session = CreateSyntheticRunningSession(
+            "sbx-leftover",
+            "Contoso",
+            "tpl-leftover",
+            LifecycleMode.Ephemeral,
+            diskPath,
+            new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            "#0071E3",
+            sid,
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: false);
+
+        // Windows in the sandbox restarted, and its virtual machine did not end in time. Windows does not list it any
+        // more, but its process still has the disk open. One that did end may also need a moment to close the disk.
+        session.HasReleasedOldRuntimeHandles = true;
+        session.IsOldVmLeftOver = isVmLeftOver;
+        Assert.True(TryReserve());
+        coordinator.RegisterRunningSessionInternal(session);
+
+        await using (new FileStream(diskPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+        {
+            if (!isVmLeftOver)
+            {
+                IpcResponse response = await coordinator.HandleStopSandboxAsync("stop", session.SandboxId, caller, ct);
+                Assert.True(response.Success, response.ErrorMessage);
+                Assert.True(TryReserve());
+                return;
+            }
+
+            InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => coordinator.HandleStopSandboxAsync("stop", session.SandboxId, caller, ct));
+            Assert.Equal(SandvisorLocalizer.Format("ServiceErr.SandboxStillUsesMemory", session.Name), error.Message);
+            await Task.Delay(TimeSpan.FromSeconds(1), ct);
+            Assert.False(TryReserve());
+        }
+
+        await WaitForConditionAsync(() => coordinator.ActiveVmAdmissionCount == 0, TimeSpan.FromSeconds(10), ct);
+        Assert.False(File.Exists(diskPath));
+        Assert.True(TryReserve());
+    }
+
+    [Fact]
+    public async Task ServiceStartTellsTheUserOnlyWhenAnOldSandboxDiskStaysInUse()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ConfigStore.EnsureDirectoriesExist();
+        string freeDisk = Path.Combine(ConfigStore.EphemeralDirectory, "free.vhdx");
+        string stuckDisk = Path.Combine(ConfigStore.EphemeralDirectory, "stuck.vhdx");
+        await File.WriteAllBytesAsync(freeDisk, [], ct);
+        int CountNotices() => Orchestrator.ActivityLog.GetSnapshot()
+            .Count(static entry => entry.TitleKey == "Activity.LeftoverSandboxFiles");
+
+        await Orchestrator.DeleteLeftoverDisksAsync([freeDisk], TimeSpan.Zero, ct);
+        Assert.False(File.Exists(freeDisk));
+        Assert.Equal(0, CountNotices());
+
+        await using (new FileStream(stuckDisk, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+        {
+            await Orchestrator.DeleteLeftoverDisksAsync([stuckDisk], TimeSpan.Zero, ct);
+        }
+
+        Assert.Equal(1, CountNotices());
+    }
+
     [Fact]
     public async Task ParentDisksStayReadableForSandboxesWhileOthersStart()
     {

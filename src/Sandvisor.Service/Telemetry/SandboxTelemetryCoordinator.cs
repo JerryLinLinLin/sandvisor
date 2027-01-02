@@ -106,6 +106,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
     private static readonly TimeSpan s_defaultIdleDatabaseTimeout = TimeSpan.FromSeconds(90);
 
+    private static readonly TimeSpan s_timerWarningInterval = TimeSpan.FromMinutes(1);
+
     private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly SandvisorConfigStore _configStore;
@@ -148,6 +150,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     private long _idleDatabaseTimeoutTicks = s_defaultIdleDatabaseTimeout.Ticks;
 
     private long _nextIdleEvictionDueTimestamp;
+
+    private long _nextTimerWarningTickCount;
 
     private long _maxStorageBytes = SandboxTelemetryDatabase.DefaultMaxStorageBytes;
 

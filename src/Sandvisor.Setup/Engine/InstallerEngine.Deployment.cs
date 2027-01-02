@@ -674,7 +674,7 @@ internal sealed partial class InstallerEngine
 
         try
         {
-            await ServiceControlManager.StopServiceAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+            await ServiceControlManager.StopServiceAsync(s_serviceStopTimeout).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is Win32Exception or TimeoutException)
         {
