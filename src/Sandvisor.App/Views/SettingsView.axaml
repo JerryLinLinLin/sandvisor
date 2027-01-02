@@ -3,6 +3,8 @@
              xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
              xmlns:conv="clr-namespace:Sandvisor.App.Converters"
              xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:models="clr-namespace:Sandvisor.Core.Models;assembly=Sandvisor.Core"
+             xmlns:protocols="clr-namespace:Sandvisor.Core.Protocols;assembly=Sandvisor.Core"
              xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
              x:Class="Sandvisor.App.Views.SettingsView"
              x:DataType="vm:SettingsViewModel">
@@ -807,6 +809,45 @@
                       </ComboBox.ItemTemplate>
                     </ComboBox>
                   </Grid>
+                </Border>
+
+                <!-- Windows Account Name Created in New Templates -->
+                <Border x:Name="TemplateGuestUsernameRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowTemplateGuestUsername}">
+                  <StackPanel Spacing="5">
+                    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                      <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <TextBlock Classes="PropKey"
+                                   Text="{Binding SettingsTemplateGuestUsernameLabel, Source={x:Static loc:Loc.Instance}}"
+                                   VerticalAlignment="Center" />
+                        <controls:InfoTip x:Name="TemplateGuestUsernameInfoTip"
+                                          Tip="{Binding TipSettingsTemplateGuestUsername, Source={x:Static loc:Loc.Instance}}" />
+                      </StackPanel>
+                      <TextBox x:Name="TemplateGuestUsernameTextBox"
+                               Grid.Column="1"
+                               Classes="Field"
+                               Width="210"
+                               MaxLength="{x:Static protocols:GuestUsernamePolicy.MaxLength}"
+                               PlaceholderText="{x:Static models:SandvisorConstants.DefaultGuestUsername}"
+                               AutomationProperties.Name="{Binding SettingsTemplateGuestUsernameLabel, Source={x:Static loc:Loc.Instance}}"
+                               Text="{Binding TemplateGuestUsername}"
+                               KeyDown="OnTemplateGuestUsernameKeyDown" />
+                      <Button x:Name="TemplateGuestUsernameApplyButton"
+                              Grid.Column="2"
+                              Classes="BtnSecondary Compact"
+                              Height="29"
+                              IsEnabled="{Binding IsTemplateGuestUsernameDirty}"
+                              Command="{Binding SaveTemplateGuestUsernameCommand}"
+                              Content="{Binding SettingsTemplateGuestUsernameApplyButton, Source={x:Static loc:Loc.Instance}}" />
+                    </Grid>
+                    <TextBlock x:Name="TemplateGuestUsernameErrorText"
+                               IsVisible="{Binding HasTemplateGuestUsernameError}"
+                               Text="{Binding SettingsTemplateGuestUsernameInvalid, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="11.5"
+                               Foreground="{DynamicResource DangerBrush}"
+                               TextWrapping="Wrap" />
+                  </StackPanel>
                 </Border>
 
                 <!-- Template Trim Background Services & Auto-Updates (Default ON) -->

@@ -76,6 +76,8 @@ public sealed partial class GuestControlServer : IAsyncDisposable
 
     private readonly string? _vpnExecutablePathForAcl;
 
+    private readonly string _guestUsername;
+
     private readonly string? _serviceName;
 
     private readonly string? _allowedUpgradeDirectory;
@@ -160,7 +162,8 @@ public sealed partial class GuestControlServer : IAsyncDisposable
         string? serviceName = null,
         int rdpTargetPort = GuestRdpBridge.DefaultRdpPort,
         GuestApiHookManager? apiHookManager = null,
-        bool ownsApiHookManager = true)
+        bool ownsApiHookManager = true,
+        string guestUsername = SandvisorConstants.DefaultGuestUsername)
         : this(new GuestControlServerOptions
         {
             MountManager = mountManager,
@@ -185,6 +188,7 @@ public sealed partial class GuestControlServer : IAsyncDisposable
             RdpTargetPort = rdpTargetPort,
             ApiHookManager = apiHookManager,
             OwnsApiHookManager = ownsApiHookManager,
+            GuestUsername = guestUsername,
         })
     {
     }
@@ -232,6 +236,7 @@ public sealed partial class GuestControlServer : IAsyncDisposable
         _ownsVpnTunnelService = options.VpnTunnelService is null || options.OwnsVpnTunnelService;
         _sessionKeyStore = options.SessionKeyStore;
         _vpnExecutablePathForAcl = options.VpnExecutablePathForAcl;
+        _guestUsername = options.GuestUsername;
         _serviceName = string.IsNullOrWhiteSpace(options.ServiceName)
             ? SandvisorConstants.GuestAgentServiceName
             : options.ServiceName.Trim();
@@ -526,6 +531,7 @@ public sealed partial class GuestControlServer : IAsyncDisposable
     }
 
     internal static bool ApplyGuestSessionHardeningBestEffort(
+        string guestUsername,
         ILogger? logger = null,
         string? vpnExecutablePath = null,
         string? serviceName = null)
@@ -547,7 +553,7 @@ public sealed partial class GuestControlServer : IAsyncDisposable
 
             needsDeferredBaseline = GuestBackgroundHardening.ApplyFastSynchronousHardeningBestEffort(
                 serviceName,
-                SandvisorConstants.DefaultGuestUsername);
+                guestUsername);
             HardenGuestBinaryDirectoriesBestEffort(Environment.ProcessPath, vpnExecutablePath);
             if (logger is not null)
             {
@@ -768,9 +774,13 @@ public sealed partial class GuestControlServer : IAsyncDisposable
             bool needsDeferredBaseline = false;
             if (IsGuestServiceRuntime)
             {
-                needsDeferredBaseline = ApplyGuestSessionHardeningBestEffort(_logger, _vpnExecutablePathForAcl, _serviceName);
+                needsDeferredBaseline = ApplyGuestSessionHardeningBestEffort(
+                    _guestUsername,
+                    _logger,
+                    _vpnExecutablePathForAcl,
+                    _serviceName);
                 _ = GuestProfileInitializer.EnsureUserProfileInitialized(
-                    SandvisorConstants.DefaultGuestUsername,
+                    _guestUsername,
                     _logger);
             }
 
@@ -810,7 +820,7 @@ public sealed partial class GuestControlServer : IAsyncDisposable
                 _backgroundHardeningTask = Task.Run(
                     () => GuestBackgroundHardening.RunDeferredBaselinePassBestEffort(
                         _serviceName,
-                        SandvisorConstants.DefaultGuestUsername,
+                        _guestUsername,
                         _telemetryCollector,
                         _shutdownCts.Token),
                     CancellationToken.None);

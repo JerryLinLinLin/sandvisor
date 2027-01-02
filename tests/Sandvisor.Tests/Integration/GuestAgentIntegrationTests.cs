@@ -4671,6 +4671,10 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         Assert.Equal(@"C:\ProgramData\NetRuntime\LinkCore_a1b2c3\netmux123456.exe", parsed.VpnTunnelExecutablePath);
         Assert.Equal("Ethernet5", parsed.VpnAdapterName);
 
+        // Services registered by existing templates carry no --user-name after a GuestAgent hot-update,
+        // and those templates only ever contain the built-in default account.
+        Assert.Equal("admin", parsed.GuestUsername);
+
         // 2. WinFspNative.ResolveCandidateDllPaths prioritizes 32-bit and 64-bit Registry InstallDir before defaults.
         IReadOnlyList<string> candidates = WinFspNative.ResolveCandidateDllPaths(
             "winfsp-x64.dll",

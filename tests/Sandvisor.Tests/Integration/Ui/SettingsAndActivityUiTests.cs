@@ -468,7 +468,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             Assert.True(searchHeader.IsEffectivelyVisible);
             Assert.False(emptyState.IsEffectivelyVisible);
             Assert.False(viewModel.Settings.HasSearchQuery);
-            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -575,7 +575,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.False(viewModel.Settings.HasSearchQuery);
             Assert.False(emptyState.IsEffectivelyVisible);
-            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
             Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
 
             // Ctrl+F focuses the search input cleanly.
@@ -771,7 +771,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
 
             // 3. Privacy Policy button opens exact Policy 10.5.1 repository PRIVACY.md URL.
             string? openedUrl = null;
@@ -1387,7 +1387,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
 
             // 3. Direct "Update all (1)" updates outdated Antigravity in place and shows a properly formatted Status Toast.
             await viewModel.Settings.UpdateAllAgentSkillsCommand.ExecuteAsync(null);
@@ -1923,7 +1923,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -2245,7 +2245,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
 
             // 4. Non-admin edits to Template Defaults optimization toggles hit ElevationRequired and revert cleanly,
             //    while keeping the user's DefaultDisableWindowsSecurity preference intact.
@@ -2285,6 +2285,175 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
     }
 
     [AvaloniaFact]
+    public async Task SettingsDefaultUsernameValidatesKeepsDraftAndSavesOnlyWhenApplied()
+    {
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+
+        SandvisorStateDocument seedState = CreateSeedState(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        var backend = new RecordingBackendClient(seedState)
+        {
+            HasAdminAccess = false,
+            AdminSessionRequestHandler = _ => Task.FromResult(false),
+        };
+        backend.CustomHandler = (req, _) => Task.FromResult<IpcResponse?>(
+            req.Command == IpcCommands.UpdateSettings
+                && !backend.HasAdminAccess
+                && !string.Equals(
+                    req.Settings?.TemplateGuestUsername,
+                    backend.CurrentState.Settings.TemplateGuestUsername,
+                    StringComparison.Ordinal)
+                ? new IpcResponse(
+                    req.RequestId,
+                    Success: false,
+                    ErrorMessage: "Elevation required.",
+                    ErrorCode: IpcErrorCodes.ElevationRequired,
+                    HasAdminAccess: false)
+                : null);
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+            TextBox usernameBox = Assert.IsType<TextBox>(settingsView.FindControl<TextBox>("TemplateGuestUsernameTextBox"));
+            Button applyButton = Assert.IsType<Button>(settingsView.FindControl<Button>("TemplateGuestUsernameApplyButton"));
+            TextBlock errorText = Assert.IsType<TextBlock>(settingsView.FindControl<TextBlock>("TemplateGuestUsernameErrorText"));
+
+            void TypeUsername(string text)
+            {
+                usernameBox.Focus();
+                usernameBox.SelectAll();
+                window.KeyTextInput(text);
+                PumpUi(window);
+            }
+
+            int CountSettingsRequests() => backend.SentRequests.Count(static r => r.Command == IpcCommands.UpdateSettings);
+
+            void CaptureRow(string fileName, int minWidth = 900, int minHeight = 600)
+            {
+                if (!string.IsNullOrWhiteSpace(captureDir))
+                {
+                    PumpUi(window);
+                    settingsView.FindControl<Border>("TemplateDisableSmartAppControlRow")!.BringIntoView();
+                    viewModel.Notifications.Clear();
+                    CaptureIfRequested(window, captureDir, fileName, minWidth, minHeight);
+                }
+            }
+
+            Assert.Equal("admin", usernameBox.Text);
+            Assert.False(applyButton.IsEffectivelyEnabled);
+            CaptureRow("default-username-saved-zh-light.png");
+
+            // 1. An unusable name shows the reason in the row and never reaches the service.
+            TypeUsername("沙盒用户");
+            Assert.False(errorText.IsVisible);
+            window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+            PumpUi(window);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            Assert.True(errorText.IsVisible);
+            Assert.Equal(0, CountSettingsRequests());
+            CaptureRow("default-username-invalid-zh-light.png");
+
+            // 2. Typing is only a draft: it clears the error, sends nothing, and survives both a background
+            //    refresh with other changed settings and an unrelated setting being saved.
+            TypeUsername("casey");
+            Assert.False(errorText.IsVisible);
+            Assert.True(applyButton.IsEffectivelyEnabled);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            Assert.Equal(0, CountSettingsRequests());
+            CaptureRow("default-username-draft-zh-light.png");
+
+            viewModel.Settings.DefaultDisableWindowsSecurity = false;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            backend.UpdateState(static state => state with
+            {
+                Settings = state.Settings with { TemplateTrimBackgroundServices = false },
+            });
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.False(viewModel.Settings.TemplateTrimBackgroundServices);
+            Assert.Equal("admin", backend.CurrentState.Settings.TemplateGuestUsername);
+            Assert.Equal("casey", usernameBox.Text);
+            Assert.True(applyButton.IsEffectivelyEnabled);
+
+            // 3. Declining the administrator prompt restores the saved username.
+            window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.Equal("admin", usernameBox.Text);
+            Assert.Equal("admin", backend.CurrentState.Settings.TemplateGuestUsername);
+
+            // 4. With administrator access the applied name is saved, and clearing the box restores the default.
+            backend.HasAdminAccess = true;
+            await viewModel.RefreshStateAsync();
+            TypeUsername("casey");
+            applyButton.Command!.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.Equal("casey", backend.CurrentState.Settings.TemplateGuestUsername);
+            Assert.False(applyButton.IsEffectivelyEnabled);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                CaptureRow("default-username-custom-zh-dark.png");
+                TypeUsername("Administrator");
+                viewModel.Settings.SaveTemplateGuestUsernameCommand.Execute(null);
+                CaptureRow("default-username-invalid-zh-dark.png");
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                double originalWidth = window.Width;
+                double originalHeight = window.Height;
+                window.Width = 820;
+                window.Height = 560;
+                foreach ((string language, string suffix) in new[]
+                {
+                    (SandvisorLocalizer.EnglishLanguageCode, "en"),
+                    (SandvisorLocalizer.JapaneseLanguageCode, "ja"),
+                    (SandvisorLocalizer.TraditionalChineseLanguageCode, "zh-tw"),
+                })
+                {
+                    SandvisorLocalizer.SetLanguage(language);
+                    CaptureRow($"default-username-invalid-{suffix}-compact-light.png", minWidth: 800, minHeight: 540);
+                }
+
+                window.Width = originalWidth;
+                window.Height = originalHeight;
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+                PumpUi(window);
+            }
+
+            usernameBox.Text = string.Empty;
+            viewModel.Settings.SaveTemplateGuestUsernameCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.Equal("admin", backend.CurrentState.Settings.TemplateGuestUsername);
+            Assert.Equal("admin", usernameBox.Text);
+
+            viewModel.Settings.SearchQuery = "用户名";
+            PumpUi(window);
+            Assert.True(viewModel.Settings.Search.ShowTemplateGuestUsername);
+            Assert.True(viewModel.Settings.Search.ShowSectionTemplateDefaults);
+            Assert.False(viewModel.Settings.Search.ShowTemplateTrimBackgroundServices);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
     public async Task SettingsDetectionRowsSearchAndRulePacksAiModelsModalsWorkEndToEnd()
     {
         SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
@@ -2305,7 +2474,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
 
             // 1. All 4 S2 Behavior Analysis rows render cleanly and total Settings search row count is 44.
-            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
             Border detectionRulesRow = Assert.IsType<Border>(settingsView.FindControl<Border>("DetectionRulesSettingsRow"));
             Border liveDecisionRow = Assert.IsType<Border>(settingsView.FindControl<Border>("LiveDecisionModelSettingsRow"));
             Border analysisModelRow = Assert.IsType<Border>(settingsView.FindControl<Border>("AnalysisModelSettingsRow"));
@@ -2350,7 +2519,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
 
             // 3. Open RulePacksModalView via Manage button, inspect JSON preview, toggle a pack, and close.
             Button manageRulesBtn = Assert.IsType<Button>(settingsView.FindControl<Button>("ManageDetectionRulesButton"));
@@ -2532,7 +2701,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
         }
         finally
         {
@@ -2753,7 +2922,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
 
             // 6. AI Models modal Privacy disclosure no longer contains a duplicate proxy input box.
             await viewModel.Settings.RefreshDetectionConfigSummaryAsync();

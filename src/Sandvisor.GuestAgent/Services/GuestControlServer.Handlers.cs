@@ -404,7 +404,7 @@ public sealed partial class GuestControlServer
             {
                 GuestBackgroundHardening.WindowsSecurityPolicyApplyResult result =
                     GuestBackgroundHardening.ApplyWindowsSecurityPolicyLiveBestEffort(
-                        SandvisorConstants.DefaultGuestUsername,
+                        _guestUsername,
                         request.DisableWindowsSecurity.Value,
                         _telemetryCollector,
                         cancellationToken);
@@ -638,7 +638,7 @@ public sealed partial class GuestControlServer
         }
 
         return IsGuestServiceRuntime
-            ? GuestProfileInitializer.TryGetResolvedProfilePath(SandvisorConstants.DefaultGuestUsername)
+            ? GuestProfileInitializer.TryGetResolvedProfilePath(_guestUsername)
             : null;
     }
 

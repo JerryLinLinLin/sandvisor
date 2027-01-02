@@ -11,6 +11,7 @@ using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
 
 namespace Sandvisor.Core.Storage;
 
@@ -510,11 +511,18 @@ public sealed partial class BaseImageBuilder
             ? DefaultGuestLanguage
             : imageLanguage.Trim();
         TemplateProvisioningOptions effectiveOptions = provisioningOptions ?? new TemplateProvisioningOptions();
+        if (!GuestUsernamePolicy.TryNormalize(effectiveOptions.GuestUsername, out string guestUsername))
+        {
+            throw new ArgumentException(
+                $"Template username '{effectiveOptions.GuestUsername}' is not a supported Windows account name.",
+                nameof(provisioningOptions));
+        }
+
+        effectiveOptions = effectiveOptions with { GuestUsername = guestUsername };
 
         GuestEnvironmentLayout guestLayout = GuestEnvironmentLayoutGenerator.Generate();
         string provisionToken = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(5));
         string provisionScriptGuestPath = $@"C:\Windows\Temp\prov_{provisionToken}.cmd";
-        string guestUsername = SandvisorConstants.DefaultGuestUsername;
         string guestPassword = GenerateStrongGuestPassword();
 
         string unattendXml = BuildUnattendXml(
@@ -1315,6 +1323,10 @@ public sealed partial class BaseImageBuilder
         string inputLocale = string.Equals(effectiveLanguage, DefaultGuestLanguage, StringComparison.OrdinalIgnoreCase)
             ? "0409:00000409"
             : effectiveLanguage;
+        // Windows shows the display name on the Start menu and sign-in screen, so a chosen username must appear there.
+        string displayName = string.Equals(guestUsername, SandvisorConstants.DefaultGuestUsername, StringComparison.Ordinal)
+            ? "Local User"
+            : guestUsername;
 
         XNamespace ns = "urn:schemas-microsoft-com:unattend";
         XNamespace wcm = "http://schemas.microsoft.com/WMIConfig/2002/State";
@@ -1402,7 +1414,7 @@ public sealed partial class BaseImageBuilder
                                     ns + "LocalAccount",
                                     new XAttribute(wcm + "action", "add"),
                                     new XElement(ns + "Name", guestUsername),
-                                    new XElement(ns + "DisplayName", "Local User"),
+                                    new XElement(ns + "DisplayName", displayName),
                                     new XElement(ns + "Description", "Local administrator account"),
                                     new XElement(ns + "Group", "Administrators"),
                                     new XElement(
@@ -1495,7 +1507,6 @@ public sealed partial class BaseImageBuilder
         Directory.CreateDirectory(scriptsDir);
 
         string setupCompletePath = Path.Combine(scriptsDir, "SetupComplete.cmd");
-        string guestUser = SandvisorConstants.DefaultGuestUsername;
         string winFspDir = guestLayout.GuestWinFspInstallDirectory.TrimEnd('\\');
         string serviceBinPath = string.Join(
             " ",
@@ -1505,7 +1516,8 @@ public sealed partial class BaseImageBuilder
             $"--pipe {guestLayout.GuestRailTrackerPipeName}",
             $"--etw-session {guestLayout.GuestEtwSessionName}",
             $"--vpn-exe \\\"{guestLayout.GuestVpnTunnelExecutablePath}\\\"",
-            $"--vpn-adapter {guestLayout.GuestVpnAdapterName}");
+            $"--vpn-adapter {guestLayout.GuestVpnAdapterName}",
+            $"--user-name {effectiveOptions.GuestUsername}");
 
         List<string> provisionLines =
         [
@@ -1539,7 +1551,7 @@ public sealed partial class BaseImageBuilder
         provisionLines.Add(string.Create(
             CultureInfo.InvariantCulture,
             $"reg.exe add \"HKLM\\{GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix}{guestLayout.GuestAgentServiceName}\\Parameters\" /v {GuestBackgroundOptimizationPolicy.BackgroundTrimEnabledValueName} /t REG_DWORD /d {(effectiveOptions.TrimBackgroundServices ? 1 : 0)} /f >nul 2>&1"));
-        provisionLines.Add($"\"{guestLayout.GuestAgentExecutablePath}\" --init-policy --service-name {guestLayout.GuestAgentServiceName} >nul 2>&1");
+        provisionLines.Add($"\"{guestLayout.GuestAgentExecutablePath}\" --init-policy --service-name {guestLayout.GuestAgentServiceName} --user-name {effectiveOptions.GuestUsername} >nul 2>&1");
         provisionLines.Add("sc.exe config TermService start= auto >nul 2>&1");
         provisionLines.Add("netsh.exe advfirewall firewall delete rule name=\"Remote Desktop Service\" >nul 2>&1");
         provisionLines.Add("netsh.exe advfirewall firewall add rule name=\"Remote Desktop Service\" dir=in action=allow protocol=TCP localport=3389 >nul 2>&1");
@@ -1566,7 +1578,7 @@ public sealed partial class BaseImageBuilder
             "@echo off",
             "setlocal",
             $"call \"{provisionScriptGuestPath}\"",
-            $"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Set-LocalUser -Name '{guestUser}' -PasswordNeverExpires $true\" >nul 2>&1",
+            $"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Set-LocalUser -Name '{effectiveOptions.GuestUsername}' -PasswordNeverExpires $true\" >nul 2>&1",
             "del /f /q \"C:\\Windows\\Panther\\Unattend.xml\" >nul 2>&1",
             "del /f /q \"C:\\Windows\\Panther\\Unattend\\Unattend.xml\" >nul 2>&1",
             $"del /f /q \"{msiGuestPath}\" >nul 2>&1",
