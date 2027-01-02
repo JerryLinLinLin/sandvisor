@@ -875,13 +875,15 @@ public sealed class SandvisorConfigStore : IDisposable
             SandboxAppEntry entry = apps[i];
             if (string.Equals(entry.BoundPersistentSandboxId, deletedSandboxId, StringComparison.OrdinalIgnoreCase))
             {
+                AppLaunchModePreference launchMode = entry.LaunchMode == AppLaunchModePreference.Persistent
+                    ? AppLaunchModePreference.Ask
+                    : entry.LaunchMode;
                 updated ??= [.. apps];
                 updated[i] = entry with
                 {
                     BoundPersistentSandboxId = null,
-                    LaunchMode = entry.LaunchMode == AppLaunchModePreference.Persistent
-                        ? AppLaunchModePreference.Ask
-                        : entry.LaunchMode,
+                    LaunchMode = launchMode,
+                    ReclickMode = entry.ReclickMode.AlignTo(launchMode),
                     UpdatedAtUtc = DateTimeOffset.UtcNow,
                 };
             }

@@ -2188,6 +2188,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                     }
 
                     SandvisorGlobalSettings callerSettings = state.GetEffectiveSettingsForUser(caller.Sid);
+                    if (!string.IsNullOrWhiteSpace(launchRequest.AppId))
+                    {
+                        callerSettings = callerSettings.WithAppIsolationApplied();
+                    }
+
                     guestDropFolder = SandboxDeliveryPlanner.ResolveGuestDropFolder(
                         callerSettings.DefaultDropLocation,
                         GuestEnvironmentLayout.ResolveGuestUsername(template, baseImage));
@@ -2277,7 +2282,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                         SandboxProfile persisted = await CreateAutoPersistentSandboxAsync(
                             newSandboxId,
-                            state,
+                            callerSettings,
                             template,
                             normalizedTargetPaths,
                             resolvedTargets,
@@ -5032,7 +5037,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     private async Task<SandboxProfile> CreateAutoPersistentSandboxAsync(
         string sandboxId,
-        SandvisorStateDocument state,
+        SandvisorGlobalSettings ownerSettings,
         SoftwareTemplateRecord template,
         IReadOnlyList<string> targetPaths,
         IReadOnlyList<ResolvedTargetItem>? resolvedTargets,
@@ -5056,7 +5061,6 @@ internal sealed partial class SandboxRuntimeCoordinator
             targetPaths,
             null,
             null);
-        SandvisorGlobalSettings ownerSettings = state.GetEffectiveSettingsForUser(ownerSid);
         string resolvedName = !string.IsNullOrWhiteSpace(customDisplayName)
             ? customDisplayName.Trim()
             : SandboxDeliveryPlanner.DeriveDisplayName(targetPaths, template.Name);

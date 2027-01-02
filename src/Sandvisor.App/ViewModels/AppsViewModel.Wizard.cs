@@ -191,7 +191,7 @@ public sealed partial class AppsViewModel
     [NotifyPropertyChangedFor(nameof(IsWizardLifeAsk))]
     [NotifyPropertyChangedFor(nameof(IsWizardLifeTemp))]
     [NotifyPropertyChangedFor(nameof(IsWizardLifePersist))]
-    public partial AppLaunchModePreference WizardDefaultLaunchMode { get; set; } = AppLaunchModePreference.Ephemeral;
+    public partial AppLaunchModePreference WizardDefaultLaunchMode { get; set; }
 
     public bool IsWizardLifeAsk => WizardDefaultLaunchMode == AppLaunchModePreference.Ask;
 
@@ -559,12 +559,14 @@ public sealed partial class AppsViewModel
     /// </summary>
     private void ResetLaunchSetup()
     {
-        WizardDefaultLaunchMode = AppLaunchModePreference.Ephemeral;
-        WizardNetworkMode = _lastState?.Settings.DefaultNetworkMode ?? NetworkIsolationMode.InternetOnly;
-        _wizardCustomNetwork = null;
-        WizardBehaviorMonitoring = false; // Always OFF by default for Apps
-        WizardCreateDesktopShortcut = true;
-        WizardCreateStartMenuShortcut = true;
+        AppDefaultSettings defaults = AppDefaults;
+        NetworkProfileConfig network = DefaultAppNetwork;
+        WizardDefaultLaunchMode = defaults.LaunchMode;
+        WizardNetworkMode = network.Mode;
+        _wizardCustomNetwork = KeepCustomNetwork(network);
+        WizardBehaviorMonitoring = defaults.EnableBehaviorMonitoring;
+        WizardCreateDesktopShortcut = defaults.CreateDesktopShortcut;
+        WizardCreateStartMenuShortcut = defaults.CreateStartMenuShortcut;
     }
 
     [RelayCommand]
@@ -1538,9 +1540,12 @@ public sealed partial class AppsViewModel
                 LaunchTarget: invMatch?.LaunchTarget,
                 LaunchMode: reg.LaunchMode,
                 BoundPersistentSandboxId: existingUserApp?.BoundPersistentSandboxId,
-                ReclickMode: existingUserApp?.ReclickMode ?? AppReclickPreference.Ask,
+                ReclickMode: (existingUserApp?.ReclickMode ?? AppDefaults.ReclickMode).AlignTo(reg.LaunchMode),
                 Network: reg.Network,
                 EnableBehaviorMonitoring: reg.BehaviorMonitoring,
+                Gpu: existingUserApp?.Gpu,
+                Clipboard: existingUserApp?.Clipboard,
+                BorderAccentHex: existingUserApp?.BorderAccentHex,
                 IsHidden: false);
 
             IpcResponse saveResp = await _backend.UpsertSandboxAppAsync(appEntry, ct);
@@ -1802,12 +1807,12 @@ public sealed partial class AppsViewModel
                     catalogEntry?.NeedsLightBackdrop ?? false,
                     null,
                     false,
-                    AppLaunchModePreference.Ask,
+                    AppDefaults.LaunchMode,
                     null,
                     null,
-                    AppReclickPreference.Ask,
+                    AppDefaults.ReclickMode,
                     null,
-                    false,
+                    AppDefaults.EnableBehaviorMonitoring,
                     null,
                     null,
                     null,
@@ -1859,7 +1864,7 @@ public sealed partial class AppsViewModel
                     reg.LaunchMode,
                     null,
                     null,
-                    AppReclickPreference.Ask,
+                    AppDefaults.ReclickMode.AlignTo(reg.LaunchMode),
                     reg.Network,
                     reg.BehaviorMonitoring,
                     null,

@@ -215,6 +215,11 @@ public sealed partial class MainViewModel
         return OpenCustomNetworkDialogAsync(currentProfile, Settings.ApplyTemplateCustomNetwork);
     }
 
+    private Task OnSettingsRequestOpenAppCustomNetworkDialogAsync(NetworkProfileConfig? currentProfile)
+    {
+        return OpenCustomNetworkDialogAsync(currentProfile, Settings.ApplyAppCustomNetwork);
+    }
+
     private async Task OpenCustomNetworkDialogAsync(
         NetworkProfileConfig? initialConfig,
         Action<NetworkProfileConfig> onApply)

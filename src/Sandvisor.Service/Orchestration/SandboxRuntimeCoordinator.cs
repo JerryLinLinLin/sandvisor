@@ -14,6 +14,7 @@ using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.Software;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
 using Sandvisor.Service.Diagnostics;
@@ -1220,13 +1221,15 @@ internal sealed partial class SandboxRuntimeCoordinator
         bool isAdmin,
         out bool hasOtherUsersRunning,
         out bool hasActiveTemplateMaintenance,
-        out bool hasRestartingTemplateMaintenance)
+        out bool hasRestartingTemplateMaintenance,
+        IReadOnlyList<SandboxAppEntry>? savedApps = null)
     {
         ArgumentNullException.ThrowIfNull(caller);
 
         hasOtherUsersRunning = false;
         hasActiveTemplateMaintenance = false;
         hasRestartingTemplateMaintenance = false;
+        Dictionary<string, string> savedIdsByAutoId = SandboxAppIdentity.MapAutoIdsToSavedApps(savedApps, caller.Sid);
         var results = new List<RunningSandboxInfo>(_runningSessions.Count);
         foreach (ActiveSandboxSession session in _runningSessions.Values)
         {
@@ -1252,9 +1255,15 @@ internal sealed partial class SandboxRuntimeCoordinator
                 hasOtherUsersRunning = true;
             }
 
-            if (isAdmin || ownedByCaller)
+            if (ownedByCaller)
             {
-                results.Add(session.ToRunningInfo());
+                results.Add(SandboxAppIdentity.WithSavedAppIds(session.ToRunningInfo(), savedIdsByAutoId));
+            }
+            else if (isAdmin)
+            {
+                // An auto ID is the same for every Windows user. Without the IDs, this sandbox cannot count as a running
+                // instance of the administrator's own app.
+                results.Add(session.ToRunningInfo() with { LaunchedAppId = null, ActiveAppIds = null });
             }
         }
 

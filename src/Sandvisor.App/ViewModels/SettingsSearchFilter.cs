@@ -10,7 +10,7 @@ namespace Sandvisor.App.ViewModels;
 /// </summary>
 public sealed partial class SettingsSearchFilter : ObservableObject
 {
-    private const int TotalSettingsRowCount = 45;
+    private const int TotalSettingsRowCount = 51;
 
     // Both model rows lead to the same kind of setup, so a search for a provider or an API key shows both.
     private const string ModelSetupKeywords =
@@ -44,6 +44,15 @@ public sealed partial class SettingsSearchFilter : ObservableObject
     [ObservableProperty] public partial bool ShowGracePeriod { get; set; } = true;
     [ObservableProperty] public partial bool ShowDefaultDisableWindowsSecurity { get; set; } = true;
     [ObservableProperty] public partial bool ShowSectionSandboxDefaults { get; set; } = true;
+
+    // Section 2B: App Defaults
+    [ObservableProperty] public partial bool ShowAppLaunchMode { get; set; } = true;
+    [ObservableProperty] public partial bool ShowAppReclick { get; set; } = true;
+    [ObservableProperty] public partial bool ShowAppIsolation { get; set; } = true;
+    [ObservableProperty] public partial bool ShowAppMonitoring { get; set; } = true;
+    [ObservableProperty] public partial bool ShowAppDesktopShortcut { get; set; } = true;
+    [ObservableProperty] public partial bool ShowAppStartMenuShortcut { get; set; } = true;
+    [ObservableProperty] public partial bool ShowSectionAppDefaults { get; set; } = true;
 
     // Section 3: Template Defaults
     [ObservableProperty] public partial bool ShowTemplateResources { get; set; } = true;
@@ -91,6 +100,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
     [ObservableProperty] public partial bool IsGeneralFirstVisible { get; set; } = true;
     [ObservableProperty] public partial bool IsIntegrationsFirstVisible { get; set; }
     [ObservableProperty] public partial bool IsSandboxDefaultsFirstVisible { get; set; }
+    [ObservableProperty] public partial bool IsAppDefaultsFirstVisible { get; set; }
     [ObservableProperty] public partial bool IsTemplateDefaultsFirstVisible { get; set; }
     [ObservableProperty] public partial bool IsBehaviorAnalysisFirstVisible { get; set; }
     [ObservableProperty] public partial bool IsSystemFirstVisible { get; set; }
@@ -166,6 +176,37 @@ public sealed partial class SettingsSearchFilter : ObservableObject
             || ShowDefaultBorderColor
             || ShowGracePeriod
             || ShowDefaultDisableWindowsSecurity;
+
+        // Section 2B: App Defaults
+        string secApps = $"{loc.SettingsSectionAppDefaults} app defaults 应用 默认配置 應用程式 アプリ";
+        ShowAppLaunchMode = Matches(
+            terms,
+            secApps,
+            loc.SettingsAppRunModeLabel,
+            $"{loc.AppsSettingsRunModeAsk} {loc.AppsSettingsRunModeTemp} {loc.AppsSettingsRunModePersist} {loc.TipSettingsAppRunMode} run mode ask temporary persistent sandbox 运行模式 每次询问 临时沙盒 永久沙盒");
+        ShowAppReclick = Matches(
+            terms,
+            secApps,
+            loc.AppsSettingsReclick,
+            $"{loc.AppsSettingsReclickAsk} {loc.AppsSettingsReclickFocus} {loc.AppsSettingsReclickNewInstance} {loc.AppsSettingsReclickSameWindow} running again switch new instance 再次点击 切换 新实例");
+        ShowAppIsolation = Matches(
+            terms,
+            secApps,
+            loc.SettingsAppIsolationLabel,
+            $"{loc.SettingsAppIsolationFollow} {loc.SettingsAppIsolationSeparate} {loc.TipSettingsAppIsolation} {loc.SettingsDefaultNetworkLabel} {loc.SettingsDefaultClipboardLabel} {loc.SettingsDefaultGpuLabel} {loc.SettingsDefaultBorderColorLabel} isolation separate network offline vpn bridge clipboard gpu graphics border color 隔离 单独 网络 断网 剪贴板 显卡 边框 颜色");
+        ShowAppMonitoring = Matches(
+            terms,
+            secApps,
+            loc.SettingsEnableBehaviorMonitoringLabel,
+            $"{loc.TipSettingsAppMonitoring} behavior monitoring telemetry 行为监视 行为分析");
+        ShowAppDesktopShortcut = Matches(terms, secApps, loc.AppsSettingsDesktopShortcut, $"{loc.TipSettingsAppDesktopShortcut} desktop shortcut 桌面 快捷方式");
+        ShowAppStartMenuShortcut = Matches(terms, secApps, loc.SettingsAppStartMenuShortcutLabel, "start menu shortcut 开始菜单 快捷方式");
+        ShowSectionAppDefaults = ShowAppLaunchMode
+            || ShowAppReclick
+            || ShowAppIsolation
+            || ShowAppMonitoring
+            || ShowAppDesktopShortcut
+            || ShowAppStartMenuShortcut;
 
         // Section 3: Template Defaults
         string secTemplate = $"{loc.SettingsSectionTemplateDefaults} template defaults editor 模板编辑 软件模板 模板 範本 テンプレート";
@@ -300,6 +341,12 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         if (ShowDefaultBorderColor) { matches++; }
         if (ShowGracePeriod) { matches++; }
         if (ShowDefaultDisableWindowsSecurity) { matches++; }
+        if (ShowAppLaunchMode) { matches++; }
+        if (ShowAppReclick) { matches++; }
+        if (ShowAppIsolation) { matches++; }
+        if (ShowAppMonitoring) { matches++; }
+        if (ShowAppDesktopShortcut) { matches++; }
+        if (ShowAppStartMenuShortcut) { matches++; }
         if (ShowTemplateResources) { matches++; }
         if (ShowTemplateNetwork) { matches++; }
         if (ShowTemplateClipboard) { matches++; }
@@ -363,6 +410,14 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowDefaultDisableWindowsSecurity = true;
         ShowSectionSandboxDefaults = true;
 
+        ShowAppLaunchMode = true;
+        ShowAppReclick = true;
+        ShowAppIsolation = true;
+        ShowAppMonitoring = true;
+        ShowAppDesktopShortcut = true;
+        ShowAppStartMenuShortcut = true;
+        ShowSectionAppDefaults = true;
+
         ShowTemplateResources = true;
         ShowTemplateNetwork = true;
         ShowTemplateClipboard = true;
@@ -413,6 +468,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         IsGeneralFirstVisible = ClaimFirst(ShowSectionGeneral, ref seenFirst);
         IsIntegrationsFirstVisible = ClaimFirst(ShowSectionIntegrations, ref seenFirst);
         IsSandboxDefaultsFirstVisible = ClaimFirst(ShowSectionSandboxDefaults, ref seenFirst);
+        IsAppDefaultsFirstVisible = ClaimFirst(ShowSectionAppDefaults, ref seenFirst);
         IsTemplateDefaultsFirstVisible = ClaimFirst(ShowSectionTemplateDefaults, ref seenFirst);
         IsBehaviorAnalysisFirstVisible = ClaimFirst(ShowSectionBehaviorAnalysis, ref seenFirst);
         IsSystemFirstVisible = ClaimFirst(ShowSectionSystem, ref seenFirst);

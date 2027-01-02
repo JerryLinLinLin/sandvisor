@@ -17,6 +17,7 @@ using Sandvisor.App.Views;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.Software;
 using Sandvisor.Tests.Helpers;
 using Sandvisor.Tests.Helpers.Ui;
 using Sandvisor.UI.Controls;
@@ -837,7 +838,7 @@ public sealed class ContextMenuUiTests : AvaloniaUiTestBase
         };
 
         string chromeAppKey = GuestAppLaunchTargetValidator.ResolveCanonicalAppKey("Google.Chrome", "Google Chrome");
-        string chromeAppId = AppsViewModel.BuildAutoAppId(cleanTpl.Id, chromeAppKey);
+        string chromeAppId = SandboxAppIdentity.BuildAutoAppId(cleanTpl.Id, chromeAppKey);
 
         SandboxAppEntry chromeEntry = new(
             Id: chromeAppId,

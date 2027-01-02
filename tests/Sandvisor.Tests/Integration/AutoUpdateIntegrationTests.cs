@@ -1197,7 +1197,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(51, viewModel.Settings.Search.MatchCount);
 
             // 7. Error -> Retry stays open through UpdatePhase.Checking and recovers cleanly into Available + loads notes.
             fakeUpdater.Push(new UpdateStateSnapshot(

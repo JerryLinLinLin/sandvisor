@@ -16,6 +16,7 @@ using Sandvisor.App.Views;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.Software;
 using Sandvisor.Tests.Helpers;
 using Sandvisor.Tests.Helpers.Ui;
 using Xunit;
@@ -505,6 +506,166 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             AppShortcutManifestStore.RemoveAllTrackedAppShortcuts(shortcutsRoot, programsDir, desktopDir);
             Assert.False(File.Exists(status.DesktopShortcutPath));
             Assert.True(File.Exists(hostChromeLnk));
+        }
+        finally
+        {
+            window.Close();
+            TestFsHelpers.CleanupDirectory(_tempRoot);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task AppDefaultsApplyToUnsavedAndNewAppsAndLeaveSavedAppsAlone()
+    {
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        if (Application.Current is not null)
+        {
+            Application.Current.RequestedThemeVariant = ThemeVariant.Light;
+        }
+
+        var vpn = new NetworkProfileConfig(NetworkIsolationMode.VpnTunnel, VpnAdapterId: "{11111111-1111-1111-1111-111111111111}", VpnAdapterName: "wg0");
+        (SandvisorStateDocument state, List<RunningSandboxInfo> running) = CreateAppsSeedState("en-US");
+        var ownGpu = new GpuSettings(GpuMode.Default);
+        state = state with
+        {
+            Settings = state.Settings with
+            {
+                DefaultNetworkMode = NetworkIsolationMode.AirGapped,
+                AppDefaults = new AppDefaultSettings(
+                    LaunchMode: AppLaunchModePreference.Persistent,
+                    ReclickMode: AppReclickPreference.OpenWindowInSameSandbox,
+                    EnableBehaviorMonitoring: true,
+                    CreateDesktopShortcut: false,
+                    UseSeparateIsolation: true,
+                    Isolation: new AppIsolationDefaults(
+                        NetworkIsolationMode.VpnTunnel,
+                        vpn,
+                        ClipboardMode.Bidirectional,
+                        GpuMode.Disabled,
+                        "#0F766E")),
+            },
+            Apps = [.. state.Apps!.Select(app => app.DisplayName == "Google Chrome"
+                ? app with { Gpu = ownGpu, Clipboard = ClipboardMode.HostToGuestOnly, BorderAccentHex = "#4338CA" }
+                : app)],
+        };
+        var backend = new RecordingBackendClient(state, running);
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail, appShortcutService: CreateIsolatedShortcutService());
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateAppsCommand.Execute(null);
+            PumpUi(window);
+            AssignTestIcons(viewModel.Apps.AllApps);
+            PumpUi(window);
+
+            // 1. An app the user never changed follows the defaults without looking like one with its own choice.
+            AppLauncherTileViewModel notepad = viewModel.Apps.AllApps.Single(a => a.DisplayName == "Notepad++");
+            AppLauncherTileViewModel chrome = viewModel.Apps.AllApps.Single(a => a.DisplayName == "Google Chrome");
+            Assert.Equal(AppLaunchModePreference.Persistent, notepad.LaunchMode);
+            Assert.True(notepad.EnableBehaviorMonitoring);
+            Assert.False(notepad.HasRememberedChoice);
+            Assert.Equal(AppLaunchModePreference.Ephemeral, chrome.LaunchMode);
+            Assert.False(chrome.EnableBehaviorMonitoring);
+            CaptureIfRequested(window, screenshotDir, "app_defaults_tiles_light.png");
+
+            // 2. Its settings show the values a new sandbox gets, and no sandbox of another app. Saving keeps the VPN adapter.
+            viewModel.Apps.OpenAppSettingsCommand.Execute(notepad);
+            PumpUi(window);
+            Assert.Equal(NetworkIsolationMode.VpnTunnel, viewModel.Apps.SettingsNetworkMode);
+            Assert.Equal(ClipboardMode.Bidirectional, viewModel.Apps.SettingsSelectedClipboard?.Value);
+            Assert.Equal("#0F766E", Assert.Single(viewModel.Apps.SettingsBorderSwatches, static swatch => swatch.IsSelected).Hex);
+            viewModel.Apps.SetSettingsModeTempCommand.Execute(null);
+            viewModel.Apps.SetSettingsModePersistCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Apps.ShowSettingsBoundSandboxPicker);
+            Assert.True(viewModel.Apps.SettingsBoundSandbox?.IsNewSandbox);
+            CaptureIfRequested(window, screenshotDir, "app_defaults_app_settings_light.png");
+            await viewModel.Apps.SaveAppSettingsCommand.ExecuteAsync(null);
+            PumpUi(window);
+            SandboxAppEntry savedNotepad = backend.CurrentState.Apps!.Single(a => a.DisplayName == "Notepad++");
+            Assert.Equal("wg0", savedNotepad.Network?.VpnAdapterName);
+            Assert.Null(savedNotepad.BoundPersistentSandboxId);
+
+            // 3. Opening an unsaved app creates its persistent sandbox once and saves it for the app. The service fills in
+            //    the isolation defaults, so the request names none.
+            AppLauncherTileViewModel sevenZip = viewModel.Apps.AllApps.Single(a => a.DisplayName == "7-Zip");
+            await viewModel.Apps.ClickAppCommand.ExecuteAsync(sevenZip);
+            PumpUi(window);
+            Assert.False(viewModel.Apps.IsFirstLaunchModalOpen);
+            LaunchSandboxRequest launch = backend.SentRequests.Last(static r => r.Command == IpcCommands.LaunchSandbox).Launch!;
+            Assert.Equal(LifecycleMode.Persistent, launch.LifecycleMode);
+            Assert.Null(launch.SandboxId);
+            Assert.Null(launch.NetworkOverride);
+            Assert.Null(launch.ClipboardOverride);
+            SandboxAppEntry savedSevenZip = backend.CurrentState.Apps!.Single(a => a.DisplayName == "7-Zip");
+            Assert.Equal(sevenZip.BoundPersistentSandboxId, savedSevenZip.BoundPersistentSandboxId);
+            Assert.Contains(backend.CurrentState.Sandboxes, sandbox => sandbox.Id == savedSevenZip.BoundPersistentSandboxId);
+
+            // 4. Its settings show what this sandbox uses. Changing only the name leaves the sandbox as it is.
+            string? ownSandboxId = savedSevenZip.BoundPersistentSandboxId;
+            backend.UpdateState(current => current with
+            {
+                Sandboxes = [.. current.Sandboxes.Select(sandbox => sandbox.Id == ownSandboxId
+                    ? sandbox with { Network = new NetworkProfileConfig(NetworkIsolationMode.AirGapped), BorderAccentHex = "#475569" }
+                    : sandbox)],
+            });
+            await viewModel.RefreshStateAsync();
+            sevenZip = viewModel.Apps.AllApps.Single(a => a.DisplayName == "7-Zip");
+            viewModel.Apps.OpenAppSettingsCommand.Execute(sevenZip);
+            PumpUi(window);
+            Assert.Equal(ownSandboxId, viewModel.Apps.SettingsBoundSandbox?.SandboxId);
+            Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.Apps.SettingsNetworkMode);
+            Assert.Equal("#475569", viewModel.Apps.SettingsBorderAccentHex);
+            viewModel.Apps.SettingsDisplayName = "7-Zip Archive";
+            await viewModel.Apps.SaveAppSettingsCommand.ExecuteAsync(null);
+            PumpUi(window);
+            savedSevenZip = backend.CurrentState.Apps!.Single(a => a.DisplayName == "7-Zip Archive");
+            Assert.Equal(ownSandboxId, savedSevenZip.BoundPersistentSandboxId);
+            Assert.Null(savedSevenZip.Network);
+            Assert.Null(savedSevenZip.BorderAccentHex);
+
+            // In another sandbox, the app still uses what its settings showed. It must not get that sandbox's network instead.
+            viewModel.Apps.OpenAppSettingsCommand.Execute(viewModel.Apps.AllApps.Single(a => a.DisplayName == "7-Zip Archive"));
+            CompatiblePersistentSandboxOption otherSandbox = viewModel.Apps.SettingsSandboxOptions.First(
+                option => !option.IsNewSandbox && option.SandboxId != ownSandboxId);
+            viewModel.Apps.SettingsBoundSandbox = otherSandbox;
+            Assert.Equal(NetworkIsolationMode.AirGapped, viewModel.Apps.SettingsNetworkMode);
+            await viewModel.Apps.SaveAppSettingsCommand.ExecuteAsync(null);
+            PumpUi(window);
+            savedSevenZip = backend.CurrentState.Apps!.Single(a => a.DisplayName == "7-Zip Archive");
+            Assert.Equal(otherSandbox.SandboxId, savedSevenZip.BoundPersistentSandboxId);
+            Assert.Equal(NetworkIsolationMode.AirGapped, savedSevenZip.Network?.Mode);
+            Assert.Equal("#475569", savedSevenZip.BorderAccentHex);
+
+            // 5. The Add App wizard starts from the defaults. Adding an app again keeps the settings the wizard does not ask for.
+            viewModel.Apps.OpenAddAppWizardCommand.Execute(null);
+            PumpUi(window);
+            viewModel.Apps.WizardSelectedTemplate = viewModel.Apps.WizardTemplateOptions.Single(t => t.TemplateId == chrome.TemplateId);
+            viewModel.Apps.WizardStore.ToggleCardCommand.Execute(
+                viewModel.Apps.WizardStore.CuratedApps.Single(static card => card.WingetId == "Google.Chrome"));
+            viewModel.Apps.WizardGoNextCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(2, viewModel.Apps.WizardStep);
+            Assert.True(viewModel.Apps.IsWizardLifePersist);
+            Assert.Equal(NetworkIsolationMode.VpnTunnel, viewModel.Apps.WizardNetworkMode);
+            Assert.True(viewModel.Apps.WizardBehaviorMonitoring);
+            Assert.False(viewModel.Apps.WizardCreateDesktopShortcut);
+            Assert.True(viewModel.Apps.WizardCreateStartMenuShortcut);
+            CaptureIfRequested(window, screenshotDir, "app_defaults_wizard_light.png");
+
+            await viewModel.Apps.StartWizardInstallCommand.ExecuteAsync(null);
+            PumpUi(window);
+            SandboxAppEntry savedChrome = backend.CurrentState.Apps!.Single(a => a.DisplayName == "Google Chrome");
+            Assert.Equal(AppLaunchModePreference.Persistent, savedChrome.LaunchMode);
+            Assert.Equal("wg0", savedChrome.Network?.VpnAdapterName);
+            Assert.Equal(ownGpu, savedChrome.Gpu);
+            Assert.Equal(ClipboardMode.HostToGuestOnly, savedChrome.Clipboard);
+            Assert.Equal("#4338CA", savedChrome.BorderAccentHex);
         }
         finally
         {
@@ -2225,8 +2386,8 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
 
         string chromeAppKey = GuestAppLaunchTargetValidator.ResolveCanonicalAppKey("Google.Chrome", "Google Chrome");
         string vscodeAppKey = GuestAppLaunchTargetValidator.ResolveCanonicalAppKey("Microsoft.VisualStudioCode", "Visual Studio Code");
-        string chromeAppId = AppsViewModel.BuildAutoAppId(cleanTpl.Id, chromeAppKey);
-        string vscodeAppId = AppsViewModel.BuildAutoAppId(devTpl.Id, vscodeAppKey);
+        string chromeAppId = SandboxAppIdentity.BuildAutoAppId(cleanTpl.Id, chromeAppKey);
+        string vscodeAppId = SandboxAppIdentity.BuildAutoAppId(devTpl.Id, vscodeAppKey);
 
         SandboxAppEntry chromeEntry = new(
             Id: chromeAppId,

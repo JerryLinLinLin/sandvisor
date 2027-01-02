@@ -16,6 +16,7 @@ using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Skills;
+using Sandvisor.Core.Software;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Updates;
 using Sandvisor.Core.Virtualization;
@@ -2424,6 +2425,150 @@ public sealed class CliIntegrationTests : IAsyncDisposable
                 {
                 }
             }
+        }
+    }
+
+    [Fact]
+    public async Task AppRunReusesThePersistentSandboxItCreatedTheFirstTime()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var state = new SandvisorStateDocument(
+            SchemaVersion: 5,
+            Settings: new SandvisorGlobalSettings(
+                _tempRoot,
+                AppDefaults: new AppDefaultSettings(
+                    LaunchMode: AppLaunchModePreference.Persistent,
+                    ReclickMode: AppReclickPreference.OpenWindowInSameSandbox)),
+            BaseImages:
+            [
+                new BaseImageRecord(
+                    Id: "base-run",
+                    Name: "Win11 Base",
+                    EditionName: "Windows 11 Pro",
+                    VhdxPath: Path.Combine(_tempRoot, "base-run.vhdx"),
+                    VirtualSizeBytes: 64L * 1024 * 1024 * 1024,
+                    FileSizeBytes: 12L * 1024 * 1024 * 1024,
+                    GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                    ProtectedPasswordBase64: string.Empty,
+                    CreatedAtUtc: now,
+                    GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion),
+            ],
+            Templates:
+            [
+                new SoftwareTemplateRecord(
+                    Id: "tpl-run",
+                    Name: "Daily Apps",
+                    Description: "Daily apps",
+                    BaseImageId: "base-run",
+                    VhdxPath: Path.Combine(_tempRoot, "tpl-run.vhdx"),
+                    InstalledSoftware: ["Notepad++"],
+                    IsSealedReadOnly: true,
+                    CreatedAtUtc: now,
+                    UpdatedAtUtc: now,
+                    TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion,
+                    SoftwareInventory:
+                    [
+                        new TemplateSoftwareEntry(
+                            DisplayName: "Notepad++",
+                            WingetId: "Notepad++.Notepad++",
+                            LaunchTarget: new GuestAppLaunchTarget(GuestAppLaunchKind.Executable, @"C:\Program Files\Notepad++\notepad++.exe"),
+                            IsLaunchableGuiApp: true),
+                    ]),
+            ],
+            Sandboxes: []);
+        string autoId = SandboxAppIdentity.BuildAutoAppId("tpl-run", "Notepad++.Notepad++");
+        List<IpcRequest> requests = [];
+        SandboxAppEntry? savedDuringLaunch = null;
+
+        IpcResponse Respond(IpcRequest request, int index)
+        {
+            requests.Add(request);
+            switch (request.Command)
+            {
+                case IpcCommandNames.LaunchSandbox:
+                    if (savedDuringLaunch is not null)
+                    {
+                        state = state with { Apps = [savedDuringLaunch] };
+                    }
+
+                    return new IpcResponse(
+                        request.RequestId,
+                        Success: true,
+                        LaunchedSandbox: new RunningSandboxInfo(
+                            SandboxId: request.Launch!.SandboxId ?? "sbx-run-01",
+                            ComputeSystemId: "vm-run-01",
+                            Name: "Notepad++",
+                            LifecycleMode: request.Launch.LifecycleMode,
+                            State: SandboxInstanceState.Running,
+                            ActiveWindowCount: 1,
+                            ActiveProcessCount: 1,
+                            LocalRdpTunnelPort: 51234,
+                            BorderAccentHex: "#0066CC",
+                            GuestUsername: "admin",
+                            ProtectedPasswordBase64: null,
+                            StartedAtUtc: now));
+                case IpcCommandNames.UpsertSandboxApp:
+                    SandboxAppEntry saved = request.AppEntry!.Id.Length > 0
+                        ? request.AppEntry
+                        : request.AppEntry with { Id = "app-assigned-by-service" };
+                    state = state with { Apps = [saved] };
+                    return new IpcResponse(request.RequestId, Success: true, AppEntry: saved);
+                default:
+                    return new IpcResponse(request.RequestId, Success: true, State: state, RunningSandboxes: []);
+            }
+        }
+
+        await RunAppAsync("Notepad++", expectedRequests: 4);
+        LaunchSandboxRequest firstLaunch = Assert.Single(requests, static request => request.Launch is not null).Launch!;
+        Assert.Equal(LifecycleMode.Persistent, firstLaunch.LifecycleMode);
+        Assert.Null(firstLaunch.SandboxId);
+        SandboxAppEntry savedApp = Assert.Single(state.Apps!);
+        Assert.Equal("sbx-run-01", savedApp.BoundPersistentSandboxId);
+        Assert.Equal(string.Empty, Assert.Single(requests, static request => request.AppEntry is not null).AppEntry!.Id);
+
+        // The saved app has a new ID. A script that uses the first one still opens the same sandbox.
+        requests.Clear();
+        await RunAppAsync(autoId, expectedRequests: 2);
+        Assert.Equal("sbx-run-01", requests[^1].Launch!.SandboxId);
+
+        // The user saves the app as offline while it starts for the first time. That choice stays, in the same entry.
+        savedDuringLaunch = savedApp with
+        {
+            Id = "app-saved-in-ui",
+            BoundPersistentSandboxId = null,
+            Network = new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+        };
+        state = state with { Apps = null };
+        await RunAppAsync("Notepad++", expectedRequests: 4);
+        SandboxAppEntry bound = Assert.Single(state.Apps!);
+        Assert.Equal("app-saved-in-ui", bound.Id);
+        Assert.Equal("sbx-run-01", bound.BoundPersistentSandboxId);
+        Assert.Equal(NetworkIsolationMode.AirGapped, bound.Network?.Mode);
+
+        async Task RunAppAsync(string app, int expectedRequests)
+        {
+            string pipeName = $"sv-cli-app-run-{Guid.NewGuid():N}";
+            (int exitCode, _, string error) = await InvokeCliWithScriptedPipeAsync(
+                pipeName,
+                currentUserSid,
+                expectedRequests,
+                Respond,
+                args: ["app", "run", app, "--no-attach", "--json"],
+                envFactory: (stdout, stderr) => new CliRuntimeEnvironment(
+                    pipeName: pipeName,
+                    stdout: stdout,
+                    stderr: stderr,
+                    isInteractiveOverride: false,
+                    isElevatedOverride: false,
+                    sessionIdOverride: 1,
+                    userProfileDirectory: _tempRoot,
+                    currentDirectory: _tempRoot,
+                    getEnvironmentVariable: static _ => null),
+                cancellationToken: ct);
+            Assert.True(exitCode == CliExitCodes.Success, error);
+            Assert.True(string.IsNullOrWhiteSpace(error), error);
         }
     }
 

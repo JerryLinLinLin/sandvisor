@@ -470,7 +470,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             Assert.True(searchHeader.IsEffectivelyVisible);
             Assert.False(emptyState.IsEffectivelyVisible);
             Assert.False(viewModel.Settings.HasSearchQuery);
-            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(51, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -528,12 +528,13 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
             Assert.Equal(0.0, settingsScroll.Offset.Y, precision: 1);
 
-            // Cross-language search ("GPU" in Chinese UI matches Default GPU).
+            // Cross-language search ("GPU" in Chinese UI matches Default GPU and the isolation defaults for apps).
             viewModel.Settings.SearchQuery = "GPU";
             PumpUi(window);
-            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(2, viewModel.Settings.Search.MatchCount);
             Assert.True(viewModel.Settings.Search.ShowSectionSandboxDefaults);
             Assert.True(viewModel.Settings.Search.ShowDefaultGpu);
+            Assert.True(viewModel.Settings.Search.ShowAppIsolation);
             Assert.False(viewModel.Settings.Search.ShowSectionTemplateDefaults);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
@@ -577,7 +578,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.False(viewModel.Settings.HasSearchQuery);
             Assert.False(emptyState.IsEffectivelyVisible);
-            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(51, viewModel.Settings.Search.MatchCount);
             Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
 
             // Ctrl+F focuses the search input cleanly.
@@ -773,7 +774,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(51, viewModel.Settings.Search.MatchCount);
 
             // 3. Privacy Policy button opens exact Policy 10.5.1 repository PRIVACY.md URL.
             string? openedUrl = null;
@@ -1389,7 +1390,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(51, viewModel.Settings.Search.MatchCount);
 
             // 3. Direct "Update all (1)" updates outdated Antigravity in place and shows a properly formatted Status Toast.
             await viewModel.Settings.UpdateAllAgentSkillsCommand.ExecuteAsync(null);
@@ -1925,7 +1926,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(51, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -2242,12 +2243,12 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.SearchQuery = "GPU";
             PumpUi(window);
-            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(2, viewModel.Settings.Search.MatchCount);
             Assert.False(viewModel.Settings.Search.ShowDefaultDisableWindowsSecurity);
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(51, viewModel.Settings.Search.MatchCount);
 
             // 4. Non-admin edits to Template Defaults optimization toggles hit ElevationRequired and revert cleanly,
             //    while keeping the user's DefaultDisableWindowsSecurity preference intact.
@@ -2276,6 +2277,167 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.False(backend.CurrentState.Settings.TemplateTrimBackgroundServices);
             Assert.False(backend.CurrentState.Settings.TemplateDisableSmartAppControl);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task AppDefaultsSaveThemselvesAndKeepTheirIsolationWhileAppsFollowTheSandbox()
+    {
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+
+        SandvisorStateDocument seedState = CreateSeedState(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        var vpnAdapter = new HostVpnAdapterInfo(
+            Id: "{11111111-1111-1111-1111-111111111111}",
+            Name: "wg0",
+            Description: "WireGuard Tunnel",
+            IsUp: true,
+            IsLikelyVpn: true,
+            HasDefaultRoute: true,
+            Ipv4Address: "10.66.0.2");
+        var backend = new RecordingBackendClient(seedState with
+        {
+            Settings = seedState.Settings with { DefaultClipboardMode = ClipboardMode.HostToGuestOnly, DefaultBorderAccentHex = "#0F766E" },
+        })
+        {
+            HostVpnAdapters = [vpnAdapter],
+        };
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+            SettingsViewModel settings = viewModel.Settings;
+            SettingsView view = FindSingleDescendant<SettingsView>(window);
+            StackPanel isolationPanel = Assert.IsType<StackPanel>(view.FindControl<StackPanel>("AppIsolationPanel"));
+
+            // 1. Opening the page saves nothing. Apps follow the sandbox defaults until the user decides otherwise.
+            Assert.True(settings.IsAppModeAsk);
+            Assert.False(settings.UseSeparateAppIsolation);
+            Assert.False(isolationPanel.IsEffectivelyVisible);
+            Assert.Null(backend.CurrentState.Settings.AppDefaults);
+            ScrollToAppDefaults();
+            CaptureInBothThemes("app_defaults_settings_follow");
+
+            // 2. Each row saves itself. The choice for a running app follows the run mode.
+            settings.SetAppReclickNewCommand.Execute(null);
+            settings.SetAppModePersistCommand.Execute(null);
+            view.FindControl<ToggleButton>("AppMonitoringToggle")!.IsChecked = true;
+            view.FindControl<ToggleButton>("AppDesktopShortcutToggle")!.IsChecked = false;
+            AppDefaultSettings saved = await WaitForSaveAsync();
+            Assert.Equal(AppLaunchModePreference.Persistent, saved.LaunchMode);
+            Assert.Equal(AppReclickPreference.OpenWindowInSameSandbox, saved.ReclickMode);
+            Assert.True(saved.EnableBehaviorMonitoring);
+            Assert.False(saved.CreateDesktopShortcut);
+            Assert.True(saved.CreateStartMenuShortcut);
+            Assert.Null(saved.Isolation);
+
+            // 3. Separate values start from the sandbox defaults, so the switch itself changes nothing for the user.
+            settings.SeparateAppIsolationCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(isolationPanel.IsEffectivelyVisible);
+            saved = await WaitForSaveAsync();
+            Assert.Equal(ClipboardMode.HostToGuestOnly, saved.Isolation?.ClipboardMode);
+            Assert.Equal("#0F766E", saved.Isolation?.BorderAccentHex);
+
+            await settings.SetAppNetworkCustomCommand.ExecuteAsync(null);
+            PumpUi(window);
+            viewModel.CustomNetworkDialog.NetworkEditor.SelectedVpnAdapter = Assert.Single(
+                viewModel.CustomNetworkDialog.NetworkEditor.HostVpnAdapters,
+                adapter => adapter.Id == vpnAdapter.Id);
+            viewModel.CustomNetworkDialog.ApplyCommand.Execute(null);
+            PumpUi(window);
+            saved = await WaitForSaveAsync();
+            Assert.Equal(NetworkIsolationMode.VpnTunnel, saved.Isolation?.NetworkMode);
+            Assert.Equal("wg0", saved.Isolation?.CustomNetworkProfile?.VpnAdapterName);
+            Assert.Equal(seedState.Settings.DefaultNetworkMode, backend.CurrentState.Settings.DefaultNetworkMode);
+            ScrollToAppDefaults();
+            CaptureInBothThemes("app_defaults_settings_separate");
+
+            // 4. Following the sandbox again hides the values and keeps them, also after the app is started again.
+            settings.FollowSandboxIsolationCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(isolationPanel.IsEffectivelyVisible);
+            saved = await WaitForSaveAsync();
+            Assert.False(saved.UseSeparateIsolation);
+            Assert.Equal("wg0", saved.Isolation?.CustomNetworkProfile?.VpnAdapterName);
+            using (var restarted = new MainViewModel(backend, rail))
+            {
+                await restarted.RefreshStateAsync();
+                Assert.True(restarted.Settings.IsAppModePersist);
+                Assert.True(restarted.Settings.IsAppReclickNew);
+                Assert.True(restarted.Settings.AppBehaviorMonitoring);
+                Assert.False(restarted.Settings.AppDesktopShortcut);
+                Assert.False(restarted.Settings.UseSeparateAppIsolation);
+                restarted.Settings.SeparateAppIsolationCommand.Execute(null);
+                await restarted.Settings.WaitForPendingSaveAsync();
+            }
+
+            await viewModel.RefreshStateAsync();
+            Assert.True(settings.UseSeparateAppIsolation);
+            Assert.Equal("wg0", settings.AppCustomNetworkProfile?.VpnAdapterName);
+            PumpUi(window);
+
+            // 5. A search for a value inside the separate isolation shows its rows with the section.
+            settings.SearchQuery = "应用 边框";
+            PumpUi(window);
+            Assert.Equal(1, settings.Search.MatchCount);
+            Assert.True(isolationPanel.IsEffectivelyVisible);
+            Assert.False(settings.Search.ShowSectionSandboxDefaults);
+            Assert.False(settings.Search.ShowAppLaunchMode);
+            CaptureIfRequested(window, captureDir, "app_defaults_settings_search_light.png");
+            settings.ClearSearchCommand.Execute(null);
+            PumpUi(window);
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            window.Width = 820;
+            window.Height = 560;
+            PumpUi(window);
+            ScrollToAppDefaults();
+            CaptureIfRequested(window, captureDir, "app_defaults_settings_compact_en_light.png", minWidth: 800, minHeight: 540);
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.JapaneseLanguageCode);
+            PumpUi(window);
+            ScrollToAppDefaults();
+            CaptureIfRequested(window, captureDir, "app_defaults_settings_compact_ja_light.png", minWidth: 800, minHeight: 540);
+
+            async Task<AppDefaultSettings> WaitForSaveAsync()
+            {
+                await settings.WaitForPendingSaveAsync();
+                PumpUi(window);
+                return backend.CurrentState.Settings.EffectiveAppDefaults;
+            }
+
+            void ScrollToAppDefaults()
+            {
+                ScrollViewer scroll = Assert.IsType<ScrollViewer>(view.FindControl<ScrollViewer>("SettingsScrollViewer"));
+                TextBlock header = Assert.IsType<TextBlock>(view.FindControl<TextBlock>("AppDefaultsSectionHeader"));
+                Point? position = header.TranslatePoint(new Point(0, 0), scroll);
+                Assert.NotNull(position);
+                scroll.Offset = new Vector(0, scroll.Offset.Y + position.Value.Y - 20);
+                PumpUi(window);
+            }
+
+            void CaptureInBothThemes(string name)
+            {
+                CaptureIfRequested(window, captureDir, $"{name}_light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, $"{name}_dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
         }
         finally
         {
@@ -2475,8 +2637,8 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
 
-            // 1. All 4 detection and AI model rows render cleanly and total Settings search row count is 45.
-            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
+            // 1. All 4 detection and AI model rows render cleanly and total Settings search row count is 51.
+            Assert.Equal(51, viewModel.Settings.Search.MatchCount);
             Border detectionRulesRow = Assert.IsType<Border>(settingsView.FindControl<Border>("DetectionRulesSettingsRow"));
             Border liveDecisionRow = Assert.IsType<Border>(settingsView.FindControl<Border>("LiveDecisionModelSettingsRow"));
             Border analysisModelRow = Assert.IsType<Border>(settingsView.FindControl<Border>("AnalysisModelSettingsRow"));
@@ -2527,7 +2689,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(51, viewModel.Settings.Search.MatchCount);
 
             // 3. Open RulePacksModalView via Manage button, inspect JSON preview, toggle a pack, and close.
             Button manageRulesBtn = Assert.IsType<Button>(settingsView.FindControl<Button>("ManageDetectionRulesButton"));
@@ -2662,7 +2824,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(51, viewModel.Settings.Search.MatchCount);
         }
         finally
         {
@@ -2883,7 +3045,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(45, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(51, viewModel.Settings.Search.MatchCount);
         }
         finally
         {

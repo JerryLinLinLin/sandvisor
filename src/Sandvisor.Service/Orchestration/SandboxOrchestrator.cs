@@ -1300,7 +1300,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             isAdmin,
             out bool hasOtherUsersRunning,
             out bool hasActiveTemplateMaintenance,
-            out bool hasRestartingTemplateMaintenance);
+            out bool hasRestartingTemplateMaintenance,
+            state.Apps);
 
         bool hasOtherUsersPersisted = false;
         if (!isAdmin)

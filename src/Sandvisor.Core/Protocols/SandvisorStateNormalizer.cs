@@ -439,6 +439,11 @@ public static class SandvisorStateNormalizer
             return false;
         }
 
+        if (!TryValidateAppDefaults(settings.AppDefaults, out errorMessage))
+        {
+            return false;
+        }
+
         if (!string.IsNullOrWhiteSpace(settings.DefaultTemplateId)
             && !ResourceIdValidator.IsValidId(settings.DefaultTemplateId.Trim()))
         {
@@ -509,6 +514,7 @@ public static class SandvisorStateNormalizer
             HostCustomProxyUrl = normalizedHostCustomProxyUrl,
             AllowPrivateLanHostProxy = normalizedHostCustomProxyUrl is not null && settings.AllowPrivateLanHostProxy,
             TemplateGuestUsername = templateGuestUsername,
+            AppDefaults = NormalizeAppDefaults(settings.AppDefaults),
         };
         return true;
     }
@@ -639,6 +645,7 @@ public static class SandvisorStateNormalizer
         NetworkProfileConfig? resolvedTemplateCustomNetwork = settings.TemplateCustomNetworkProfile is null
             ? null
             : NetworkProfilePolicyValidator.SanitizeNetworkProfileForLoad(settings.TemplateCustomNetworkProfile);
+        AppDefaultSettings? resolvedAppDefaults = NormalizeAppDefaults(settings.AppDefaults);
         NormalizeHostProxySettings(
             settings.HostProxyMode,
             settings.HostCustomProxyUrl,
@@ -670,6 +677,7 @@ public static class SandvisorStateNormalizer
             && resolvedHomeFileDeliveryMode == settings.HomeFileDeliveryMode
             && ReferenceEquals(resolvedDefaultCustomNetwork, settings.DefaultCustomNetworkProfile)
             && ReferenceEquals(resolvedTemplateCustomNetwork, settings.TemplateCustomNetworkProfile)
+            && ReferenceEquals(resolvedAppDefaults, settings.AppDefaults)
             && resolvedHostProxyMode == settings.HostProxyMode
             && string.Equals(resolvedHostCustomProxyUrl, settings.HostCustomProxyUrl, StringComparison.Ordinal)
             && resolvedAllowPrivateLanHostProxy == settings.AllowPrivateLanHostProxy
@@ -706,6 +714,7 @@ public static class SandvisorStateNormalizer
             HostCustomProxyUrl = resolvedHostCustomProxyUrl,
             AllowPrivateLanHostProxy = resolvedAllowPrivateLanHostProxy,
             TemplateGuestUsername = resolvedTemplateGuestUsername,
+            AppDefaults = resolvedAppDefaults,
         };
     }
 
@@ -824,6 +833,9 @@ public static class SandvisorStateNormalizer
                 : incoming.HostCustomProxyUrl.Trim(),
             AllowPrivateLanHostProxy: !string.IsNullOrWhiteSpace(incoming.HostCustomProxyUrl) && incoming.AllowPrivateLanHostProxy
                 ? true
+                : null,
+            AppDefaults: !AreAppDefaultsEquivalent(incoming.AppDefaults, machineBase.AppDefaults)
+                ? incoming.EffectiveAppDefaults
                 : null);
     }
 
@@ -1008,6 +1020,7 @@ public static class SandvisorStateNormalizer
         FileDeliveryMode? homeFileDelivery = ov.HomeFileDeliveryMode == FileDeliveryMode.MapReadWrite
             ? FileDeliveryMode.Auto
             : ov.HomeFileDeliveryMode;
+        AppDefaultSettings? appDefaults = NormalizeAppDefaults(ov.AppDefaults);
 
         NormalizeHostProxySettings(
             ov.HostProxyMode ?? HostProxyMode.System,
@@ -1042,7 +1055,8 @@ public static class SandvisorStateNormalizer
             && homeFileDelivery == ov.HomeFileDeliveryMode
             && overrideProxyMode == ov.HostProxyMode
             && string.Equals(normalizedProxyUrl, ov.HostCustomProxyUrl, StringComparison.Ordinal)
-            && overrideAllowPrivateLan == ov.AllowPrivateLanHostProxy)
+            && overrideAllowPrivateLan == ov.AllowPrivateLanHostProxy
+            && ReferenceEquals(appDefaults, ov.AppDefaults))
         {
             return ov;
         }
@@ -1068,7 +1082,151 @@ public static class SandvisorStateNormalizer
             HostProxyMode = overrideProxyMode,
             HostCustomProxyUrl = normalizedProxyUrl,
             AllowPrivateLanHostProxy = overrideAllowPrivateLan,
+            AppDefaults = appDefaults,
         };
+    }
+
+    /// <summary>
+    /// Replaces values that are not supported with safe ones. Returns the same instance when nothing had to change.
+    /// </summary>
+    internal static AppDefaultSettings? NormalizeAppDefaults(AppDefaultSettings? defaults)
+    {
+        if (defaults is null)
+        {
+            return null;
+        }
+
+        AppLaunchModePreference launchMode = Enum.IsDefined(defaults.LaunchMode)
+            ? defaults.LaunchMode
+            : AppLaunchModePreference.Ask;
+        AppReclickPreference reclickMode = (Enum.IsDefined(defaults.ReclickMode)
+            ? defaults.ReclickMode
+            : AppReclickPreference.Ask).AlignTo(launchMode);
+        AppIsolationDefaults? isolation = NormalizeAppIsolation(defaults.Isolation);
+        bool useSeparateIsolation = defaults.UseSeparateIsolation && isolation is not null;
+
+        return launchMode == defaults.LaunchMode
+            && reclickMode == defaults.ReclickMode
+            && useSeparateIsolation == defaults.UseSeparateIsolation
+            && ReferenceEquals(isolation, defaults.Isolation)
+                ? defaults
+                : defaults with
+                {
+                    LaunchMode = launchMode,
+                    ReclickMode = reclickMode,
+                    UseSeparateIsolation = useSeparateIsolation,
+                    Isolation = isolation,
+                };
+    }
+
+    private static AppIsolationDefaults? NormalizeAppIsolation(AppIsolationDefaults? isolation)
+    {
+        if (isolation is null)
+        {
+            return null;
+        }
+
+        NetworkIsolationMode networkMode = Enum.IsDefined(isolation.NetworkMode)
+            ? isolation.NetworkMode
+            : NetworkIsolationMode.AirGapped;
+        NetworkProfileConfig? customNetwork = isolation.CustomNetworkProfile is null
+            ? null
+            : NetworkProfilePolicyValidator.SanitizeNetworkProfileForLoad(isolation.CustomNetworkProfile);
+        ClipboardMode clipboardMode = Enum.IsDefined(isolation.ClipboardMode)
+            ? isolation.ClipboardMode
+            : ClipboardMode.Disabled;
+        GpuMode gpuMode = isolation.GpuMode switch
+        {
+            GpuMode.Default or GpuMode.MirrorAll => GpuMode.Default,
+            _ => GpuMode.Disabled,
+        };
+        string borderAccentHex = NormalizeBorderAccentHex(isolation.BorderAccentHex);
+
+        return networkMode == isolation.NetworkMode
+            && ReferenceEquals(customNetwork, isolation.CustomNetworkProfile)
+            && clipboardMode == isolation.ClipboardMode
+            && gpuMode == isolation.GpuMode
+            && string.Equals(borderAccentHex, isolation.BorderAccentHex, StringComparison.Ordinal)
+                ? isolation
+                : new AppIsolationDefaults(networkMode, customNetwork, clipboardMode, gpuMode, borderAccentHex);
+    }
+
+    private static bool TryValidateAppDefaults(AppDefaultSettings? defaults, out string? errorMessage)
+    {
+        errorMessage = null;
+        if (defaults is null)
+        {
+            return true;
+        }
+
+        if (!Enum.IsDefined(defaults.LaunchMode) || !Enum.IsDefined(defaults.ReclickMode))
+        {
+            errorMessage = "Invalid default launch or re-click preference for apps.";
+            return false;
+        }
+
+        if (defaults.Isolation is not { } isolation)
+        {
+            if (defaults.UseSeparateIsolation)
+            {
+                errorMessage = "Separate isolation defaults for apps need values.";
+                return false;
+            }
+
+            return true;
+        }
+
+        if (!Enum.IsDefined(isolation.NetworkMode)
+            || !Enum.IsDefined(isolation.ClipboardMode)
+            || !Enum.IsDefined(isolation.GpuMode))
+        {
+            errorMessage = "Invalid default network, clipboard, or GPU mode for apps.";
+            return false;
+        }
+
+        if (!TryNormalizeBorderAccentHex(isolation.BorderAccentHex, out _))
+        {
+            errorMessage = $"Invalid border accent color '{isolation.BorderAccentHex}' for apps. Expected #RRGGBB or #AARRGGBB.";
+            return false;
+        }
+
+        if (isolation.CustomNetworkProfile is not null
+            && !NetworkProfilePolicyValidator.TryValidateNetworkProfile(isolation.CustomNetworkProfile, out string? networkError))
+        {
+            errorMessage = networkError ?? "Invalid default custom network profile for apps.";
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Compares app defaults by value. Record equality would compare the network rule lists by reference.
+    /// </summary>
+    public static bool AreAppDefaultsEquivalent(AppDefaultSettings? left, AppDefaultSettings? right)
+    {
+        left ??= AppDefaultSettings.Factory;
+        right ??= AppDefaultSettings.Factory;
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left with { Isolation = null } != right with { Isolation = null })
+        {
+            return false;
+        }
+
+        if (left.Isolation is not { } leftIsolation || right.Isolation is not { } rightIsolation)
+        {
+            return left.Isolation is null && right.Isolation is null;
+        }
+
+        return leftIsolation.NetworkMode == rightIsolation.NetworkMode
+            && leftIsolation.ClipboardMode == rightIsolation.ClipboardMode
+            && leftIsolation.GpuMode == rightIsolation.GpuMode
+            && string.Equals(leftIsolation.BorderAccentHex, rightIsolation.BorderAccentHex, StringComparison.OrdinalIgnoreCase)
+            && AreNetworkProfilesEquivalent(leftIsolation.CustomNetworkProfile, rightIsolation.CustomNetworkProfile);
     }
 
     internal static void NormalizeHostProxySettings(
