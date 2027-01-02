@@ -182,13 +182,7 @@ public sealed record HcsSystemProperties(
     string SystemType,
     string? Owner,
     string? State,
-    Guid RuntimeId,
-    HcsMemoryStats? Memory = null);
-
-public sealed record HcsMemoryStats(
-    ulong? MemoryUsageCommitBytes = null,
-    ulong? MemoryUsageCommitPeakBytes = null,
-    ulong? MemoryUsagePrivateWorkingSetBytes = null);
+    Guid RuntimeId);
 
 public sealed record HcsSystemExitStatus(
     long? Status = null,
