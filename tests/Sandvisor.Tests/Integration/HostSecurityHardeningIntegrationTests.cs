@@ -1157,7 +1157,7 @@ public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
             ct);
         Assert.True(validExtractResp.Success, validExtractResp.ErrorMessage);
         Assert.True(File.Exists(validArtifactsZip));
-        using (ZipArchive artArchive = ZipFile.OpenRead(validArtifactsZip))
+        using (ZipArchive artArchive = EncryptedZipTestReader.OpenDecrypted(validArtifactsZip, ArtifactArchiveFormat.Password))
         {
             Assert.NotNull(artArchive.GetEntry("manifest.txt"));
         }

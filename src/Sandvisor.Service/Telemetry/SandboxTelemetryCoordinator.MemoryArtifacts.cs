@@ -571,11 +571,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                 return null;
             }
 
-            using (var fs = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.Read))
-            {
-                fs.Write(content, 0, content.Length);
-            }
-
+            MemoryCaptureFile.Write(fullPath, content, FileMode.Create);
             return fullPath;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
@@ -659,7 +655,9 @@ internal sealed partial class SandboxTelemetryCoordinator
                 try
                 {
                     var info = new FileInfo(filePath);
-                    if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+                    if (!info.Exists
+                        || (info.Attributes & FileAttributes.ReparsePoint) != 0
+                        || MemoryCaptureFile.IsConversionTempFile(filePath))
                     {
                         continue;
                     }
@@ -677,6 +675,78 @@ internal sealed partial class SandboxTelemetryCoordinator
         }
 
         return state;
+    }
+
+    /// <summary>
+    /// Encrypts captures that releases before the encrypted container saved as plain files. Runs in the
+    /// background after startup; an export converts its own sandbox first, so it never has to wait for this.
+    /// </summary>
+    internal async Task ConvertLegacyMemoryCapturesAsync(CancellationToken cancellationToken)
+    {
+        string root = Path.Combine(
+            Path.GetFullPath(_configStore.DataRootPath),
+            "telemetry",
+            MemoryCapturesDirectoryName);
+        try
+        {
+            if (!Directory.Exists(root) || HasReparsePointAttribute(root))
+            {
+                return;
+            }
+
+            foreach (string captureDir in Directory.GetDirectories(root, "*", SearchOption.TopDirectoryOnly))
+            {
+                string sandboxId = Path.GetFileName(captureDir);
+                using IDisposable sandboxLock = await _runtime.AcquireSandboxLockAsync(sandboxId, cancellationToken)
+                    .ConfigureAwait(false);
+                try
+                {
+                    ConvertLegacyMemoryCapturesLocked(sandboxId);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    LogLegacyMemoryCaptureConversionFailed(_logger, captureDir, ex);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The service is stopping; the next start continues with the remaining files.
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LogLegacyMemoryCaptureConversionFailed(_logger, root, ex);
+        }
+    }
+
+    /// <summary>Converts one sandbox's plain capture files. The caller must hold the sandbox lock.</summary>
+    private void ConvertLegacyMemoryCapturesLocked(string sandboxId)
+    {
+        string captureDir = GetSandboxMemoryCapturesDirectoryPath(sandboxId);
+        if (!Directory.Exists(captureDir) || HasReparsePointAttribute(captureDir))
+        {
+            return;
+        }
+
+        foreach (string filePath in Directory.GetFiles(captureDir, "*", SearchOption.TopDirectoryOnly))
+        {
+            try
+            {
+                if (MemoryCaptureFile.IsConversionTempFile(filePath))
+                {
+                    File.Delete(filePath);
+                }
+                else if (!HasReparsePointAttribute(filePath))
+                {
+                    _ = MemoryCaptureFile.ConvertLegacyFile(filePath, MaxHostMemoryArtifactTotalBytesPerSandbox);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Host antivirus software may have removed or locked the plain file.
+                LogLegacyMemoryCaptureConversionFailed(_logger, filePath, ex);
+            }
+        }
     }
 
     private void TryDeleteSandboxMemoryCapturesDirectory(string sandboxId)
@@ -757,10 +827,12 @@ internal sealed partial class SandboxTelemetryCoordinator
         string captureDir,
         string candidatePath,
         out string? verifiedHostPath,
-        out string? rejectionReason)
+        out string? rejectionReason,
+        out bool isMissing)
     {
         verifiedHostPath = null;
         rejectionReason = null;
+        isMissing = false;
 
         if (candidatePath.IndexOf(':', 2) >= 0)
         {
@@ -779,6 +851,7 @@ internal sealed partial class SandboxTelemetryCoordinator
         if (!Directory.Exists(fullCaptureDir))
         {
             rejectionReason = "Host memory capture directory not found";
+            isMissing = true;
             return false;
         }
 
@@ -802,7 +875,8 @@ internal sealed partial class SandboxTelemetryCoordinator
 
         if (!File.Exists(fullCandidate))
         {
-            rejectionReason = "Host memory capture file not found";
+            rejectionReason = "Host memory capture file not found; host security software may have removed it";
+            isMissing = true;
             return false;
         }
 
@@ -827,4 +901,10 @@ internal sealed partial class SandboxTelemetryCoordinator
             return false;
         }
     }
+
+    [LoggerMessage(
+        EventId = 2330,
+        Level = LogLevel.Warning,
+        Message = "Could not encrypt the existing memory capture '{Path}'.")]
+    private static partial void LogLegacyMemoryCaptureConversionFailed(ILogger logger, string path, Exception exception);
 }

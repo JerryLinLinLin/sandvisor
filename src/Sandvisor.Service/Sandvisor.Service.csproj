@@ -20,6 +20,16 @@
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" />
     <PackageReference Include="System.Security.Cryptography.Pkcs" />
   </ItemGroup>
+  <!-- 7-Zip writes the encrypted artifact archives. scripts/Get-SevenZip.ps1 downloads and verifies it. -->
+  <PropertyGroup>
+    <SevenZipLibraryPath>$(MSBuildThisFileDirectory)..\..\artifacts\vendor-cache\7z.dll</SevenZipLibraryPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(SevenZipLibraryPath)" Link="7z.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="Exists('$(SevenZipLibraryPath)')" />
+  </ItemGroup>
+  <Target Name="ReportMissingSevenZip" BeforeTargets="CoreCompile" Condition="!Exists('$(SevenZipLibraryPath)')">
+    <Message Importance="high" Text="7z.dll was not found, so this build cannot export artifacts. Run scripts\Get-SevenZip.ps1 once, then build again." />
+  </Target>
   <ItemGroup>
     <InternalsVisibleTo Include="Sandvisor.Tests" />
   </ItemGroup>

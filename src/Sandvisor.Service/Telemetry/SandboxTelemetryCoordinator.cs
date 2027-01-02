@@ -22,6 +22,9 @@ namespace Sandvisor.Service.Orchestration;
 internal interface IOfflineVolumeMount : IDisposable
 {
     string VolumeRootPath { get; }
+
+    /// <summary>Opens a file on the volume as a readable, seekable stream.</summary>
+    Stream OpenRead(string fullPath);
 }
 
 internal sealed partial class SandboxTelemetryCoordinator : IDisposable
@@ -66,7 +69,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
     private const int MaxHostMemoryArtifactsPerSandbox = 64;
 
-    private const long MaxHostMemoryArtifactTotalBytesPerSandbox = 128L * 1024 * 1024;
+    internal const long MaxHostMemoryArtifactTotalBytesPerSandbox = 128L * 1024 * 1024;
 
     private const long MaxHostMemoryArtifactIngestedBytesPerSandbox = 256L * 1024 * 1024;
 
@@ -89,10 +92,6 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     private const long MaxArtifactBatchBytes = 2L * 1024 * 1024 * 1024;
 
     internal const int MaxArtifactExtractCount = 1_000;
-
-    private const long MinArtifactBudgetChargeBytes = 4L * 1024L;
-
-    private const int MaxManifestSkippedEntries = 200;
 
     private const long FreeSpaceCheckIntervalBytes = 32L * 1024 * 1024;
 

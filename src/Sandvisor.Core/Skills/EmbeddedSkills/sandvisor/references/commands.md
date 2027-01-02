@@ -126,6 +126,7 @@ All commands use `sandvisor` and support global flags anywhere before `--`:
 - `sandvisor telemetry events <sandbox-id-or-name> [--after-seq N] [--include-icons]` `[Owner or Admin]`
 - `sandvisor telemetry scan <sandbox-id-or-name>` `[Owner or Admin]`
 - `sandvisor telemetry extract <sandbox-id-or-name> [--path <guest-path>...] [-o|--output <zip-path>]` `[Owner or Admin]`
+  - Writes an encrypted ZIP, because the files may be live malware. The password is `infected`. `manifest.txt` in the ZIP lists every file and the ones that could not be exported.
 - `sandvisor telemetry dump-memory <sandbox-id-or-name> --pid <guest-pid> [-o|--output <dmp-path>]` `[Owner or Admin]`
 - `sandvisor telemetry export <sandbox-id-or-name>... [--format html|json|zip] [-o|--output <path>]` `[Owner or Admin]`
 - `sandvisor telemetry rename <sandbox-id-or-name> <new-name>` *(archived history only)* `[Owner or Admin]`

@@ -128,6 +128,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private readonly ConcurrentDictionary<string, CachedFileSize> _vhdxSizeCache =
         new(StringComparer.OrdinalIgnoreCase);
 
+    private Task _legacyCaptureConversionTask = Task.CompletedTask;
+
     private HostPrerequisiteReport? _hostPrerequisites;
 
     private SystemPowerMonitor? _powerMonitor;
@@ -559,6 +561,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         }
 
         _updateStagingCoordinator.RecordVersionTransitionAndScheduleCleanup(_activityLog, _orchestratorCts.Token);
+        _legacyCaptureConversionTask = Task.Run(
+            () => _telemetryCoordinator.ConvertLegacyMemoryCapturesAsync(_orchestratorCts.Token),
+            CancellationToken.None);
     }
 
     private string[] ListLeftoverDisks()
@@ -999,6 +1004,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         await _runtimeCoordinator.StopAllSessionsBestEffortAsync().ConfigureAwait(false);
         await sandboxes.ConfigureAwait(false);
         await _warmStandbyPool.DisposeAsync().ConfigureAwait(false);
+        await _legacyCaptureConversionTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         _telemetryCoordinator.Dispose();
         _hostProxyResolver.Dispose();
         _updateStagingCoordinator.Dispose();

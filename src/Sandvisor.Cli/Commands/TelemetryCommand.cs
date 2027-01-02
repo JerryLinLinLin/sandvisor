@@ -1597,7 +1597,12 @@ internal static class TelemetryCommand
             throw CliException.FromIpcResponse(response, $"Failed to run offline VHDX disk scan for '{sandboxId}'.", "telemetry scan");
         }
 
-        return WriteEventsSnapshot(ctx, response.Telemetry, includeIcons: false, "telemetry scan");
+        return WriteEventsSnapshot(
+            ctx,
+            response.Telemetry,
+            includeIcons: false,
+            "telemetry scan",
+            ToWarnings(response.WarningMessage));
     }
 
     private static async Task<int> HandleExtractAsync(
@@ -1663,12 +1668,15 @@ internal static class TelemetryCommand
             throw CliException.FromIpcResponse(response, $"Failed to extract artifacts from '{sandboxId}'.", "telemetry extract");
         }
 
-        var dto = new CliArtifactExtractDto(sandboxId, response.ExtractedArtifactPath);
+        var dto = new CliArtifactExtractDto(sandboxId, response.ExtractedArtifactPath, ArtifactArchiveFormat.Password);
+        List<string>? warnings = ToWarnings(response.WarningMessage);
         if (ctx.Output.IsJson)
         {
-            ctx.Output.WriteJsonSuccess("telemetry extract", dto, CliJsonContext.Default.CliArtifactExtractDto);
+            ctx.Output.WriteJsonSuccess("telemetry extract", dto, CliJsonContext.Default.CliArtifactExtractDto, warnings);
             return CliExitCodes.Success;
         }
+
+        ctx.Output.WriteWarnings(warnings);
 
         if (ctx.Output.IsQuiet)
         {
@@ -1677,6 +1685,7 @@ internal static class TelemetryCommand
         }
 
         ctx.Output.Stdout.WriteLine($"Extracted artifacts to: {response.ExtractedArtifactPath}");
+        ctx.Output.Stdout.WriteLine($"Password: {ArtifactArchiveFormat.Password}");
         return CliExitCodes.Success;
     }
 
@@ -1748,11 +1757,15 @@ internal static class TelemetryCommand
         return CliExitCodes.Success;
     }
 
+    private static List<string>? ToWarnings(string? warningMessage) =>
+        string.IsNullOrWhiteSpace(warningMessage) ? null : [warningMessage];
+
     private static int WriteEventsSnapshot(
         CliContext ctx,
         SandboxTelemetrySnapshot snapshot,
         bool includeIcons,
-        string commandContext)
+        string commandContext,
+        IReadOnlyList<string>? warnings = null)
     {
         var dto = new CliTelemetryEventsDto(
             SandboxId: snapshot.SandboxId,
@@ -1777,9 +1790,11 @@ internal static class TelemetryCommand
 
         if (ctx.Output.IsJson)
         {
-            ctx.Output.WriteJsonSuccess(commandContext, dto, CliJsonContext.Default.CliTelemetryEventsDto);
+            ctx.Output.WriteJsonSuccess(commandContext, dto, CliJsonContext.Default.CliTelemetryEventsDto, warnings);
             return CliExitCodes.Success;
         }
+
+        ctx.Output.WriteWarnings(warnings);
 
         if (ctx.Output.IsQuiet)
         {

@@ -18,6 +18,7 @@ using Sandvisor.Matcher.OpenRules;
 using Sandvisor.Service.Detection;
 using Sandvisor.Service.Networking;
 using Sandvisor.Service.Orchestration;
+using Sandvisor.Tests.Helpers;
 using Xunit;
 using CoreAstaRuleLayer = Sandvisor.Core.Detection.AstaRuleLayer;
 using MatcherAstaRuleLayer = Sandvisor.Matcher.OpenRules.AstaRuleLayer;
@@ -896,21 +897,32 @@ public sealed class DetectionV4IntegrationTests : IDisposable
         BinaryPrimitives.WriteUInt32LittleEndian(fakePeJpg.AsSpan(0x80, 4), 0x00004550u);
         File.WriteAllBytes(disguisedPath, fakePeJpg);
 
+        // A program with more sections than its file can hold must not stop the scan of the other files.
+        byte[] malformedProgram = PeTestHelper.BuildMinimalUnsignedPeBytes("malformed");
+        BinaryPrimitives.WriteUInt16LittleEndian(malformedProgram.AsSpan(0x86), 200);
+        File.WriteAllBytes(Path.Combine(dropDir, "malformed.exe"), malformedProgram);
+
         int staticInspectorCalls = 0;
         OfflineDiffResult diff = VhdxOfflineDiffer.DiffDirectories(
             tplDir,
             actDir,
             DateTimeOffset.UtcNow.AddMinutes(-5),
             additionalExcludedPrefixes: null,
-            offlineStaticInspector: (fullPath, size) =>
+            offlineSignatureInspector: static content =>
+            {
+                Assert.False(PeStaticInspector.InspectStream(content).IsPe);
+                return null;
+            },
+            offlineStaticInspector: (_, content) =>
             {
                 Interlocked.Increment(ref staticInspectorCalls);
-                return StaticIntentAnalyzer.Shared.AnalyzeFile(fullPath, @"C:\Users\SandvisorUser\Downloads\photo.jpg", StaticArtifactSourceKind.OfflineDiskDrop);
+                return StaticIntentAnalyzer.Shared.AnalyzeStream(content, @"C:\Users\SandvisorUser\Downloads\photo.jpg", StaticArtifactSourceKind.OfflineDiskDrop);
             },
             cancellationToken: ct);
 
         Assert.True(diff.IsPeHeader(@"C:\Users\SandvisorUser\Downloads\photo.jpg"));
         Assert.True(staticInspectorCalls >= 1);
+        Assert.Equal(2, diff.Files.Count);
 
         var adapter = new DetectionEventAdapter(bootSeq: 1);
         var diffEvents = new List<OpenEvent>();
@@ -960,7 +972,7 @@ public sealed class DetectionV4IntegrationTests : IDisposable
         BinaryPrimitives.WriteUInt32LittleEndian(craftedPe.AsSpan(sec1 + 36, 4), 0x40000040u);
         File.WriteAllBytes(craftedPePath, craftedPe);
 
-        PeStaticInspectionResult inspected = PeStaticInspector.InspectFile(craftedPePath);
+        PeStaticInspectionResult inspected = PeTestHelper.InspectFile(craftedPePath);
         Assert.True(inspected.IsPe);
         using (FileStream craftedFs = File.OpenRead(craftedPePath))
         {
@@ -1236,7 +1248,8 @@ public sealed class DetectionV4IntegrationTests : IDisposable
         // 6b. Pure managed PeStaticInspector.TryReadFixedFileVersion reads real Windows binary version
         //     directly from RT_VERSION without invoking Win32 FileVersionInfo / .mui symlinks.
         string cmdExe = Path.Combine(Environment.SystemDirectory, "cmd.exe");
-        Assert.True(PeStaticInspector.TryReadFixedFileVersion(cmdExe, out int maj, out int min, out int bld, out _));
+        using FileStream cmdStream = File.OpenRead(cmdExe);
+        Assert.True(PeStaticInspector.TryReadFixedFileVersion(cmdStream, out int maj, out int min, out int bld, out _));
         Assert.True(maj >= 10 && bld > 0, $"Unexpected cmd.exe version {maj}.{min}.{bld}");
 
         // 6c. PeMemoryUnmapper rejects 8-byte fake COM descriptor (DataDirectory[14] = {1, 1}) as IsDotNet == false!
