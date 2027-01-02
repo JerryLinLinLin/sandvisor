@@ -4869,6 +4869,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                     created = null;
                     return 0;
                 },
+                RemoveShortName: (root, _) => Assert.Fail($"The existing profile '{root}' must stay unchanged."),
                 EnsureStandardSubdirectories: (root, _) =>
                 {
                     Directory.CreateDirectory(Path.Combine(root, "Desktop"));
@@ -4923,9 +4924,11 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             Assert.Equal(1, disambiguatedLookups);
 
             // 2. Transient ProfSvc RPC errors retry up to MaxCreateProfileAttempts with cchProfilePath == 260u;
-            //    a bare directory without NTUSER.DAT does NOT short-circuit CreateProfile.
+            //    a bare directory without NTUSER.DAT does NOT short-circuit CreateProfile. The new folder keeps
+            //    its long name only, because Windows would build %TEMP% from the 8.3 alias.
             GuestProfileInitializer.ClearCacheForTesting();
             string bareUnregisteredDir = Path.Combine(tempRoot, "Users", "bare-admin");
+            string bareShortNameDir = Path.Combine(tempRoot, "Users", "BARE-A~1");
             Directory.CreateDirectory(bareUnregisteredDir);
             List<uint> observedBufferSizes = [];
             List<int> observedSleeps = [];
@@ -4960,6 +4963,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                     created = bareUnregisteredDir;
                     return 0;
                 },
+                RemoveShortName: GuestProfileInitializer.RemoveShortNameBestEffort,
                 EnsureStandardSubdirectories: (root, _) =>
                 {
                     Directory.CreateDirectory(Path.Combine(root, "Desktop"));
@@ -4970,6 +4974,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             GuestProfileEnsureResult retryResult = GuestProfileInitializer.EnsureUserProfileInitialized("admin", operations: retryOps);
             Assert.Equal(GuestProfileEnsureStatus.Initialized, retryResult.Status);
             Assert.Equal(bareUnregisteredDir, retryResult.ProfileRootPath);
+            Assert.True(Directory.Exists(Path.Combine(bareUnregisteredDir, "Desktop")));
+            Assert.False(Directory.Exists(bareShortNameDir));
             Assert.Equal(3, attemptCount);
             Assert.All(observedBufferSizes, size => Assert.Equal(260u, size));
             Assert.Equal([GuestProfileInitializer.CreateProfileRetryDelayMs, GuestProfileInitializer.CreateProfileRetryDelayMs], observedSleeps);

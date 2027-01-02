@@ -786,6 +786,15 @@ internal static unsafe partial class GuestSystemNative
         uint flagsAndAttributes,
         nint templateFile);
 
+    [LibraryImport(
+        "kernel32.dll",
+        EntryPoint = "SetFileShortNameW",
+        StringMarshalling = StringMarshalling.Utf16,
+        SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool SetFileShortNameW(SafeKernelHandle fileHandle, string shortName);
+
     [LibraryImport("kernel32.dll", EntryPoint = "FlushFileBuffers", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
