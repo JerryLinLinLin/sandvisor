@@ -29,7 +29,6 @@ public sealed partial class WarmStandbyPool
         string EphemeralVhdxPath,
         string VmgsPath,
         string? GpuDriverDiffVhdxPath,
-        HcsSystemProperties? Properties,
         bool HasGpuDriversReady,
         bool VpnTunnelPrewarmed,
         bool YieldedToForeground);
@@ -100,7 +99,6 @@ public sealed partial class WarmStandbyPool
             bool hasGpuDriversReady = false;
             bool vpnTunnelPrewarmed = false;
             int initialMemoryMb = 0;
-            HcsSystemProperties? properties = null;
 
             if (CustomReplenishBootAsync is { } customBoot)
             {
@@ -162,7 +160,6 @@ public sealed partial class WarmStandbyPool
                 runtimeVmId = outcome.RuntimeVmId;
                 endpoint = outcome.Endpoint;
                 gpuDriverDiffVhdxPath = outcome.GpuDriverDiffVhdxPath;
-                properties = outcome.Properties;
                 hasGpuDriversReady = outcome.HasGpuDriversReady;
                 vpnTunnelPrewarmed = outcome.VpnTunnelPrewarmed;
 
@@ -224,9 +221,7 @@ public sealed partial class WarmStandbyPool
                     .PauseVmAsync(systemHandle!, suspensionLevel: "Suspend", reason: null, cancellationToken)
                     .ConfigureAwait(false);
 
-                int? postPauseMemoryMb = await TryQueryLiveMemoryMbAsync(systemHandle!, cancellationToken)
-                    .ConfigureAwait(false);
-                initialMemoryMb = postPauseMemoryMb ?? ExtractMemoryMb(properties?.Memory);
+                initialMemoryMb = VmMemoryProcess.TryGetCommittedMb(runtimeVmId) ?? 0;
             }
 
             bool handedOffAfterPause = false;
@@ -596,7 +591,6 @@ public sealed partial class WarmStandbyPool
                 EphemeralVhdxPath: ephemeralVhdxPath,
                 VmgsPath: vmgsPath,
                 GpuDriverDiffVhdxPath: gpuDriverDiffVhdxPath,
-                Properties: null,
                 HasGpuDriversReady: hasGpuDriversReady,
                 VpnTunnelPrewarmed: false,
                 YieldedToForeground: true);
@@ -758,7 +752,6 @@ public sealed partial class WarmStandbyPool
             EphemeralVhdxPath: ephemeralVhdxPath,
             VmgsPath: vmgsPath,
             GpuDriverDiffVhdxPath: gpuDriverDiffVhdxPath,
-            Properties: properties,
             HasGpuDriversReady: hasGpuDriversReady,
             VpnTunnelPrewarmed: vpnTunnelPrewarmed,
             YieldedToForeground: false);
