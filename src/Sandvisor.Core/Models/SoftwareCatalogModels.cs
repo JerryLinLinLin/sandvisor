@@ -23,12 +23,11 @@ public enum TemplateSoftwareOperationKind
 public enum TemplateSoftwareJobItemStatus
 {
     Queued = 0,
-    Downloading = 1,
-    Installing = 2,
-    Succeeded = 3,
-    AlreadyUpToDate = 4,
-    Failed = 5,
-    Canceled = 6,
+    Installing = 1,
+    Succeeded = 2,
+    AlreadyUpToDate = 3,
+    Failed = 4,
+    Canceled = 5,
 }
 
 [JsonConverter(typeof(ResilientJsonStringEnumConverter<TemplateSoftwareJobPhase>))]
@@ -38,22 +37,23 @@ public enum TemplateSoftwareJobPhase
     PreparingVm = 1,
     PreparingWinGet = 2,
     RunningQueue = 3,
-    RebootingGuest = 4,
-    ScanningInventory = 5,
-    FinalizingTemplate = 6,
-    Completed = 7,
-    CompletedWithErrors = 8,
-    Canceled = 9,
-    Failed = 10,
+    StoppingQueue = 4,
+    RebootingGuest = 5,
+    ScanningInventory = 6,
+    FinalizingTemplate = 7,
+    Completed = 8,
+    CompletedWithErrors = 9,
+    Canceled = 10,
+    Failed = 11,
 }
 
 public static class TemplateSoftwareJobActions
 {
     public const string Append = "append";
     public const string RemoveQueued = "remove-queued";
-    public const string RetryFailed = "retry-failed";
     public const string CancelCurrent = "cancel-current";
     public const string CancelAll = "cancel-all";
+    public const string SetAutoSeal = "set-auto-seal";
 }
 
 /// <summary>
@@ -95,14 +95,14 @@ public sealed record ModifyTemplateSoftwareJobRequest(
     string TemplateId,
     string Action,
     IReadOnlyList<TemplateSoftwareOperationRequest>? Operations = null,
-    string? TargetWingetId = null);
+    string? TargetWingetId = null,
+    bool? AutoSeal = null);
 
 public sealed record TemplateSoftwareJobItemState(
     string WingetId,
     string DisplayName,
     TemplateSoftwareOperationKind Kind,
     TemplateSoftwareJobItemStatus Status,
-    int PercentComplete = 0,
     string? Detail = null,
     string? DetailKey = null,
     IReadOnlyList<string>? DetailArgs = null,
@@ -110,7 +110,14 @@ public sealed record TemplateSoftwareJobItemState(
     string? InstalledVersion = null,
     long DurationMs = 0,
     bool RequiresReboot = false,
-    string? IconKey = null);
+    string? IconKey = null)
+{
+    [JsonIgnore]
+    public bool IsPending => Status is TemplateSoftwareJobItemStatus.Queued or TemplateSoftwareJobItemStatus.Installing;
+
+    [JsonIgnore]
+    public bool IsInstalled => Status is TemplateSoftwareJobItemStatus.Succeeded or TemplateSoftwareJobItemStatus.AlreadyUpToDate;
+}
 
 public sealed record TemplateSoftwareJobState(
     string OperationId,
@@ -138,6 +145,29 @@ public sealed record TemplateSoftwareJobState(
     /// </summary>
     [JsonIgnore]
     public bool IsUpdateOnly => Items.Count > 0 && Items.All(static item => item.Kind == TemplateSoftwareOperationKind.Upgrade);
+
+    /// <summary>
+    /// Gets whether the queue still takes more apps. It closes before the template restarts, is scanned and is locked.
+    /// </summary>
+    [JsonIgnore]
+    public bool CanAppend => IsRunning
+        && Phase is TemplateSoftwareJobPhase.PreparingVm
+            or TemplateSoftwareJobPhase.PreparingWinGet
+            or TemplateSoftwareJobPhase.RunningQueue;
+
+    /// <summary>
+    /// Gets whether there are apps left to cancel. Scanning and locking always run to the end.
+    /// </summary>
+    [JsonIgnore]
+    public bool CanCancel => IsRunning
+        && Phase != TemplateSoftwareJobPhase.StoppingQueue
+        && Items.Any(static item => item.IsPending);
+
+    /// <summary>
+    /// Gets whether the user can still choose if the template is locked at the end.
+    /// </summary>
+    [JsonIgnore]
+    public bool CanChangeAutoSeal => IsRunning && Phase != TemplateSoftwareJobPhase.FinalizingTemplate;
 }
 
 public sealed record TemplateSoftwareIconEntry(

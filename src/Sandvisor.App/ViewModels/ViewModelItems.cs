@@ -1616,6 +1616,10 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsDotBlue))]
     [NotifyPropertyChangedFor(nameof(BusyStatusText))]
     [NotifyPropertyChangedFor(nameof(ShowOpenDesktopButton))]
+    [NotifyPropertyChangedFor(nameof(SubtitleText))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleBlue))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleWarn))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleNormal))]
     public partial bool HasActiveSoftwareJob { get; set; }
 
     [ObservableProperty]
@@ -1750,9 +1754,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     public bool IsDotBlue => IsMaintenanceOpen || IsBusy;
 
     public string BusyStatusText => HasActiveSoftwareJob
-        ? (!string.IsNullOrWhiteSpace(ActiveSoftwareJobSummary)
-            ? ActiveSoftwareJobSummary
-            : Loc.Instance.SoftwareStoreInstallingStatus)
+        ? ActiveSoftwareJobSummary ?? string.Empty
         : BusyAction switch
         {
             TemplateBusyAction.OpeningEditor => Loc.Instance.LibraryTemplateOpeningStatus,
@@ -1843,9 +1845,9 @@ public sealed partial class TemplateItemViewModel : ObservableObject
         OnPropertyChanged(nameof(HasSoftwarePreviewIcons));
     }
 
-    public bool IsSubtitleBlue => IsMaintenanceOpen || IsEditorDesktopOpen;
+    public bool IsSubtitleBlue => !HasActiveSoftwareJob && (IsMaintenanceOpen || IsEditorDesktopOpen);
 
-    public bool IsSubtitleWarn => !IsSubtitleBlue && (IsOutdated || !Record.IsSealedReadOnly);
+    public bool IsSubtitleWarn => !HasActiveSoftwareJob && !IsSubtitleBlue && (IsOutdated || !Record.IsSealedReadOnly);
 
     public bool IsSubtitleNormal => !IsSubtitleBlue && !IsSubtitleWarn;
 
@@ -1868,15 +1870,21 @@ public sealed partial class TemplateItemViewModel : ObservableObject
         DiskSizeBytes = record.FileSizeBytes ?? FileSizeHelper.TryReadFileSizeBytes(record.VhdxPath);
     }
 
-    public string SubtitleText => IsEditorDesktopOpen
-        ? Loc.Instance.LibraryTemplateEditingStatus
-        : IsMaintenanceOpen
-            ? Loc.Instance.LibraryTemplateMaintenanceRunningStatus
-            : IsOutdated
-                ? Loc.Instance.LibraryTemplateOutdatedSubtitle
-                : !Record.IsSealedReadOnly
-                    ? Loc.Instance.LibraryTemplateDraftNotice
-                    : BaseImageName;
+    /// <summary>
+    /// Gets the line under the name. A software job already says what happens in the status column, and it unlocks the
+    /// template by design, so the line must not ask the user to lock it.
+    /// </summary>
+    public string SubtitleText => HasActiveSoftwareJob
+        ? BaseImageName
+        : IsEditorDesktopOpen
+            ? Loc.Instance.LibraryTemplateEditingStatus
+            : IsMaintenanceOpen
+                ? Loc.Instance.LibraryTemplateMaintenanceRunningStatus
+                : IsOutdated
+                    ? Loc.Instance.LibraryTemplateOutdatedSubtitle
+                    : !Record.IsSealedReadOnly
+                        ? Loc.Instance.LibraryTemplateDraftNotice
+                        : BaseImageName;
 
     public void RefreshLocalizedText()
     {

@@ -224,8 +224,6 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     public bool HasActiveSoftwareJob => _activeSoftwareJob is { IsRunning: true };
 
-    public bool IsActiveSoftwareJobUpdateOnly => _activeSoftwareJob is { IsRunning: true, IsUpdateOnly: true };
-
     public bool HasActiveSoftwareJobForTemplate(string? templateId) =>
         _activeSoftwareJob is { IsRunning: true }
         && !string.IsNullOrWhiteSpace(templateId)
@@ -807,24 +805,8 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
         if (_activeSoftwareJob is { IsRunning: true } swJob)
         {
-            title = swJob.IsUpdateOnly
-                ? Loc.Instance.SidebarBusyUpdatingSoftware
-                : Loc.Instance.SidebarBusyInstallingSoftware;
-            int done = 0;
-            for (int i = 0; i < swJob.Items.Count; i++)
-            {
-                if (swJob.Items[i].Status is TemplateSoftwareJobItemStatus.Succeeded
-                    or TemplateSoftwareJobItemStatus.AlreadyUpToDate
-                    or TemplateSoftwareJobItemStatus.Failed
-                    or TemplateSoftwareJobItemStatus.Canceled)
-                {
-                    done++;
-                }
-            }
-
-            subtitle = swJob.Items.Count > 0
-                ? $"{swJob.TemplateName} ({done}/{swJob.Items.Count})"
-                : swJob.TemplateName;
+            title = SoftwareJobText.GetStage(swJob);
+            subtitle = swJob.TemplateName;
             targetSection = NavigationSection.Templates;
             return true;
         }
@@ -894,6 +876,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     {
         for (int i = 0; i < Templates.Count; i++)
         {
+            ApplySoftwareJobToTemplateItem(Templates[i]);
             Templates[i].RefreshLocalizedText();
         }
 
@@ -2106,25 +2089,8 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         if (_activeSoftwareJob is { IsRunning: true } job
             && string.Equals(job.TemplateId, item.Id, StringComparison.OrdinalIgnoreCase))
         {
-            int done = 0;
-            for (int i = 0; i < job.Items.Count; i++)
-            {
-                if (job.Items[i].Status is TemplateSoftwareJobItemStatus.Succeeded
-                    or TemplateSoftwareJobItemStatus.AlreadyUpToDate
-                    or TemplateSoftwareJobItemStatus.Failed
-                    or TemplateSoftwareJobItemStatus.Canceled)
-                {
-                    done++;
-                }
-            }
-
             item.HasActiveSoftwareJob = true;
-            item.ActiveSoftwareJobSummary = job.Items.Count > 0
-                ? Loc.FormatApp(
-                    job.IsUpdateOnly ? "SoftwareStore.RowUpdatingProgressFormat" : "SoftwareStore.RowInstallingProgressFormat",
-                    done,
-                    job.Items.Count)
-                : Loc.Instance.SoftwareStoreInstallingStatus;
+            item.ActiveSoftwareJobSummary = SoftwareJobText.GetStage(job);
         }
         else
         {

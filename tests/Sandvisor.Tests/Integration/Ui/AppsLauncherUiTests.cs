@@ -757,7 +757,6 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
                             op.DisplayName,
                             op.Kind,
                             TemplateSoftwareJobItemStatus.Queued,
-                            0,
                             IconKey: op.IconKey));
                     }
                 }
@@ -847,15 +846,13 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
                         "Google.Chrome",
                         "Google Chrome",
                         TemplateSoftwareOperationKind.Install,
-                        TemplateSoftwareJobItemStatus.Downloading,
-                        PercentComplete: 45,
+                        TemplateSoftwareJobItemStatus.Installing,
                         IconKey: "google.chrome"),
                     new TemplateSoftwareJobItemState(
                         "Microsoft.VisualStudioCode",
                         "Visual Studio Code",
                         TemplateSoftwareOperationKind.Install,
                         TemplateSoftwareJobItemStatus.Queued,
-                        PercentComplete: 0,
                         IconKey: "vscode"),
                 ],
                 LogTail: null,
@@ -877,7 +874,7 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
                 Assert.False(t.HasRememberedChoice);
                 Assert.Equal(0.45, t.IconOpacity);
             });
-            Assert.Equal("正在下载 45%", viewModel.Apps.VisibleApps[0].InstallStatusText);
+            Assert.Equal("正在安装…", viewModel.Apps.VisibleApps[0].InstallStatusText);
             Assert.Equal("排队中…", viewModel.Apps.VisibleApps[1].InstallStatusText);
             Assert.True(viewModel.Library.HasActiveSoftwareJob);
 
@@ -903,7 +900,7 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             // Live language switch refreshes installing tile captions immediately.
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
             PumpUi(window);
-            Assert.Equal("Downloading 45%", viewModel.Apps.VisibleApps[0].InstallStatusText);
+            Assert.Equal("Installing…", viewModel.Apps.VisibleApps[0].InstallStatusText);
             Assert.Equal("Queued…", viewModel.Apps.VisibleApps[1].InstallStatusText);
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
             PumpUi(window);
@@ -964,10 +961,11 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             Assert.Equal(TemplateSoftwareJobActions.Append, capturedAppend.Action);
             Assert.Contains(capturedAppend.Operations!, op => string.Equals(op.WingetId, extraCard.WingetId, StringComparison.OrdinalIgnoreCase));
 
-            // 5. Once template enters RebootingGuest / ScanningInventory / FinalizingTemplate — OR has AutoSeal == false —
+            // 5. Once the queue stops or template enters RebootingGuest / ScanningInventory / FinalizingTemplate — OR has AutoSeal == false —
             //    EXCLUDE it from appendable dropdown!
             foreach (TemplateSoftwareJobPhase lockedPhase in new[]
             {
+                TemplateSoftwareJobPhase.StoppingQueue,
                 TemplateSoftwareJobPhase.RebootingGuest,
                 TemplateSoftwareJobPhase.ScanningInventory,
                 TemplateSoftwareJobPhase.FinalizingTemplate,
@@ -1066,7 +1064,7 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
                         PendingReboot: false,
                         WinGetReady: true,
                         Items: startReq.Operations.Select(o => new TemplateSoftwareJobItemState(
-                            o.WingetId, o.DisplayName, o.Kind, TemplateSoftwareJobItemStatus.Installing, 20, IconKey: o.IconKey)).ToList(),
+                            o.WingetId, o.DisplayName, o.Kind, TemplateSoftwareJobItemStatus.Installing, IconKey: o.IconKey)).ToList(),
                         LogTail: null,
                         StartedAtUtc: DateTimeOffset.UtcNow,
                         CompletedAtUtc: null,
@@ -2299,6 +2297,394 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             await apps.WizardStore.OpenDesktopCommand.ExecuteAsync(null);
             PumpUi(window);
             Assert.True(apps.IsManualInstallDialogOpen);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SoftwareJobShowsTheSameStageOnEveryPageUntilTheTemplateIsLocked()
+    {
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        Application.Current!.RequestedThemeVariant = ThemeVariant.Light;
+        (SandvisorStateDocument seed, _) = CreateAppsSeedState("zh-CN");
+        SoftwareTemplateRecord template = seed.Templates[0] with
+        {
+            Name = "日常",
+            IsSealedReadOnly = false,
+            SoftwareInventory = [seed.Templates[0].SoftwareInventory![0]],
+        };
+        var backend = new RecordingBackendClient(
+            seed with
+            {
+                Templates = [template],
+                Sandboxes = [],
+                Apps = [seed.Apps![0]],
+                Settings = seed.Settings with { OnboardingCompleted = true },
+            },
+            []);
+        var service = new FakeSoftwareJobService(backend);
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail, appShortcutService: CreateIsolatedShortcutService());
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+        try
+        {
+            window.Show();
+            const TemplateSoftwareJobItemStatus Installing = TemplateSoftwareJobItemStatus.Installing;
+            const TemplateSoftwareJobItemStatus Queued = TemplateSoftwareJobItemStatus.Queued;
+            const TemplateSoftwareJobItemStatus Done = TemplateSoftwareJobItemStatus.Succeeded;
+            (TemplateSoftwareJobPhase Phase, TemplateSoftwareJobItemStatus First, TemplateSoftwareJobItemStatus Second, string Stage, string[] Tiles)[] stages =
+            [
+                (TemplateSoftwareJobPhase.RunningQueue, Installing, Queued, "正在安装软件 1/2", ["模板更新中", "正在安装…", "排队中…"]),
+                (TemplateSoftwareJobPhase.RebootingGuest, Done, Queued, "正在重启模板…", ["模板更新中", "已安装", "排队中…"]),
+                (TemplateSoftwareJobPhase.ScanningInventory, Done, Done, "正在扫描应用…", ["模板更新中", "已安装", "已安装"]),
+                (TemplateSoftwareJobPhase.FinalizingTemplate, Done, Done, "正在锁定模板…", ["正在锁定模板…", "正在锁定模板…", "正在锁定模板…"]),
+            ];
+            foreach ((TemplateSoftwareJobPhase phase, TemplateSoftwareJobItemStatus first, TemplateSoftwareJobItemStatus second, string stage, string[] tiles) in stages)
+            {
+                service.Job = FakeSoftwareJobService.CreateJob(template, phase, first, second);
+                await viewModel.RefreshStateAsync();
+                if (!viewModel.IsTemplateSoftwareModalOpen)
+                {
+                    viewModel.OpenTemplateSoftwareModal(template.Id, preferInventoryTab: false);
+                }
+
+                PumpUi(window);
+                Assert.Equal(stage, viewModel.StatusPopoverActiveTaskTitle);
+                Assert.Equal(stage, Assert.Single(viewModel.Library.Templates).BusyStatusText);
+                Assert.Equal(stage, viewModel.TemplateSoftwareModal.HeaderStatusText);
+                Assert.Equal(stage, viewModel.HomeOutdatedOverlayTitle);
+                Assert.Equal("查看进度", viewModel.HomeOutdatedOverlayActionText);
+                Assert.Equal(tiles, viewModel.Apps.AllApps.Select(static app => app.IsInstalling ? app.InstallStatusText : app.UnavailableText));
+
+                viewModel.CloseTemplateSoftwareModal();
+                AssignTestIcons(viewModel.Apps.AllApps);
+                viewModel.NavigateAppsCommand.Execute(null);
+                PumpUi(window);
+                CaptureInBothThemes(window, screenshotDir, $"job_apps_{phase}");
+                viewModel.NavigateTemplatesCommand.Execute(null);
+                PumpUi(window);
+                CaptureInBothThemes(window, screenshotDir, $"job_templates_{phase}");
+                viewModel.NavigateHomeCommand.Execute(null);
+                PumpUi(window);
+                CaptureInBothThemes(window, screenshotDir, $"job_home_{phase}");
+            }
+
+            // A click on any app of the template leads to the progress, also while it is being locked.
+            await viewModel.Apps.ClickAppCommand.ExecuteAsync(viewModel.Apps.AllApps[0]);
+            Assert.True(viewModel.IsTemplateSoftwareModalOpen);
+            Assert.Equal(TemplateSoftwareModalMode.Queue, viewModel.TemplateSoftwareModal.Mode);
+            viewModel.CloseTemplateSoftwareModal();
+
+            // No window shows the job, so a notification does. An answer from before the end changes nothing anymore.
+            TemplateSoftwareJobState running = service.Job!;
+            service.Complete();
+            await viewModel.RefreshStateAsync();
+            NotificationToastItem toast = Assert.Single(viewModel.Notifications);
+            Assert.Equal("安装完成", toast.Title);
+            Assert.Equal("日常：2 个应用已可用，模板已锁定", toast.Body);
+            service.Job = running;
+            await viewModel.RefreshStateAsync();
+            service.Complete();
+            await viewModel.RefreshStateAsync();
+            Assert.Single(viewModel.Notifications);
+            Assert.All(viewModel.Apps.AllApps, static app => Assert.True(app is { IsInstalling: false, IsAvailable: true }));
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task AddAppWizardKeepsInstalledAppsAndRetriesTheFailedOneWithItsSettings()
+    {
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        Application.Current!.RequestedThemeVariant = ThemeVariant.Light;
+        (SandvisorStateDocument seed, _) = CreateAppsSeedState("zh-CN");
+        SoftwareTemplateRecord template = seed.Templates[0] with { Name = "日常", SoftwareInventory = [] };
+        var backend = new RecordingBackendClient(
+            seed with
+            {
+                Templates = [template],
+                Sandboxes = [],
+                Apps = [],
+                Settings = seed.Settings with { OnboardingCompleted = true },
+            },
+            []);
+        var service = new FakeSoftwareJobService(backend);
+        AppShortcutService shortcuts = CreateIsolatedShortcutService();
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail, appShortcutService: shortcuts);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+        AppsViewModel apps = viewModel.Apps;
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateAppsCommand.Execute(null);
+
+            // 1. One of two apps fails. The other one is added and the template is ready.
+            Task install = StartInstall(2);
+            Assert.True(Assert.Single(service.Starts).AutoSeal);
+            string[] picked = [.. service.Starts[0].Operations.Select(static operation => operation.WingetId)];
+            Assert.Equal("正在安装软件 1/2", apps.WizardProgressTitle);
+            Assert.Equal("完成后自动锁定", apps.WizardProgressDetail);
+            Assert.True(apps.CanStopWizardInstall);
+            CaptureInBothThemes(window, screenshotDir, "wizard_installing");
+
+            service.SetPhase(TemplateSoftwareJobPhase.FinalizingTemplate, TemplateSoftwareJobItemStatus.Succeeded, TemplateSoftwareJobItemStatus.Failed);
+            await WaitUntilAsync(window, () => apps.WizardProgressTitle == "正在锁定模板…");
+            Assert.Equal("锁定后即可使用", apps.WizardProgressDetail);
+            Assert.False(apps.CanStopWizardInstall);
+            CaptureInBothThemes(window, screenshotDir, "wizard_locking");
+
+            service.Complete();
+            await viewModel.RefreshStateAsync();
+            Assert.DoesNotContain(apps.AllApps, static app => app.IsInstalling);
+            await install;
+            PumpUi(window);
+            Assert.True(apps.ShowWizardResult);
+            Assert.Equal("1 个应用已安装，1 个安装失败", apps.WizardResult.Title);
+            Assert.Equal("模板已锁定，可以正常使用", apps.WizardResult.Detail);
+            SoftwareQueueItemViewModel failed = Assert.Single(apps.WizardResult.Items, static item => item.IsFailed);
+            Assert.Equal(picked[1], failed.WingetId);
+            Assert.Equal(FakeSoftwareJobService.FailureDetail, failed.DetailText);
+            Assert.Equal(picked[0], Assert.Single(backend.CurrentState.Apps!).WingetId);
+            Assert.Empty(viewModel.Notifications);
+            CaptureInBothThemes(window, screenshotDir, "wizard_partial_failure");
+
+            // A retry that is refused changes nothing: the installed app can still be started from here.
+            string launchLabel = apps.WizardLaunchNowLabel;
+            Assert.True(apps.ShowWizardLaunchNowButton);
+            service.StartError = "Busy";
+            await apps.WizardResult.RetryCommand.ExecuteAsync(failed);
+            Assert.Equal("Busy", viewModel.ActiveDialog?.Message);
+            viewModel.ActiveDialog = null;
+            service.StartError = null;
+            service.Starts.RemoveAt(1);
+            Assert.True(apps.ShowWizardResult);
+            Assert.True(apps.ShowWizardLaunchNowButton);
+            Assert.Equal(launchLabel, apps.WizardLaunchNowLabel);
+            failed = Assert.Single(apps.WizardResult.Items, static item => item.IsFailed);
+
+            // 2. The retry only installs the failed app, into the same template, and keeps what the user chose for it.
+            Task retry = apps.WizardResult.RetryCommand.ExecuteAsync(failed);
+            await WaitUntilAsync(window, () => service.Starts.Count == 2);
+            Assert.Equal(template.Id, service.Starts[1].TemplateId);
+            Assert.Equal(picked[1], Assert.Single(service.Starts[1].Operations).WingetId);
+            Assert.Equal("正在安装软件 1/1", apps.WizardProgressTitle);
+            service.Complete(TemplateSoftwareJobItemStatus.Succeeded);
+            await retry;
+            PumpUi(window);
+            Assert.Equal("安装完成", apps.WizardResult.Title);
+            Assert.Equal("2 个应用已可用，模板已锁定", apps.WizardResult.Detail);
+            Assert.Equal(picked, apps.WizardResult.Items.Select(static item => item.WingetId));
+            SandboxAppEntry retried = Assert.Single(backend.CurrentState.Apps!, app => app.WingetId == picked[1]);
+            Assert.True(retried.EnableBehaviorMonitoring);
+            Assert.Equal(NetworkIsolationMode.AirGapped, retried.Network!.Mode);
+            Assert.True(shortcuts.GetShortcutStatus(retried.Id).HasDesktopShortcut);
+            Assert.False(shortcuts.GetShortcutStatus(retried.Id).HasStartMenuShortcut);
+            CaptureInBothThemes(window, screenshotDir, "wizard_retry_done");
+            apps.CloseAddAppWizardCommand.Execute(null);
+
+            // 3. In the background only a notification reports the failure. The next visit offers the retry once.
+            install = StartInstall(1);
+            apps.RunWizardInBackgroundCommand.Execute(null);
+            viewModel.Notifications.Clear();
+            service.Complete(TemplateSoftwareJobItemStatus.Failed);
+            await install;
+            NotificationToastItem toast = Assert.Single(viewModel.Notifications);
+            Assert.Equal("安装失败", toast.Title);
+            Assert.Contains(service.Starts[2].Operations[0].DisplayName, toast.Body, StringComparison.Ordinal);
+            apps.OpenAddAppWizardCommand.Execute(null);
+            Assert.True(apps.ShowWizardResult);
+            apps.CloseAddAppWizardCommand.Execute(null);
+            apps.OpenAddAppWizardCommand.Execute(null);
+            Assert.Equal(1, apps.WizardStep);
+            apps.CloseAddAppWizardCommand.Execute(null);
+
+            // The notification leads to the software window. A retry there keeps the settings of the wizard as well.
+            install = StartInstall(1);
+            apps.RunWizardInBackgroundCommand.Execute(null);
+            await viewModel.RefreshStateAsync();
+            viewModel.JumpToActiveSidebarOperationCommand.Execute(null);
+            Assert.True(apps.IsAddAppWizardOpen);
+            Assert.Equal(3, apps.WizardStep);
+            apps.RunWizardInBackgroundCommand.Execute(null);
+            service.Complete(TemplateSoftwareJobItemStatus.Failed);
+            await install;
+            string retriedElsewhere = service.Starts[3].Operations[0].WingetId;
+            Assert.DoesNotContain(backend.CurrentState.Apps!, app => app.WingetId == retriedElsewhere);
+            service.Job = service.Job! with { OperationId = "swjob-window", IsRunning = true, IsCompleted = false };
+            service.SetPhase(TemplateSoftwareJobPhase.RunningQueue, TemplateSoftwareJobItemStatus.Installing);
+            await viewModel.RefreshStateAsync();
+            service.Complete(TemplateSoftwareJobItemStatus.Succeeded);
+            await viewModel.RefreshStateAsync();
+            await WaitUntilAsync(window, () => backend.CurrentState.Apps!.Any(app => app.WingetId == retriedElsewhere));
+            retried = Assert.Single(backend.CurrentState.Apps!, app => app.WingetId == retriedElsewhere);
+            Assert.Equal(NetworkIsolationMode.AirGapped, retried.Network!.Mode);
+            await WaitUntilAsync(window, () => shortcuts.GetShortcutStatus(retried.Id).HasDesktopShortcut);
+            apps.OpenAddAppWizardCommand.Execute(null);
+            Assert.Equal(1, apps.WizardStep);
+            apps.CloseAddAppWizardCommand.Execute(null);
+
+            // 4. Stopping keeps the app that is installed by then, and the wizard stays until the template is ready.
+            viewModel.Notifications.Clear();
+            install = StartInstall(2);
+            string kept = service.Starts[4].Operations[0].WingetId;
+            service.SetPhase(TemplateSoftwareJobPhase.RunningQueue, TemplateSoftwareJobItemStatus.Succeeded, TemplateSoftwareJobItemStatus.Queued);
+            await apps.CancelAddAppWizardCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.Equal(TemplateSoftwareJobActions.CancelAll, Assert.Single(service.Changes).Action);
+            Assert.True(apps.IsAddAppWizardOpen);
+            Assert.False(apps.CanStopWizardInstall);
+            Assert.Equal("正在停止…", apps.WizardProgressTitle);
+            service.Complete();
+            await install;
+            PumpUi(window);
+            Assert.Equal("安装已停止", apps.WizardResult.Title);
+            Assert.Equal("已取消", Assert.Single(apps.WizardResult.Items, static item => item.IsCanceled).DetailText);
+            Assert.Contains(backend.CurrentState.Apps!, app => app.WingetId == kept);
+            await viewModel.RefreshStateAsync();
+            Assert.Empty(viewModel.Notifications);
+            CaptureInBothThemes(window, screenshotDir, "wizard_stopped");
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+
+        Task StartInstall(int appCount)
+        {
+            apps.OpenAddAppWizardCommand.Execute(null);
+            PumpUi(window);
+            foreach (StoreAppCardViewModel card in apps.WizardStore.CuratedApps.Where(static card => !card.IsInstalled).Take(appCount).ToArray())
+            {
+                apps.WizardStore.ToggleCardCommand.Execute(card);
+            }
+
+            apps.WizardGoNextCommand.Execute(null);
+            apps.SetWizardNetOfflineCommand.Execute(null);
+            apps.WizardBehaviorMonitoring = true;
+            apps.WizardCreateStartMenuShortcut = false;
+            Task task = apps.StartWizardInstallCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.Equal(3, apps.WizardStep);
+            return task;
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task AddAppWizardKeepsItsInstallApartFromTheJobOfAnotherTemplate()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        (SandvisorStateDocument seed, _) = CreateAppsSeedState("zh-CN");
+        SoftwareTemplateRecord other = seed.Templates[0] with { Name = "日常", SoftwareInventory = [] };
+        var backend = new RecordingBackendClient(
+            seed with
+            {
+                Templates = [other],
+                Sandboxes = [],
+                Apps = [],
+                Settings = seed.Settings with { OnboardingCompleted = true },
+            },
+            []);
+        var service = new FakeSoftwareJobService(backend) { IsTemplateBuildPaused = true };
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail, appShortcutService: CreateIsolatedShortcutService());
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+        AppsViewModel apps = viewModel.Apps;
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateAppsCommand.Execute(null);
+
+            // The wizard creates a template in the background while the Templates page installs into another one.
+            OpenWizardWith("Google.Chrome");
+            apps.WizardCreateNewTemplate = true;
+            apps.WizardNewTemplateName = "工作";
+            apps.WizardGoNextCommand.Execute(null);
+            Task install = apps.StartWizardInstallCommand.ExecuteAsync(null);
+            PumpUi(window);
+            apps.RunWizardInBackgroundCommand.Execute(null);
+            Assert.True(apps.IsWizardInstallInFlight);
+            service.Job = FakeSoftwareJobService.CreateJob(
+                other,
+                TemplateSoftwareJobPhase.RunningQueue,
+                TemplateSoftwareJobItemStatus.Installing,
+                TemplateSoftwareJobItemStatus.Queued);
+            await viewModel.RefreshStateAsync();
+
+            // 1. The progress and the cancel button of an app lead to the install that the app belongs to.
+            AppLauncherTileViewModel otherTile = Assert.Single(apps.AllApps, app => app.WingetId == "Mozilla.Firefox");
+            apps.ViewInstallProgressForTileCommand.Execute(otherTile);
+            Assert.False(apps.IsAddAppWizardOpen);
+            Assert.True(viewModel.IsTemplateSoftwareModalOpen);
+            viewModel.CloseTemplateSoftwareModal();
+
+            // The top bar names the job of the other template, so it has to open that one too.
+            Assert.Equal("正在安装软件 1/2", viewModel.StandbyStatusText);
+            viewModel.JumpToActiveSidebarOperationCommand.Execute(null);
+            Assert.False(apps.IsAddAppWizardOpen);
+            Assert.True(viewModel.IsTemplateSoftwareModalOpen);
+            Assert.Equal(other.Id, viewModel.TemplateSoftwareModal.CurrentTemplateId);
+            viewModel.CloseTemplateSoftwareModal();
+            viewModel.NavigateAppsCommand.Execute(null);
+
+            // 2. Adding apps to the other job is refused, because the wizard would lose track of its own install.
+            OpenWizardWith("VideoLAN.VLC");
+            apps.WizardCreateNewTemplate = false;
+            apps.WizardSelectedTemplate = Assert.Single(apps.WizardTemplateOptions, option => option.TemplateId == other.Id);
+            apps.WizardGoNextCommand.Execute(null);
+            await apps.StartWizardInstallCommand.ExecuteAsync(null);
+            Assert.Empty(service.Changes);
+            Assert.Contains("Google Chrome", viewModel.ActiveDialog?.Message, StringComparison.Ordinal);
+            viewModel.ActiveDialog = null;
+            apps.CloseAddAppWizardCommand.Execute(null);
+
+            await apps.CancelInstallForTileCommand.ExecuteAsync(otherTile);
+            Assert.Equal(other.Id, Assert.Single(service.Changes).TemplateId);
+            Assert.True(apps.IsWizardInstallInFlight);
+
+            // 3. The new template is ready, but its job is refused. Nothing pretends to be installing after that.
+            service.Complete();
+            await viewModel.RefreshStateAsync();
+            Assert.Equal("Google.Chrome", Assert.Single(apps.AllApps, static app => app.IsInstalling).WingetId);
+            service.StartError = "Declined";
+            service.IsTemplateBuildPaused = false;
+            await install;
+            await viewModel.RefreshStateAsync();
+            Assert.Single(service.Starts);
+            Assert.NotEqual(other.Id, service.Starts[0].TemplateId);
+            Assert.DoesNotContain(apps.AllApps, static app => app.IsInstalling);
+            Assert.Contains(viewModel.Notifications, static toast => toast.Body == "Declined");
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+
+        void OpenWizardWith(string wingetId)
+        {
+            apps.OpenAddAppWizardCommand.Execute(null);
+            PumpUi(window);
+            apps.WizardStore.ToggleCardCommand.Execute(Assert.Single(apps.WizardStore.CuratedApps, card => card.WingetId == wingetId));
+        }
+    }
+
+    private static async Task WaitUntilAsync(Window window, Func<bool> condition)
+    {
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (!condition())
+        {
+            Assert.True(DateTimeOffset.UtcNow < deadline, "The expected state did not appear in time.");
+            await Task.Delay(20, TestContext.Current.CancellationToken);
+            PumpUi(window);
         }
     }
 

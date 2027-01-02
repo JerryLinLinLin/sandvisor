@@ -1010,7 +1010,9 @@ internal sealed partial class TrayDaemonHost
         if (job.IsRunning)
         {
             Volatile.Write(ref _hasActiveSoftwareJob, 1);
-            Volatile.Write(ref _lastObservedRunningSoftwareJobOpId, job.OperationId);
+
+            // Only a job that runs without the UI is announced here. The UI tells the user about the others itself.
+            Volatile.Write(ref _lastObservedRunningSoftwareJobOpId, _bridgeServer.IsUiConnected ? null : job.OperationId);
             return;
         }
 
@@ -1021,42 +1023,58 @@ internal sealed partial class TrayDaemonHost
         }
 
         string? lastRunningOpId = Volatile.Read(ref _lastObservedRunningSoftwareJobOpId);
-        if (!string.Equals(lastRunningOpId, job.OperationId, StringComparison.Ordinal))
+        if (string.Equals(lastRunningOpId, job.OperationId, StringComparison.Ordinal))
         {
-            return;
+            AnnounceFinishedSoftwareJob(job);
         }
+    }
 
+    private async Task AnnounceJobThatEndedBeforeUiConnectedAsync(string operationId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+                cancellationToken).ConfigureAwait(false);
+            if (response.TemplateSoftwareJob is { IsCompleted: true, CanViewDetails: true } job
+                && string.Equals(job.OperationId, operationId, StringComparison.Ordinal))
+            {
+                AnnounceFinishedSoftwareJob(job);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Debug("TrayHost", $"Software job connect probe skipped: {ex.Message}");
+        }
+    }
+
+    private void AnnounceFinishedSoftwareJob(TemplateSoftwareJobState job)
+    {
         if (string.Equals(Interlocked.Exchange(ref _notifiedSoftwareJobOpId, job.OperationId), job.OperationId, StringComparison.Ordinal))
         {
             return;
         }
 
+        if (!SoftwareJobText.IsWorthANotification(job))
+        {
+            return;
+        }
+
         string launchArgs = ToastXmlBuilder.BuildOpenSoftwareJobArguments(job.TemplateId);
-        if (job.Phase is TemplateSoftwareJobPhase.Failed or TemplateSoftwareJobPhase.CompletedWithErrors)
-        {
-            _toastNotifications.ShowActionToast(
-                AppStrings.Format("SoftwareStore.ToastFailedTitleFormat", job.TemplateName),
-                job.ErrorMessage ?? AppStrings.Get("SoftwareStore.ToastFailedBody"),
-                launchArgs,
-                NativeNotificationSeverity.Warning,
-                tag: $"swjob-{job.TemplateId}",
-                group: "sandvisor-software");
-        }
-        else if (job.Phase == TemplateSoftwareJobPhase.Completed)
-        {
-            string body = job.AutoSealed
-                ? AppStrings.Get("SoftwareStore.ToastCompletedSealedBody")
-                : (job.ReadyToOpenRdp
-                    ? AppStrings.Get("SoftwareStore.ToastReadyForDesktopBody")
-                    : AppStrings.Get("SoftwareStore.ToastCompletedBody"));
-            _toastNotifications.ShowActionToast(
-                AppStrings.Format("SoftwareStore.ToastCompletedTitleFormat", job.TemplateName),
-                body,
-                launchArgs,
-                NativeNotificationSeverity.Info,
-                tag: $"swjob-{job.TemplateId}",
-                group: "sandvisor-software");
-        }
+        _toastNotifications.ShowActionToast(
+            SoftwareJobText.GetResultTitle(job),
+            job.ReadyToOpenRdp
+                ? AppStrings.Get("SoftwareStore.ToastReadyForDesktopBody")
+                : SoftwareJobText.GetNotificationBody(job),
+            launchArgs,
+            job.Phase == TemplateSoftwareJobPhase.Completed
+                ? NativeNotificationSeverity.Info
+                : NativeNotificationSeverity.Warning,
+            tag: $"swjob-{job.TemplateId}",
+            group: "sandvisor-software");
     }
 
     // ---------- Single-Owner Display Session Tracking & Post-Reboot Silent RAIL/Desktop Reconnect ----------

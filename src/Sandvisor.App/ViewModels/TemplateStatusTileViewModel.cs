@@ -34,6 +34,7 @@ public enum AppUnavailableReason
     TemplateBeingEdited = 1,
     TemplateNotLocked = 2,
     TemplateUpdating = 3,
+    TemplateLocking = 4,
 }
 
 public enum TemplateStatusKind

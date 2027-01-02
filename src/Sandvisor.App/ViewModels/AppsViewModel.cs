@@ -282,7 +282,18 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(ShowTemplateSubtitleFallback))]
     [NotifyPropertyChangedFor(nameof(HasRememberedChoice))]
     [NotifyPropertyChangedFor(nameof(TileTooltip))]
+    [NotifyPropertyChangedFor(nameof(ShowInstallSpinner))]
     public partial bool IsInstalling { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether the app is installed already and only waits for the rest of the job.
+    /// </summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowInstallSpinner))]
+    public partial bool IsInstallDone { get; set; }
+
+    [ObservableProperty]
+    public partial bool CanCancelInstall { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(TileTooltip))]
@@ -310,10 +321,13 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
         AppUnavailableReason.TemplateBeingEdited => Loc.Instance.AppsUnavailableEditing,
         AppUnavailableReason.TemplateNotLocked => Loc.Instance.AppsUnavailableNotLocked,
         AppUnavailableReason.TemplateUpdating => Loc.Instance.AppsUnavailableUpdating,
+        AppUnavailableReason.TemplateLocking => Loc.GetApp("SoftwareStore.StageLocking"),
         _ => string.Empty,
     };
 
     public bool IsNotInstalling => !IsInstalling;
+
+    public bool ShowInstallSpinner => IsInstalling && !IsInstallDone;
 
     public double IconOpacity => IsLaunching || IsInstalling || IsUnavailable ? 0.45 : 1.0;
 
@@ -355,7 +369,13 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
 
     public string StopAllMenuLabel => Loc.FormatApp("Apps.MenuStopAllFormat", RunningCount);
 
-    public string TileTooltip => IsInstalling || UnavailableReason == AppUnavailableReason.TemplateUpdating
+    /// <summary>
+    /// Gets whether a software job works on the template, so that a click shows its progress.
+    /// </summary>
+    public bool HasInstallProgress => IsInstalling
+        || UnavailableReason is AppUnavailableReason.TemplateUpdating or AppUnavailableReason.TemplateLocking;
+
+    public string TileTooltip => HasInstallProgress
         ? Loc.FormatApp("Apps.InstallingTileTooltipFormat", TemplateName)
         : IsUnavailable
             ? Loc.FormatApp("Apps.UnavailableTooltipFormat", TemplateName)
@@ -448,6 +468,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     private readonly Func<NetworkProfileConfig, Action<NetworkProfileConfig>, Task> _openCustomNetworkAsync;
     private readonly ShellUiCallbacks _ui;
     private readonly AppTemplateActions _templateActions;
+    private readonly Action<TemplateSoftwareJobState> _publishSoftwareJob;
     private readonly Action<string>? _openTemplateSoftwareModal;
 
     private SandvisorStateDocument? _lastState;
@@ -467,6 +488,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         Func<NetworkProfileConfig, Action<NetworkProfileConfig>, Task> openCustomNetworkAsync,
         ShellUiCallbacks ui,
         AppTemplateActions templateActions,
+        Action<TemplateSoftwareJobState> publishSoftwareJob,
         Action<string>? openTemplateSoftwareModal = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
@@ -478,6 +500,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         ArgumentNullException.ThrowIfNull(openCustomNetworkAsync);
         ArgumentNullException.ThrowIfNull(ui);
         ArgumentNullException.ThrowIfNull(templateActions);
+        ArgumentNullException.ThrowIfNull(publishSoftwareJob);
 
         _backend = backend;
         _railController = railController;
@@ -488,6 +511,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         _openCustomNetworkAsync = openCustomNetworkAsync;
         _ui = ui;
         _templateActions = templateActions;
+        _publishSoftwareJob = publishSoftwareJob;
         _openTemplateSoftwareModal = openTemplateSoftwareModal;
 
         SettingsClipboardOptions =
@@ -517,6 +541,9 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             SoftwareStoreUsage.AddApps,
             new SoftwareStoreActions(StartManualInstallAsync));
         WizardStore.SelectionChanged += NotifyWizardSelectionChanged;
+        WizardResult = new SoftwareJobResultViewModel(
+            RetryFailedAppsAsync,
+            item => item.BindIcon(_catalog, FindTemplate(WizardResult?.Job?.TemplateId ?? _wizardJob?.TemplateId)));
 
         _catalog.IconsUpdated += OnCatalogIconsUpdated;
         SandvisorLocalizer.LanguageChanged += OnLanguageChanged;
@@ -876,6 +903,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     {
         ArgumentNullException.ThrowIfNull(state);
 
+        SyncWizardJob(activeTemplateSoftwareJob);
         SandvisorStateDocument? previousState = _lastState;
         _lastState = state;
         _lastRunning = running ?? [];
@@ -890,6 +918,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(SettingsGpuDisabledTooltip));
 
         ReconcileAppsFromState(state, _lastRunning);
+        AdoptRetryOfSoftwareWindow(activeTemplateSoftwareJob);
         RemoveShortcutsOfRemovedApps(previousState, state);
         ReportFinishedSoftwareChecks(previousState, state);
 
@@ -903,6 +932,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
     public void SyncTemplateSoftwareJob(TemplateSoftwareJobState? job)
     {
+        SyncWizardJob(job);
         TemplateSoftwareJobState? next = job is { IsRunning: true } j ? j : null;
         if (_activeTemplateSoftwareJob is null && next is null)
         {
@@ -917,13 +947,27 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         }
     }
 
+    /// <summary>
+    /// Returns whether the open wizard shows the progress of the job in the given template.
+    /// </summary>
+    public bool IsShowingInstallOf(string templateId) =>
+        IsAddAppWizardOpen
+        && WizardStep == 3
+        && string.Equals(_wizardActiveSoftwareJobTemplateId, templateId, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Returns whether the wizard installs apps into the given template. Without a job yet, its chosen apps tell.
+    /// </summary>
+    public bool IsInstallingInto(string templateId) =>
+        IsWizardInstallInFlight
+        && (_wizardActiveSoftwareJobTemplateId is { } jobTemplateId
+            ? string.Equals(jobTemplateId, templateId, StringComparison.OrdinalIgnoreCase)
+            : _pendingAppRegistrations.ContainsKey(templateId));
+
     public void OpenActiveInstallProgress(string? templateId = null)
     {
         IsHiddenAppsPopoverOpen = false;
-        if (IsWizardInstallInFlight
-            && (string.IsNullOrWhiteSpace(templateId)
-                || string.IsNullOrWhiteSpace(_wizardActiveSoftwareJobTemplateId)
-                || string.Equals(_wizardActiveSoftwareJobTemplateId, templateId, StringComparison.OrdinalIgnoreCase)))
+        if (string.IsNullOrWhiteSpace(templateId) ? IsWizardInstallInFlight : IsInstallingInto(templateId))
         {
             WizardStep = 3;
             IsAddAppWizardOpen = true;
@@ -953,10 +997,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (IsWizardInstallInFlight
-            && (string.IsNullOrWhiteSpace(tile.TemplateId)
-                || string.IsNullOrWhiteSpace(_wizardActiveSoftwareJobTemplateId)
-                || string.Equals(tile.TemplateId, _wizardActiveSoftwareJobTemplateId, StringComparison.OrdinalIgnoreCase)))
+        if (string.IsNullOrWhiteSpace(tile.TemplateId) ? IsWizardInstallInFlight : IsInstallingInto(tile.TemplateId))
         {
             await CancelAddAppWizardAsync();
             return;
@@ -964,23 +1005,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
         if (!string.IsNullOrWhiteSpace(tile.TemplateId))
         {
-            try
-            {
-                _ = await _backend.SendAsync(new IpcRequest(
-                    Guid.NewGuid().ToString("N"),
-                    IpcCommands.ModifyTemplateSoftwareJob,
-                    ModifyTemplateSoftwareJob: new ModifyTemplateSoftwareJobRequest(tile.TemplateId, TemplateSoftwareJobActions.CancelAll)));
-                if (string.Equals(_activeTemplateSoftwareJob?.TemplateId, tile.TemplateId, StringComparison.OrdinalIgnoreCase))
-                {
-                    _activeTemplateSoftwareJob = null;
-                }
-
-                await _refreshStateAsync();
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                _ui.ShowErrorDialog(ex.Message);
-            }
+            await StopSoftwareJobAsync(tile.TemplateId);
         }
     }
 
@@ -1065,7 +1090,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (tile.IsInstalling || tile.UnavailableReason == AppUnavailableReason.TemplateUpdating)
+        if (tile.HasInstallProgress)
         {
             OpenActiveInstallProgress(tile.TemplateId);
             return;
@@ -2116,7 +2141,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         }
 
         // Build desired merged list of tiles.
-        var desired = new List<(string Id, string DisplayName, string TemplateId, string TemplateName, string AppKey, string? WingetId, string? IconKey, bool NeedsLightBackdrop, GuestAppLaunchTarget? LaunchTarget, bool IsPersisted, AppLaunchModePreference LaunchMode, string? BoundSbId, string? BoundSbName, AppReclickPreference ReclickMode, NetworkProfileConfig? Network, bool Monitoring, GpuSettings? Gpu, ClipboardMode? Clipboard, string? BorderHex, bool IsInstalling, string InstallStatusText)>();
+        var desired = new List<(string Id, string DisplayName, string TemplateId, string TemplateName, string AppKey, string? WingetId, string? IconKey, bool NeedsLightBackdrop, GuestAppLaunchTarget? LaunchTarget, bool IsPersisted, AppLaunchModePreference LaunchMode, string? BoundSbId, string? BoundSbName, AppReclickPreference ReclickMode, NetworkProfileConfig? Network, bool Monitoring, GpuSettings? Gpu, ClipboardMode? Clipboard, string? BorderHex, bool IsInstalling, bool IsInstallDone, string InstallStatusText)>();
         var emittedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var emittedCompositeKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -2169,6 +2194,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                         saved.Gpu,
                         saved.Clipboard,
                         saved.BorderAccentHex,
+                        false,
                         false,
                         string.Empty));
                 }
@@ -2238,6 +2264,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                     null,
                     null,
                     null,
+                    false,
                     false,
                     string.Empty));
             }
@@ -2359,6 +2386,8 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                 AllApps.Add(tile);
             }
 
+            tile.IsInstallDone = d.IsInstallDone;
+            tile.CanCancelInstall = d.IsInstalling && CanCancelInstallIn(d.TemplateId);
             tile.UnavailableReason = unavailableReasons.GetValueOrDefault(d.TemplateId);
             RefreshTileIconBitmap(tile);
         }
@@ -2675,6 +2704,8 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             {
                 RefreshWizardPreviewIcon();
             }
+
+            WizardResult.RefreshIcons();
         }
 
         if (Application.Current is null || Dispatcher.UIThread.CheckAccess())
