@@ -2098,7 +2098,7 @@ public sealed class SandboxesAndNetworkUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(50, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(51, viewModel.Settings.Search.MatchCount);
 
             // Capture Settings Behavior Analysis section (Light & Dark) with toggle OFF by default.
             if (!string.IsNullOrWhiteSpace(captureDir))

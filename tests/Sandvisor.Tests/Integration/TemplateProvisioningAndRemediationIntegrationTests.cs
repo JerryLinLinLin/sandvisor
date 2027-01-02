@@ -25,6 +25,7 @@ using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
+using Sandvisor.GuestAgent;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.GuestAgent.WinFsp;
 using Sandvisor.Service.Ipc;
@@ -84,8 +85,24 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
             winFspMsiPath: hostWinFspMsiPath,
             processorArchitecture: "amd64",
             imageLanguage: "zh-CN",
-            provisioningOptions: null,
+            provisioningOptions: new TemplateProvisioningOptions(GuestUsername: " Casey.dev-01 "),
             cancellationToken: ct);
+
+        // Names that could break out of the SYSTEM setup scripts or collide with a Windows account never reach the disk.
+        foreach (string rejectedUsername in new[] { "a'; calc; '", "a&calc", "%PATH%", "a b", "-dev", "dev.", "Administrator", "nul.txt", "dwm-team", "UMFD-1", "desktop.ini", "Benutzer", "沙盒", new string('a', 21) })
+        {
+            string rejectedRoot = Path.Combine(hostStagingDir, "rejected-username");
+            await Assert.ThrowsAsync<ArgumentException>(() => InvokeStageTemplateGuestEnvironmentToRootAsync(
+                target: null,
+                windowsRoot: rejectedRoot,
+                guestAgentBinaryPath: hostAgentPath,
+                winFspMsiPath: hostWinFspMsiPath,
+                processorArchitecture: "amd64",
+                imageLanguage: "en-US",
+                provisioningOptions: new TemplateProvisioningOptions(GuestUsername: rejectedUsername),
+                cancellationToken: ct));
+            Assert.False(Directory.Exists(rejectedRoot));
+        }
 
         GuestEnvironmentLayout layoutA = stagedA.Layout;
         GuestEnvironmentLayout layoutB = stagedB.Layout;
@@ -104,7 +121,7 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
         Assert.NotEqual(layoutA.GuestComputerName, layoutB.GuestComputerName, StringComparer.OrdinalIgnoreCase);
 
         Assert.Equal(SandvisorConstants.DefaultGuestUsername, stagedA.GuestUsername);
-        Assert.Equal(SandvisorConstants.DefaultGuestUsername, stagedB.GuestUsername);
+        Assert.Equal("Casey.dev-01", stagedB.GuestUsername);
         Assert.False(string.IsNullOrWhiteSpace(stagedA.ProtectedPasswordBase64));
         Assert.False(string.IsNullOrWhiteSpace(stagedB.ProtectedPasswordBase64));
         Assert.NotEqual(stagedA.ProtectedPasswordBase64, stagedB.ProtectedPasswordBase64, StringComparer.Ordinal);
@@ -197,6 +214,24 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
             Assert.True(File.Exists(setupCompletePath));
             string setupCompleteText = await File.ReadAllTextAsync(setupCompletePath, ct);
 
+            // The account Windows creates, the password policy, the first-boot policy pass, and the GuestAgent
+            // service must all target the same username.
+            Assert.Contains($"Set-LocalUser -Name '{staged.GuestUsername}'", setupCompleteText, StringComparison.Ordinal);
+            string initPolicyLine = Assert.Single(
+                provisionText.Split("\r\n"),
+                static line => line.Contains("--init-policy", StringComparison.Ordinal));
+            Assert.Equal(staged.GuestUsername, GuestAgentOptions.Parse(initPolicyLine.Split(' ')).GuestUsername);
+            string[] serviceRegistrationLines = [.. $"{provisionText}\r\n{setupCompleteText}"
+                .Split("\r\n")
+                .Where(static line => line.Contains("binPath=", StringComparison.Ordinal))];
+            Assert.Equal(3, serviceRegistrationLines.Length);
+            Assert.All(serviceRegistrationLines, line =>
+            {
+                int commandStart = line.IndexOf("binPath= \"", StringComparison.Ordinal) + "binPath= \"".Length;
+                string serviceCommand = line[commandStart..line.IndexOf("\" start=", commandStart, StringComparison.Ordinal)];
+                Assert.Equal(staged.GuestUsername, GuestAgentOptions.Parse(serviceCommand.Split(' ')).GuestUsername);
+            });
+
             Assert.Contains($"call \"{provisionGuestPath}\"", setupCompleteText, StringComparison.Ordinal);
             Assert.Contains("del /f /q \"C:\\Windows\\Panther\\Unattend.xml\"", setupCompleteText, StringComparison.Ordinal);
             int deleteMsiIndex = setupCompleteText.IndexOf(
@@ -243,7 +278,7 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
         string? capturedCanceledVhdxPath = null;
 
         TemplateProvisioningHookOverride =
-            async (_, templateVhdxPath, reportStep, buildCt) =>
+            async (_, templateVhdxPath, _, reportStep, buildCt) =>
             {
                 Volatile.Write(ref capturedCanceledVhdxPath, templateVhdxPath);
                 reportStep("TemplateStep.StagingGuest", 35, null, false);
@@ -353,8 +388,12 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
             TemplateProvisioningHookOverride = null;
         }
 
-        // 2. Completed manual CreateTemplate auto-seals read-only with v2 TemplateEnvironmentVersion
-        //    and populated randomized Guest* layout + DPAPI credentials.
+        // 2. Completed manual CreateTemplate auto-seals read-only with v2 TemplateEnvironmentVersion, the username
+        //    chosen in Settings, and populated randomized Guest* layout + DPAPI credentials.
+        const string ChosenUsername = "Casey.dev-01";
+        await ConfigStore.UpdateSettingsAsync(
+            (await ConfigStore.GetSettingsAsync(ct)) with { TemplateGuestUsername = ChosenUsername },
+            ct);
         SoftwareTemplateRecord sealedTemplate = await CreateTemplateViaPipeAsync(
             "Provisioned Ready Template",
             baseImage.Id,
@@ -362,7 +401,7 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
 
         Assert.True(sealedTemplate.IsSealedReadOnly);
         Assert.Equal(GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion, sealedTemplate.TemplateEnvironmentVersion);
-        Assert.Equal(SandvisorConstants.DefaultGuestUsername, sealedTemplate.GuestUsername);
+        Assert.Equal(ChosenUsername, sealedTemplate.GuestUsername);
         Assert.Null(sealedTemplate.ProtectedPasswordBase64);
         Assert.False(string.IsNullOrWhiteSpace(sealedTemplate.GuestAgentExecutablePath));
         Assert.False(string.IsNullOrWhiteSpace(sealedTemplate.GuestAgentServiceName));
@@ -382,7 +421,11 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
         Assert.False(string.IsNullOrWhiteSpace(BaseImageBuilder.UnprotectPassword(storedSealed.ProtectedPasswordBase64)));
 
         // 3. CloneTemplate -> verify clone preserves TemplateEnvironmentVersion and all Guest* layout + credentials on disk
-        //    while redacting ProtectedPasswordBase64 over IPC.
+        //    while redacting ProtectedPasswordBase64 over IPC. A later username change must not reach the clone,
+        //    because its disk already contains the original account.
+        await ConfigStore.UpdateSettingsAsync(
+            (await ConfigStore.GetSettingsAsync(ct)) with { TemplateGuestUsername = "someone-else" },
+            ct);
         IpcResponse cloneResp = await Client.SendAsync(
             new IpcRequest(
                 Guid.NewGuid().ToString("N"),
@@ -396,7 +439,7 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
 
         Assert.False(clonedTemplate.IsSealedReadOnly);
         Assert.Equal(sealedTemplate.TemplateEnvironmentVersion, clonedTemplate.TemplateEnvironmentVersion);
-        Assert.Equal(sealedTemplate.GuestUsername, clonedTemplate.GuestUsername);
+        Assert.Equal(ChosenUsername, clonedTemplate.GuestUsername);
         Assert.Null(clonedTemplate.ProtectedPasswordBase64);
         Assert.Equal(sealedTemplate.GuestAgentExecutablePath, clonedTemplate.GuestAgentExecutablePath);
         Assert.Equal(sealedTemplate.GuestAgentServiceName, clonedTemplate.GuestAgentServiceName);
@@ -426,6 +469,8 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
         {
             string redactedStateJson = await ReadZipEntryTextAsync(archive, "state-redacted.json", ct);
             Assert.DoesNotContain(storedSealed.ProtectedPasswordBase64, redactedStateJson, StringComparison.Ordinal);
+            Assert.DoesNotContain(ChosenUsername, redactedStateJson, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("someone-else", redactedStateJson, StringComparison.OrdinalIgnoreCase);
 
             SandvisorStateDocument? redactedState = JsonSerializer.Deserialize(
                 redactedStateJson,

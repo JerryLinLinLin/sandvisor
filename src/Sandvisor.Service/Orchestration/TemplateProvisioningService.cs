@@ -21,6 +21,7 @@ namespace Sandvisor.Service.Orchestration;
 internal delegate Task<StagedTemplateGuestEnvironment> TemplateProvisioningHook(
     BaseImageRecord baseImage,
     string templateVhdxPath,
+    TemplateProvisioningOptions provisioningOptions,
     Action<string, int, IReadOnlyList<string>?, bool> reportStep,
     CancellationToken cancellationToken);
 
@@ -824,12 +825,21 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
             AddCompletedStep("TemplateStep.CreatingDiskDone");
 
             // Steps 2-4: WinFsp cache -> stage randomized guest layout -> first-boot AirGapped specialization VM.
+            SandvisorGlobalSettings currentSettings = await _configStore
+                .GetSettingsAsync(cancellationToken)
+                .ConfigureAwait(false);
+            var provisioningOptions = new TemplateProvisioningOptions(
+                TrimBackgroundServices: currentSettings.TemplateTrimBackgroundServices,
+                DisableSmartAppControl: currentSettings.TemplateDisableSmartAppControl,
+                GuestUsername: currentSettings.TemplateGuestUsername);
+
             StagedTemplateGuestEnvironment staged;
             if (_provisioningHook is not null)
             {
                 staged = await _provisioningHook(
                     baseImage,
                     templateVhdxPath,
+                    provisioningOptions,
                     (stageKey, percent, stageArgs, isDone) =>
                     {
                         if (isDone)
@@ -843,13 +853,6 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
             }
             else
             {
-                SandvisorGlobalSettings currentSettings = await _configStore
-                    .GetSettingsAsync(cancellationToken)
-                    .ConfigureAwait(false);
-                var provisioningOptions = new TemplateProvisioningOptions(
-                    TrimBackgroundServices: currentSettings.TemplateTrimBackgroundServices,
-                    DisableSmartAppControl: currentSettings.TemplateDisableSmartAppControl);
-
                 ReportProgress("TemplateStep.PreparingWinFsp", 15);
                 string? winFspPath = await EnsureWinFspInstallerCachedAsync(
                     requestedPath: null,

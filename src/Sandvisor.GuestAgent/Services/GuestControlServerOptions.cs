@@ -54,6 +54,8 @@ internal sealed record GuestControlServerOptions
 
     public string? ServiceName { get; init; }
 
+    public string GuestUsername { get; init; } = SandvisorConstants.DefaultGuestUsername;
+
     public Func<ActiveInteractiveSessionInfo?>? GuiSessionDiscoveryOverride { get; init; }
 
     public Func<GuiHelperRequest, CancellationToken, Task<GuiHelperResponse>>? GuiHelperDispatchOverride { get; init; }

@@ -29,6 +29,7 @@ internal static class SettingsCommand
         "template-clipboard",
         "template-trim-background-services",
         "template-disable-smart-app-control",
+        "template-username",
         "default-template",
         "default-lifecycle",
         "default-network",
@@ -394,6 +395,17 @@ internal static class SettingsCommand
             case "template-disable-smart-app-control":
                 scope = "admin";
                 return current with { TemplateDisableSmartAppControl = CliValueParsers.ParseBool(rawValue, key, "settings set") };
+
+            case "template-username":
+                scope = "admin";
+                if (!GuestUsernamePolicy.TryNormalize(rawValue, out string templateUsername))
+                {
+                    throw CliException.Usage(
+                        $"Invalid value '{rawValue}' for '{key}'. {GuestUsernamePolicy.RequirementText}",
+                        command: "settings set");
+                }
+
+                return current with { TemplateGuestUsername = templateUsername };
 
             // ---------- User-accessible keys ----------
             case "default-template":
@@ -845,6 +857,7 @@ internal static class SettingsCommand
         new("template-clipboard", CliValueParsers.FormatClipboardModeCli(s.TemplateClipboardMode), "admin", true),
         new("template-trim-background-services", s.TemplateTrimBackgroundServices ? "true" : "false", "admin", true),
         new("template-disable-smart-app-control", s.TemplateDisableSmartAppControl ? "true" : "false", "admin", true),
+        new("template-username", s.TemplateGuestUsername, "admin", true),
         new("default-template", s.DefaultTemplateId ?? "", "user", true),
         new("default-lifecycle", s.DefaultLifecycleMode.ToString().ToLowerInvariant(), "user", true),
         new("default-network", CliValueParsers.FormatNetworkModeCli(s.DefaultNetworkMode), "user", true),

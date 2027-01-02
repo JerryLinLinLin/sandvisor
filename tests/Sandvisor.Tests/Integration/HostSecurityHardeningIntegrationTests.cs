@@ -473,6 +473,28 @@ public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
         Assert.False(deniedTemplateSacChange.Success);
         Assert.Equal(IpcErrorCodes.ElevationRequired, deniedTemplateSacChange.ErrorCode);
 
+        IpcResponse deniedTemplateUsernameChange = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: prePerfSettings with { TemplateGuestUsername = "casey" }),
+            userACaller,
+            ct);
+        Assert.False(deniedTemplateUsernameChange.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, deniedTemplateUsernameChange.ErrorCode);
+
+        // The name reaches SYSTEM scripts inside the template, so even an elevated caller cannot store an unsafe one.
+        IpcResponse rejectedUnsafeUsername = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: prePerfSettings with { TemplateGuestUsername = "a' & calc" }),
+            adminCaller,
+            ct);
+        Assert.False(rejectedUnsafeUsername.Success);
+        Assert.Equal(IpcErrorCodes.InvalidArgument, rejectedUnsafeUsername.ErrorCode);
+        Assert.Equal("admin", (await harness.ConfigStore.GetSettingsAsync(ct)).TemplateGuestUsername);
+
         IpcResponse allowedUserWinSecChange = await harness.Orchestrator.HandleRequestAsync(
             new IpcRequest(
                 Guid.NewGuid().ToString("N"),
@@ -508,12 +530,14 @@ public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
                 {
                     TemplateTrimBackgroundServices = false,
                     TemplateDisableSmartAppControl = false,
+                    TemplateGuestUsername = " casey ",
                 }),
             adminCaller,
             ct);
         Assert.True(adminTemplateOptChange.Success, adminTemplateOptChange.ErrorMessage);
         Assert.False(adminTemplateOptChange.State!.Settings.TemplateTrimBackgroundServices);
         Assert.False(adminTemplateOptChange.State!.Settings.TemplateDisableSmartAppControl);
+        Assert.Equal("casey", (await harness.ConfigStore.GetSettingsAsync(ct)).TemplateGuestUsername);
         IpcResponse restoreAdminTemplateOpt = await harness.Orchestrator.HandleRequestAsync(
             new IpcRequest(
                 Guid.NewGuid().ToString("N"),
@@ -531,6 +555,7 @@ public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
         Assert.True(legacyPerfDefaults.DefaultDisableWindowsSecurity);
         Assert.True(legacyPerfDefaults.TemplateTrimBackgroundServices);
         Assert.True(legacyPerfDefaults.TemplateDisableSmartAppControl);
+        Assert.Equal("admin", legacyPerfDefaults.TemplateGuestUsername);
 
         IpcResponse deniedClearLog = await harness.Orchestrator.HandleRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ClearActivityLog),
@@ -1741,7 +1766,7 @@ public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
             vhdxManager,
             baseImageBuilder,
             warmStandbyPool,
-            templateProvisioningHook: static (_, _, reportStep, ct) =>
+            templateProvisioningHook: static (_, _, provisioningOptions, reportStep, ct) =>
             {
                 ct.ThrowIfCancellationRequested();
                 reportStep("TemplateStep.StagingGuestDone", 60, null, true);
@@ -1749,7 +1774,7 @@ public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
                 string protectedPwd = BaseImageBuilder.ProtectPassword($"SecPass!{Guid.NewGuid():N}"[..20]);
                 return Task.FromResult(new StagedTemplateGuestEnvironment(
                     layout,
-                    SandvisorConstants.DefaultGuestUsername,
+                    provisioningOptions.GuestUsername,
                     protectedPwd));
             },
             logger: NullLogger<SandboxOrchestrator>.Instance,

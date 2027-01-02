@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Security;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32;
+using Sandvisor.Core.Interop;
 
 namespace Sandvisor.GuestAgent.Services;
 
@@ -38,6 +39,7 @@ internal static class GuestProfileInitializer
         Func<string, string?> TryResolveRegisteredProfilePath,
         Func<string, bool> IsInitializedProfileDirectory,
         InvokeCreateProfileDelegate InvokeCreateProfile,
+        Action<string, ILogger?> RemoveShortName,
         Action<string, ILogger?> EnsureStandardSubdirectories,
         Action<int> SleepMilliseconds);
 
@@ -61,6 +63,7 @@ internal static class GuestProfileInitializer
         TryResolveRegisteredProfilePath: TryResolveRegisteredProfilePath,
         IsInitializedProfileDirectory: IsInitializedProfileDirectory,
         InvokeCreateProfile: InvokeNativeCreateProfile,
+        RemoveShortName: RemoveShortNameBestEffort,
         EnsureStandardSubdirectories: EnsureStandardProfileSubdirectoriesBestEffort,
         SleepMilliseconds: Thread.Sleep);
 
@@ -446,6 +449,11 @@ internal static class GuestProfileInitializer
             {
                 GuestProfileInitializerLog.ProfileCreated(logger, username, resolvedRoot ?? string.Empty);
             }
+
+            if (!string.IsNullOrWhiteSpace(resolvedRoot))
+            {
+                ops.RemoveShortName(resolvedRoot, logger);
+            }
         }
         else if (hresult == GuestSystemNative.HResultAlreadyExists)
         {
@@ -581,6 +589,32 @@ internal static class GuestProfileInitializer
         }
     }
 
+    /// <summary>
+    /// Removes the 8.3 alias that NTFS gives a profile folder whose name does not fit 8.3. Windows would otherwise
+    /// build <c>%TEMP%</c> from it (<c>C:\Users\CASEY~1.LON\...</c>), so the same file would be reported under two
+    /// paths and setup programs that unpack there could not be matched to their own files. This must follow the
+    /// creation directly, because Windows refuses the change while the profile is in use.
+    /// </summary>
+    internal static void RemoveShortNameBestEffort(string profileRoot, ILogger? logger)
+    {
+        using SafeKernelHandle folder = GuestSystemNative.CreateFileW(
+            profileRoot,
+            GuestSystemNative.DeleteAccess,
+            GuestSystemNative.FileShareRead | GuestSystemNative.FileShareWrite | GuestSystemNative.FileShareDelete,
+            securityAttributes: nint.Zero,
+            GuestSystemNative.OpenExisting,
+            GuestSystemNative.FileFlagBackupSemantics,
+            templateFile: nint.Zero);
+        if (folder.IsInvalid || !GuestSystemNative.SetFileShortNameW(folder, string.Empty))
+        {
+            int error = Marshal.GetLastPInvokeError();
+            if (logger is not null)
+            {
+                GuestProfileInitializerLog.ShortNameRemovalFailed(logger, profileRoot, error);
+            }
+        }
+    }
+
     private static void EnsureStandardProfileSubdirectoriesBestEffort(string profileRoot, ILogger? logger)
     {
         if (!Directory.Exists(profileRoot))
@@ -697,4 +731,10 @@ internal static partial class GuestProfileInitializerLog
         Level = LogLevel.Debug,
         Message = "Skipping profile pre-initialization for non-user folder segment '{FolderSegment}' (Win32 error {ErrorCode}).")]
     internal static partial void PathNotALocalUser(ILogger logger, string folderSegment, int errorCode);
+
+    [LoggerMessage(
+        EventId = 7008,
+        Level = LogLevel.Warning,
+        Message = "Could not remove the short name of profile folder '{ProfilePath}' (Win32 error {ErrorCode}).")]
+    internal static partial void ShortNameRemovalFailed(ILogger logger, string profilePath, int errorCode);
 }

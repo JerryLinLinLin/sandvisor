@@ -132,4 +132,14 @@ public sealed partial class SettingsView : UserControl
             e.Handled = true;
         }
     }
+
+    private void OnTemplateGuestUsernameKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter
+            && DataContext is SettingsViewModel { IsTemplateGuestUsernameDirty: true } vm)
+        {
+            vm.SaveTemplateGuestUsernameCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
 }

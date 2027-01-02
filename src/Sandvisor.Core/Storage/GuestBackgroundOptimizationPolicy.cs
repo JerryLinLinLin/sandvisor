@@ -1,4 +1,5 @@
 using System.Globalization;
+using Sandvisor.Core.Models;
 
 namespace Sandvisor.Core.Storage;
 
@@ -9,7 +10,8 @@ public readonly record struct GuestRegistryDwordPolicy(
 
 public sealed record TemplateProvisioningOptions(
     bool TrimBackgroundServices = true,
-    bool DisableSmartAppControl = true);
+    bool DisableSmartAppControl = true,
+    string GuestUsername = SandvisorConstants.DefaultGuestUsername);
 
 /// <summary>
 /// Declarative catalog of Windows 11, Microsoft Edge, WebView2, Smart App Control,

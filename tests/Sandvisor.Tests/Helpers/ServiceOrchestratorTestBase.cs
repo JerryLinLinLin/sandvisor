@@ -528,13 +528,14 @@ public abstract class ServiceOrchestratorTestBase : IAsyncDisposable
     private protected Task<StagedTemplateGuestEnvironment> RunTestTemplateProvisioningHookAsync(
         BaseImageRecord baseImage,
         string templateVhdxPath,
+        TemplateProvisioningOptions provisioningOptions,
         Action<string, int, IReadOnlyList<string>?, bool> reportStep,
         CancellationToken cancellationToken)
     {
         TemplateProvisioningHook? overrideHook = Volatile.Read(ref _templateProvisioningHookOverride);
         if (overrideHook is not null)
         {
-            return overrideHook(baseImage, templateVhdxPath, reportStep, cancellationToken);
+            return overrideHook(baseImage, templateVhdxPath, provisioningOptions, reportStep, cancellationToken);
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -547,7 +548,7 @@ public abstract class ServiceOrchestratorTestBase : IAsyncDisposable
 
         return Task.FromResult(new StagedTemplateGuestEnvironment(
             layout,
-            SandvisorConstants.DefaultGuestUsername,
+            provisioningOptions.GuestUsername,
             protectedPassword));
     }
 }

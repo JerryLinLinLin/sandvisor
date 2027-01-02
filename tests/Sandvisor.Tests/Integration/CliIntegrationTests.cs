@@ -199,6 +199,14 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         Assert.Equal(0, sacGetExit);
         Assert.Contains("\"value\": \"true\"", sacGetOut, StringComparison.Ordinal);
 
+        (int usernameGetExit, string usernameGetOut, _) = await InvokeCliAsync(["settings", "get", "template-username", "--json"], MakeEnv);
+        Assert.Equal(0, usernameGetExit);
+        Assert.Contains("\"value\": \"admin\"", usernameGetOut, StringComparison.Ordinal);
+
+        (int usernameSetExit, _, string usernameSetErr) = await InvokeCliAsync(["settings", "set", "template-username", "Administrator"], MakeEnv);
+        Assert.Equal(CliExitCodes.UsageError, usernameSetExit);
+        Assert.Contains("template-username", usernameSetErr, StringComparison.Ordinal);
+
         (int winSecSetOffExit, _, string winSecSetOffErr) = await InvokeCliAsync(["settings", "set", "default-disable-windows-security", "false"], MakeEnv);
         Assert.Equal(0, winSecSetOffExit);
         Assert.True(string.IsNullOrWhiteSpace(winSecSetOffErr), winSecSetOffErr);
@@ -679,6 +687,39 @@ public sealed class CliIntegrationTests : IAsyncDisposable
             ct);
         Assert.Equal(0, hiddenStopExit);
         Assert.Equal("sbx-other-user", observedStoppedId);
+
+        // 1e. 'settings set template-username' sends the trimmed name and leaves every other setting untouched.
+        string pipeUsername = $"Sandvisor.CliSettings.Username.{Guid.NewGuid():N}";
+        var settingsBefore = new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot);
+        SandvisorGlobalSettings? observedSettings = null;
+        (int usernameExit, string usernameOut, string usernameErr) = await InvokeCliWithScriptedPipeAsync(
+            pipeUsername,
+            currentUserSid,
+            expectedRequests: 2, // GetStatus -> UpdateSettings
+            (req, _) =>
+            {
+                observedSettings = req.Settings ?? observedSettings;
+                return new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    HasAdminAccess: true,
+                    State: new SandvisorStateDocument(4, req.Settings ?? settingsBefore, [], [], []));
+            },
+            ["settings", "set", "template-username", " Casey.dev-01 ", "--json"],
+            (o, e) => new CliRuntimeEnvironment(
+                pipeName: pipeUsername,
+                stdout: o,
+                stderr: e,
+                isInteractiveOverride: false,
+                isElevatedOverride: true,
+                sessionIdOverride: 1,
+                getEnvironmentVariable: static _ => null,
+                writeHostProxySettings: static _ => { }),
+            ct);
+        Assert.Equal(0, usernameExit);
+        Assert.True(string.IsNullOrWhiteSpace(usernameErr), usernameErr);
+        Assert.Equal(settingsBefore with { TemplateGuestUsername = "Casey.dev-01" }, observedSettings);
+        Assert.Contains("\"Casey.dev-01\"", usernameOut, StringComparison.Ordinal);
 
         // 2. --elevate triggers UAC requester -> retries command -> ALWAYS sends RevokeAdminSession on exit!
         string pipeElevate = $"Sandvisor.CliUac.Elevate.{Guid.NewGuid():N}";

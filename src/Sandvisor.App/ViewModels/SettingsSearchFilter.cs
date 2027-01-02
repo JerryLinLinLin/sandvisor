@@ -10,7 +10,7 @@ namespace Sandvisor.App.ViewModels;
 /// </summary>
 public sealed partial class SettingsSearchFilter : ObservableObject
 {
-    private const int TotalSettingsRowCount = 50;
+    private const int TotalSettingsRowCount = 51;
 
     // Both model rows lead to the same kind of setup, so a search for a provider or an API key shows both.
     private const string ModelSetupKeywords =
@@ -58,6 +58,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
     [ObservableProperty] public partial bool ShowTemplateResources { get; set; } = true;
     [ObservableProperty] public partial bool ShowTemplateNetwork { get; set; } = true;
     [ObservableProperty] public partial bool ShowTemplateClipboard { get; set; } = true;
+    [ObservableProperty] public partial bool ShowTemplateGuestUsername { get; set; } = true;
     [ObservableProperty] public partial bool ShowTemplateTrimBackgroundServices { get; set; } = true;
     [ObservableProperty] public partial bool ShowTemplateDisableSmartAppControl { get; set; } = true;
     [ObservableProperty] public partial bool ShowSectionTemplateDefaults { get; set; } = true;
@@ -212,6 +213,11 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowTemplateResources = Matches(terms, secTemplate, loc.SettingsDefaultResourcesLabel, "cpu memory ram cores resources 内存 核 资源");
         ShowTemplateNetwork = Matches(terms, secTemplate, loc.SettingsDefaultNetworkLabel, $"{loc.HomePrefOffline} {loc.HomePrefInternetOnly} network offline internet nat vpn 网络 断网 仅外网 自定义");
         ShowTemplateClipboard = Matches(terms, secTemplate, loc.SettingsDefaultClipboardLabel, "clipboard copy paste 剪贴板");
+        ShowTemplateGuestUsername = Matches(
+            terms,
+            secTemplate,
+            loc.SettingsTemplateGuestUsernameLabel,
+            $"{loc.TipSettingsTemplateGuestUsername} username user name account windows 用户名 账户 账号 使用者名稱 帳戶 ユーザー名 アカウント");
         ShowTemplateTrimBackgroundServices = Matches(
             terms,
             secTemplate,
@@ -225,6 +231,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowSectionTemplateDefaults = ShowTemplateResources
             || ShowTemplateNetwork
             || ShowTemplateClipboard
+            || ShowTemplateGuestUsername
             || ShowTemplateTrimBackgroundServices
             || ShowTemplateDisableSmartAppControl;
 
@@ -343,6 +350,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         if (ShowTemplateResources) { matches++; }
         if (ShowTemplateNetwork) { matches++; }
         if (ShowTemplateClipboard) { matches++; }
+        if (ShowTemplateGuestUsername) { matches++; }
         if (ShowTemplateTrimBackgroundServices) { matches++; }
         if (ShowTemplateDisableSmartAppControl) { matches++; }
         if (ShowBehaviorMonitoring) { matches++; }
@@ -413,6 +421,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowTemplateResources = true;
         ShowTemplateNetwork = true;
         ShowTemplateClipboard = true;
+        ShowTemplateGuestUsername = true;
         ShowTemplateTrimBackgroundServices = true;
         ShowTemplateDisableSmartAppControl = true;
         ShowSectionTemplateDefaults = true;

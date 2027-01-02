@@ -476,6 +476,7 @@ public sealed record SandvisorGlobalSettings(
     HostProxyMode HostProxyMode = HostProxyMode.System,
     string? HostCustomProxyUrl = null,
     bool AllowPrivateLanHostProxy = false,
+    string TemplateGuestUsername = SandvisorConstants.DefaultGuestUsername,
     AppDefaultSettings? AppDefaults = null)
 {
     [JsonIgnore]

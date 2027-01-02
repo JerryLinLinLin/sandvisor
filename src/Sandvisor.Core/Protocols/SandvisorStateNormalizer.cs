@@ -419,6 +419,12 @@ public static class SandvisorStateNormalizer
             return false;
         }
 
+        if (!GuestUsernamePolicy.TryNormalize(settings.TemplateGuestUsername, out string templateGuestUsername))
+        {
+            errorMessage = $"Invalid template username '{settings.TemplateGuestUsername}'. {GuestUsernamePolicy.RequirementText}";
+            return false;
+        }
+
         if (settings.DefaultCustomNetworkProfile is not null
             && !NetworkProfilePolicyValidator.TryValidateNetworkProfile(settings.DefaultCustomNetworkProfile, out string? defaultNetErr))
         {
@@ -507,6 +513,7 @@ public static class SandvisorStateNormalizer
             EnableApiHooking = settings.EnableBehaviorMonitoring && settings.EnableApiHooking,
             HostCustomProxyUrl = normalizedHostCustomProxyUrl,
             AllowPrivateLanHostProxy = normalizedHostCustomProxyUrl is not null && settings.AllowPrivateLanHostProxy,
+            TemplateGuestUsername = templateGuestUsername,
             AppDefaults = NormalizeAppDefaults(settings.AppDefaults),
         };
         return true;
@@ -646,6 +653,7 @@ public static class SandvisorStateNormalizer
             out HostProxyMode resolvedHostProxyMode,
             out string? resolvedHostCustomProxyUrl,
             out bool resolvedAllowPrivateLanHostProxy);
+        _ = GuestUsernamePolicy.TryNormalize(settings.TemplateGuestUsername, out string resolvedTemplateGuestUsername);
 
         if (ReferenceEquals(resolvedDataRoot, settings.DataRootPath)
             && string.Equals(resolvedAccent, settings.DefaultBorderAccentHex, StringComparison.Ordinal)
@@ -672,7 +680,8 @@ public static class SandvisorStateNormalizer
             && ReferenceEquals(resolvedAppDefaults, settings.AppDefaults)
             && resolvedHostProxyMode == settings.HostProxyMode
             && string.Equals(resolvedHostCustomProxyUrl, settings.HostCustomProxyUrl, StringComparison.Ordinal)
-            && resolvedAllowPrivateLanHostProxy == settings.AllowPrivateLanHostProxy)
+            && resolvedAllowPrivateLanHostProxy == settings.AllowPrivateLanHostProxy
+            && string.Equals(resolvedTemplateGuestUsername, settings.TemplateGuestUsername, StringComparison.Ordinal))
         {
             return settings;
         }
@@ -704,6 +713,7 @@ public static class SandvisorStateNormalizer
             HostProxyMode = resolvedHostProxyMode,
             HostCustomProxyUrl = resolvedHostCustomProxyUrl,
             AllowPrivateLanHostProxy = resolvedAllowPrivateLanHostProxy,
+            TemplateGuestUsername = resolvedTemplateGuestUsername,
             AppDefaults = resolvedAppDefaults,
         };
     }
