@@ -140,6 +140,8 @@ Figure 2 follows a launch in ten steps, up to the deletion of a temporary sandbo
 9. Inside the guest, the agent watches both Job Objects, the visible or minimized windows, and running `exec` commands. When all of them have ended and the short waiting periods are over, it reports the end of the session to the service. A restart of Windows inside the sandbox does not count as an end, as [Chapter 3](03-rail-latency-standby-and-gpupv.md) explains.
 10. The service shuts down the virtual machine. If the check is enabled, it then examines the stopped disks one after another, read-only, to confirm which files the programs left behind. These files are called Artifacts. The service deletes the temporary driver disk on LUN 1. Finally, it deletes the LUN 0 disk of a temporary sandbox, or keeps the disk of a persistent sandbox for the next start.
 
+The PC itself can also restart or shut down while sandboxes are running. The service therefore asks Windows to be told before other services stop. Windows then waits up to 45 seconds, and the service uses this time to shut down the persistent sandboxes in the normal way. An update of Sandvisor waits just as long. If a virtual machine does not end in this time, the service stops without it and cleans up at its next start.
+
 Index: [Architecture Index](README.md) | Next: [Chapter 2: Storage hierarchy, templates, and Software Store](02-storage-templates-and-software-store.md)
 
 ## Terminology notes

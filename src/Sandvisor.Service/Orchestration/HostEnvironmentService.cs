@@ -719,6 +719,27 @@ internal static partial class HostEnvironmentService
         }
     }
 
+    /// <summary>
+    /// Tells whether a program or a virtual machine has the file open. A file that cannot be checked counts as free.
+    /// </summary>
+    internal static bool IsFileInUse(string filePath)
+    {
+        const int SharingViolationHResult = unchecked((int)0x80070020);
+        try
+        {
+            using var probe = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.None);
+            return false;
+        }
+        catch (IOException ex)
+        {
+            return ex.HResult == SharingViolationHResult;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     public static void TryDeleteDiskBestEffort(
         VhdxManager vhdxManager,
         string vhdxPath,

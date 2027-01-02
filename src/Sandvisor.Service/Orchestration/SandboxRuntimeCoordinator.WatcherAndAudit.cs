@@ -440,7 +440,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
         if (classification == HcsVmExitClassification.GuestReset)
         {
-            bool startedDetachedReboot = await TryStartDetachedGuestRebootAsync(session, exitEventData)
+            bool startedDetachedReboot = await TryStartDetachedGuestRebootAsync(session, exitEventData, watcherToken)
                 .ConfigureAwait(false);
             if (startedDetachedReboot)
             {
@@ -522,20 +522,20 @@ internal sealed partial class SandboxRuntimeCoordinator
             ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
     }
 
-    private void RecordSandboxStopFailedActivity(ActiveSandboxSession session)
+    private void RecordSandboxStopFailedActivity(LeftoverVm vm)
     {
         _activityLog?.Record(
-            session.IsTemplateMaintenance ? ActivityCategory.Template : ActivityCategory.Sandbox,
+            vm.IsTemplateMaintenance ? ActivityCategory.Template : ActivityCategory.Sandbox,
             ActivitySeverity.Error,
-            SandvisorLocalizer.Format("Activity.SandboxStopFailed", session.Name),
-            SandvisorLocalizer.Format("ServiceErr.SandboxStillUsesMemory", session.Name),
-            session.SandboxId,
+            SandvisorLocalizer.Format("Activity.SandboxStopFailed", vm.SandboxName),
+            SandvisorLocalizer.Format("ServiceErr.SandboxStillUsesMemory", vm.SandboxName),
+            vm.SandboxId,
             titleKey: "Activity.SandboxStopFailed",
-            titleArgs: [session.Name],
+            titleArgs: [vm.SandboxName],
             detailKey: "ServiceErr.SandboxStillUsesMemory",
-            detailArgs: [session.Name],
-            diagnosticTrace: $"vmId={session.ComputeSystemId}\nsandboxId={session.SandboxId}",
-            ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
+            detailArgs: [vm.SandboxName],
+            diagnosticTrace: $"vmId={vm.ComputeSystemId}\nsandboxId={vm.SandboxId}",
+            ownerSid: vm.IsTemplateMaintenance ? null : vm.OwnerSid);
     }
 
     internal async Task CleanupExitedSessionAsync(
@@ -2397,6 +2397,16 @@ internal sealed partial class SandboxRuntimeCoordinator
         ILogger logger,
         string templateId,
         Exception exception);
+
+    [LoggerMessage(
+        EventId = 2071,
+        Level = LogLevel.Warning,
+        Message = "Windows no longer lists VM {ComputeSystemId} of sandbox {SandboxId}, but '{VhdxPath}' is still in use. If this lasts, only a restart of the PC frees it.")]
+    private static partial void LogLeftoverVmHoldsDisk(
+        ILogger logger,
+        string computeSystemId,
+        string sandboxId,
+        string vhdxPath);
 
     [LoggerMessage(
         EventId = 2031,

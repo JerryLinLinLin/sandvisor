@@ -1,7 +1,9 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Hosting.WindowsServices;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Console;
+using Microsoft.Extensions.Logging.EventLog;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
@@ -9,84 +11,14 @@ using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
 using Sandvisor.Service.Diagnostics;
+using Sandvisor.Service.Hosting;
 using Sandvisor.Service.Ipc;
 using Sandvisor.Service.Orchestration;
 
 namespace Sandvisor.Service;
 
-internal static partial class Program
+internal static class Program
 {
-    private sealed record ServiceHostOptions(
-        bool ConsoleMode,
-        string DataRootPath,
-        string PipeName,
-        bool ShowHelp);
-
-    private sealed partial class SandvisorControlHostedService : IHostedService
-    {
-        private readonly SandboxOrchestrator _orchestrator;
-        private readonly NamedPipeIpcServer _ipcServer;
-        private readonly ServiceHostOptions _options;
-        private readonly ILogger<SandvisorControlHostedService> _logger;
-
-        public SandvisorControlHostedService(
-            SandboxOrchestrator orchestrator,
-            NamedPipeIpcServer ipcServer,
-            ServiceHostOptions options,
-            ILogger<SandvisorControlHostedService> logger)
-        {
-            _orchestrator = orchestrator;
-            _ipcServer = ipcServer;
-            _options = options;
-            _logger = logger;
-        }
-
-        public async Task StartAsync(CancellationToken cancellationToken)
-        {
-            LogServiceStarting(_logger, _options.ConsoleMode, _options.DataRootPath, _options.PipeName);
-            _ipcServer.PreBindInitialPipe();
-            await _orchestrator.InitializeAsync(cancellationToken).ConfigureAwait(false);
-            _ipcServer.Start();
-            LogServiceStarted(_logger, _options.PipeName);
-        }
-
-        public async Task StopAsync(CancellationToken cancellationToken)
-        {
-            LogServiceStopping(_logger);
-            await _ipcServer.StopAsync(cancellationToken).ConfigureAwait(false);
-            await _orchestrator.DisposeAsync().ConfigureAwait(false);
-            LogServiceStopped(_logger);
-        }
-
-        [LoggerMessage(
-            EventId = 4001,
-            Level = LogLevel.Information,
-            Message = "Starting Sandvisor.Service (console={ConsoleMode}, dataRoot={DataRoot}, pipe={PipeName}).")]
-        private static partial void LogServiceStarting(
-            ILogger logger,
-            bool consoleMode,
-            string dataRoot,
-            string pipeName);
-
-        [LoggerMessage(
-            EventId = 4002,
-            Level = LogLevel.Information,
-            Message = "Sandvisor.Service is ready and accepting IPC requests on pipe '{PipeName}'.")]
-        private static partial void LogServiceStarted(ILogger logger, string pipeName);
-
-        [LoggerMessage(
-            EventId = 4003,
-            Level = LogLevel.Information,
-            Message = "Stopping Sandvisor.Service and tearing down managed sandboxes.")]
-        private static partial void LogServiceStopping(ILogger logger);
-
-        [LoggerMessage(
-            EventId = 4004,
-            Level = LogLevel.Information,
-            Message = "Sandvisor.Service stopped cleanly.")]
-        private static partial void LogServiceStopped(ILogger logger);
-    }
-
     public static async Task<int> Main(string[] args)
     {
         ProcessHardening.HardenDllSearchOrder();
@@ -167,11 +99,15 @@ internal static partial class Program
                         logging.AddFilter<ConsoleLoggerProvider>(null, LogLevel.Information);
                     }
 
+                    // The log file keeps everything. The Windows log is for what an administrator has to see.
+                    logging.AddFilter<EventLogLoggerProvider>(null, LogLevel.Warning);
                     logging.AddProvider(fileLoggerProvider);
                 })
                 .ConfigureServices(services =>
                 {
                     services.AddSingleton(options);
+                    services.Configure<HostOptions>(static hostOptions =>
+                        hostOptions.ShutdownTimeout = ServiceStopLimits.Default.HostShutdown);
                     services.AddSingleton(fileLoggerProvider);
                     services.AddSingleton<Sandvisor.Core.Diagnostics.IDiagnosticSink>(sp =>
                         new LoggerDiagnosticSinkAdapter(sp.GetRequiredService<ILoggerFactory>()));
@@ -222,6 +158,7 @@ internal static partial class Program
                         sp.GetRequiredService<SandboxOrchestrator>(),
                         sp.GetRequiredService<NamedPipeIpcServer>(),
                         options,
+                        ServiceStopLimits.Default,
                         sp.GetRequiredService<ILogger<SandvisorControlHostedService>>()));
                 });
 
@@ -235,12 +172,17 @@ internal static partial class Program
                 {
                     serviceOptions.ServiceName = SandvisorConstants.ServiceName;
                 });
+                if (WindowsServiceHelpers.IsWindowsService())
+                {
+                    hostBuilder.ConfigureServices(static services =>
+                        services.AddSingleton<IHostLifetime, SandvisorServiceLifetime>());
+                }
             }
 
-            using IHost host = hostBuilder.Build();
+            IHost host = hostBuilder.Build();
             try
             {
-                await host.RunAsync().ConfigureAwait(false);
+                await ServiceHostRunner.RunAsync(host, ServiceStopLimits.Default.HostDispose).ConfigureAwait(false);
                 return 0;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)

@@ -602,6 +602,56 @@ public sealed class GuestOsRebootIntegrationTests : ServiceOrchestratorTestBase
     }
 
     [Fact]
+    public async Task StopSandbox_WhileWindowsInItRestarts_DoesNotWaitForTheWatcherForever()
+    {
+        // The stop holds the sandbox lock and waits for the watcher, and a restart makes the watcher wait for that lock.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string ownerSid = ProcessTokenHelper.GetCurrentUserSid();
+        var caller = new CallerIdentityInfo(Environment.ProcessId, ownerSid, IsElevatedAdmin: true);
+        var hcs = new HcsComputeManager();
+        using var hcn = new HcnNetworkManager();
+        await using var standby = new WarmStandbyPool(ConfigStore, hcs, hcn, VhdxManager);
+        var vmExit = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var coordinator = new SandboxRuntimeCoordinator(
+            ConfigStore,
+            hcs,
+            hcn,
+            VhdxManager,
+            standby,
+            new GuestControlClient(),
+            NullLogger.Instance,
+            waitForVmExitAsync: (_, token) => vmExit.Task.WaitAsync(token));
+        ActiveSandboxSession session = CreateSyntheticRunningSession(
+            sandboxId: "sbx-stop-restart",
+            name: "Stop During Restart",
+            templateId: "tpl-stop-restart",
+            lifecycleMode: LifecycleMode.Ephemeral,
+            vhdxPath: Path.Combine(TempRoot, "stop-restart.vhdx"),
+            network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            borderAccentHex: "#0071E3",
+            ownerSid: ownerSid,
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: false);
+        coordinator.RegisterRunningSessionInternal(session);
+        coordinator.StartSessionWatcherInternal(session);
+
+        // Something else is busy with the sandbox, so first the stop and then the watcher queue up for its lock.
+        IDisposable otherWork = await coordinator.AcquireSandboxLockAsync(session.SandboxId, ct);
+        Task<IpcResponse> stop = coordinator.HandleStopSandboxAsync("stop", session.SandboxId, caller, ct);
+        vmExit.SetResult("""
+            {"Status":0,"ExitType":"Normal","Attribution":[{"WorkerExit":{"Type":"StoppedOnReset","Detail":"Reset"}}]}
+            """);
+        await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
+        otherWork.Dispose();
+
+        IpcResponse response = await stop.WaitAsync(TimeSpan.FromSeconds(20), ct);
+        Assert.True(response.Success, response.ErrorMessage);
+        Assert.False(coordinator.IsRunning(session.SandboxId));
+        (await coordinator.AcquireSandboxLockAsync(session.SandboxId, ct).WaitAsync(TimeSpan.FromSeconds(5), ct)).Dispose();
+    }
+
+    [Fact]
     public void Cli_MapsSandboxRestarting_ToRetryablePreconditionFailed()
     {
         var resp = new IpcResponse(

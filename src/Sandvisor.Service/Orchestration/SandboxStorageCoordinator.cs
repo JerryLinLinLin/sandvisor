@@ -611,7 +611,6 @@ internal sealed partial class SandboxStorageCoordinator
             {
                 await DeleteStoppedSandboxResourcesAsync(
                     dependentSandboxes[i],
-                    waitForExclusiveAccess: false,
                     cancellationToken).ConfigureAwait(false);
             }
 
@@ -1063,7 +1062,6 @@ internal sealed partial class SandboxStorageCoordinator
                         {
                             await DeleteStoppedSandboxResourcesAsync(
                                 dependentSandboxes[i],
-                                waitForExclusiveAccess: false,
                                 cancellationToken).ConfigureAwait(false);
                         }
 
@@ -1904,7 +1902,6 @@ internal sealed partial class SandboxStorageCoordinator
 
             await DeleteStoppedSandboxResourcesAsync(
                 profile,
-                waitForExclusiveAccess: wasRunning,
                 cancellationToken,
                 keepTelemetry: keepTelemetry).ConfigureAwait(false);
             SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
@@ -2675,7 +2672,6 @@ internal sealed partial class SandboxStorageCoordinator
 
     private async Task DeleteStoppedSandboxResourcesAsync(
         SandboxProfile profile,
-        bool waitForExclusiveAccess,
         CancellationToken cancellationToken,
         bool keepTelemetry = false)
     {
@@ -2690,11 +2686,7 @@ internal sealed partial class SandboxStorageCoordinator
 
         if (IsManagedPath(profile.ActiveVhdxPath))
         {
-            if (waitForExclusiveAccess)
-            {
-                await _runtime.EnsureSandboxDiskIsFreeAsync(profile, cancellationToken).ConfigureAwait(false);
-            }
-
+            await _runtime.EnsureSandboxDiskIsFreeAsync(profile, cancellationToken).ConfigureAwait(false);
             _vhdxManager.DeleteEphemeralDisk(profile.ActiveVhdxPath);
             HostEnvironmentService.TryDeleteFileBestEffort(
                 Path.ChangeExtension(profile.ActiveVhdxPath, ".vmgs"),

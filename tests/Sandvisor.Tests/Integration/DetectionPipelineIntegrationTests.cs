@@ -10,6 +10,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.Core.Detection;
 using Sandvisor.Core.Diagnostics;
@@ -49,6 +50,71 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
     // =========================================================================
     // 1. SQLite v5 -> v6 Migration, WAL Checkpoint, Legacy API Category, v7 Guard
     // =========================================================================
+
+    [Fact]
+    public async Task HostEventsThatCannotBeSavedDoNotEndTheService()
+    {
+        // The events are saved by a timer, where an error that nobody handles ends the process, with every sandbox.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const int SaveFailedEventId = 2328;
+        string root = Path.Combine(Path.GetTempPath(), $"SandvisorTelemetryTimer_{Guid.NewGuid():N}");
+        SqliteDatabaseSupport.EnsureSqliteInitialized();
+        try
+        {
+            using var configStore = new SandvisorConfigStore(root);
+            var hcs = new HcsComputeManager();
+            using var hcn = new HcnNetworkManager();
+            var vhdx = new VhdxManager();
+            await using var standby = new WarmStandbyPool(configStore, hcs, hcn, vhdx);
+            var runtime = new SandboxRuntimeCoordinator(configStore, hcs, hcn, vhdx, standby, new GuestControlClient(), NullLogger.Instance);
+            using var events = new EventRecorder();
+            using var coordinator = new SandboxTelemetryCoordinator(configStore, new GuestControlClient(), runtime, logger: events);
+
+            // A newer version of Sandvisor wrote this database, so this version must not touch it.
+            string databasePath = SandboxTelemetryDatabase.GetDatabasePath(root, "sbx-newer");
+            Directory.CreateDirectory(Path.GetDirectoryName(databasePath)!);
+            await using (var connection = new SqliteConnection($"Data Source={databasePath};Pooling=false"))
+            {
+                await connection.OpenAsync(ct);
+                await using SqliteCommand command = connection.CreateCommand();
+                command.CommandText = "PRAGMA user_version = 99;";
+                await command.ExecuteNonQueryAsync(ct);
+            }
+
+            async Task RecordAndWaitAsync(LogLevel expectedLevel)
+            {
+                coordinator.RecordHostNetworkEvent(
+                    "sbx-newer",
+                    new TelemetryNetworkEvent(
+                        Sequence: 0,
+                        TimestampUtc: DateTimeOffset.UtcNow,
+                        Protocol: "TCP",
+                        RemoteEndpoint: "198.51.100.77",
+                        DomainName: null,
+                        RemotePort: 443,
+                        ProcessName: null,
+                        ProcessId: 0,
+                        IsBlocked: true,
+                        BytesSent: 0,
+                        Source: TelemetrySource.HostNetwork));
+                for (int i = 0; i < 100 && events.Count(SaveFailedEventId, expectedLevel) == 0; i++)
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(50), ct);
+                }
+
+                Assert.Equal(1, events.Count(SaveFailedEventId, expectedLevel));
+            }
+
+            // Only the first failure is a warning, or the Windows log would fill up.
+            await RecordAndWaitAsync(LogLevel.Warning);
+            await RecordAndWaitAsync(LogLevel.Debug);
+            Assert.Equal(1, events.Count(SaveFailedEventId, LogLevel.Warning));
+        }
+        finally
+        {
+            TestFsHelpers.CleanupDirectory(root);
+        }
+    }
 
     [Fact]
     public void SqliteV5ToV6MigrationBackfillsCountersTruncatesWalQueriesLegacyApiCategoriesAndRejectsV7()

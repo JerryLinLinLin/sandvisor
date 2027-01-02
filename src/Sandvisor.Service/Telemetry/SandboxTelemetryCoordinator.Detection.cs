@@ -1278,7 +1278,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                     static state =>
                     {
                         (SandboxTelemetryCoordinator coord, string id) = ((SandboxTelemetryCoordinator, string))state!;
-                        coord.FlushHostFeedSynchronously(id);
+                        coord.RunTimerWork(id, coord.FlushHostFeedSynchronously);
                     },
                     (this, sandboxId),
                     Timeout.Infinite,
@@ -1349,7 +1349,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                     static state =>
                     {
                         (SandboxTelemetryCoordinator coord, string id) = ((SandboxTelemetryCoordinator, string))state!;
-                        coord.FlushHostFeedSynchronously(id);
+                        coord.RunTimerWork(id, coord.FlushHostFeedSynchronously);
                     },
                     (this, sandboxId),
                     Timeout.Infinite,
@@ -1370,6 +1370,29 @@ internal sealed partial class SandboxTelemetryCoordinator
             catch (ObjectDisposedException)
             {
             }
+        }
+    }
+
+    /// <summary>
+    /// Runs the work of a timer. An error has no caller to go to there, and would end the service with every sandbox.
+    /// </summary>
+    private void RunTimerWork(string sandboxId, Action<string> work)
+    {
+        try
+        {
+            work(sandboxId);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // The timers run several times a second, and a full disk or a locked database fails every time.
+            long now = Environment.TickCount64;
+            long nextWarning = Interlocked.Read(ref _nextTimerWarningTickCount);
+            bool isWarningDue = now >= nextWarning
+                && Interlocked.CompareExchange(
+                    ref _nextTimerWarningTickCount,
+                    now + (long)s_timerWarningInterval.TotalMilliseconds,
+                    nextWarning) == nextWarning;
+            LogTelemetryTimerFailed(_logger, isWarningDue ? LogLevel.Warning : LogLevel.Debug, sandboxId, ex);
         }
     }
 
@@ -2315,7 +2338,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                 static state =>
                 {
                     (SandboxTelemetryCoordinator coord, string id) = ((SandboxTelemetryCoordinator, string))state!;
-                    coord.FlushPendingSliceIfDueCallback(id);
+                    coord.RunTimerWork(id, coord.FlushPendingSliceIfDueCallback);
                 },
                 (this, trimmedId),
                 Timeout.Infinite,
@@ -2765,6 +2788,15 @@ internal sealed partial class SandboxTelemetryCoordinator
             DecisionCallsUsed: 0,
             DecisionCallBudget: JuliusScoringEngine.DefaultDecisionCallBudget);
     }
+
+    [LoggerMessage(
+        EventId = 2328,
+        Message = "Could not save telemetry of sandbox {SandboxId}; the events of this batch are lost.")]
+    private static partial void LogTelemetryTimerFailed(
+        ILogger logger,
+        LogLevel level,
+        string sandboxId,
+        Exception exception);
 
     [LoggerMessage(
         EventId = 2631,

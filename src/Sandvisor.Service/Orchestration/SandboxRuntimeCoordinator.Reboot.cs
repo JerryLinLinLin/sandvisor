@@ -78,9 +78,11 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     private async Task<bool> TryStartDetachedGuestRebootAsync(
         ActiveSandboxSession oldSession,
-        string? exitEventData)
+        string? exitEventData,
+        CancellationToken watcherToken)
     {
-        using IDisposable sandboxLock = await AcquireSandboxLockAsync(oldSession.SandboxId, CancellationToken.None)
+        // A stop can hold this lock while it waits for the watcher to end. It cancels the token before it waits.
+        using IDisposable sandboxLock = await AcquireSandboxLockAsync(oldSession.SandboxId, watcherToken)
             .ConfigureAwait(false);
 
         if (!_runningSessions.TryGetValue(oldSession.SandboxId, out ActiveSandboxSession? current)
@@ -196,6 +198,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                                     .ConfigureAwait(false);
                             }
                         }
+                        catch (HcsOperationException ex) when (ex.HResult == ComputeCore.HcsErrorOperationTimeout)
+                        {
+                            // The wait for the disk below finds out whether the machine is in the way.
+                            oldSession.IsOldVmLeftOver = true;
+                            LogVmDidNotEnd(_logger, oldSession.ComputeSystemId, oldSession.SandboxId, ex);
+                        }
                         catch (HcsOperationException)
                         {
                             // VM already exited on StopOnReset.
@@ -203,7 +211,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         finally
                         {
                             _guestControlClient.UnregisterVmSessionKey(oldSession.RuntimeVmId);
-                            oldSession.SystemHandle.Dispose();
+                            await CloseVmHandleAsync(oldSession.SystemHandle, oldSession.SandboxId).ConfigureAwait(false);
 
                             if (!string.IsNullOrWhiteSpace(oldSession.GpuDriverDiffVhdxPath))
                             {
@@ -240,8 +248,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                 {
                     if (!string.IsNullOrWhiteSpace(oldSession.VhdxPath) && File.Exists(oldSession.VhdxPath))
                     {
-                        await WaitForExclusiveVhdxAccessAsync(oldSession.VhdxPath, oldSession.Name, rebootCts.Token)
-                            .ConfigureAwait(false);
+                        await WaitForExclusiveVhdxAccessAsync(
+                            oldSession.VhdxPath,
+                            oldSession.Name,
+                            rebootCts.Token,
+                            messageKey: oldSession.IsTemplateMaintenance
+                                ? "ServiceErr.TemplateDiskLocked"
+                                : "ServiceErr.SandboxDiskInUse").ConfigureAwait(false);
                     }
 
                     if (!string.IsNullOrWhiteSpace(oldSession.VmgsPath) && File.Exists(oldSession.VmgsPath))

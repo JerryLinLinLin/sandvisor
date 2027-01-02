@@ -54,6 +54,7 @@ internal static partial class Advapi32
     public const uint SERVICE_CONFIG_DESCRIPTION = 1;
     public const uint SERVICE_CONFIG_FAILURE_ACTIONS = 2;
     public const uint SERVICE_CONFIG_FAILURE_ACTIONS_FLAG = 4;
+    public const uint SERVICE_CONFIG_PRESHUTDOWN_INFO = 7;
 
     public const uint SC_ACTION_RESTART = 1;
 
@@ -208,6 +209,12 @@ internal static partial class Advapi32
         public char* lpCommand;
         public uint cActions;
         public SC_ACTION* lpsaActions;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SERVICE_PRESHUTDOWN_INFO
+    {
+        public uint dwPreshutdownTimeout;
     }
 
     [StructLayout(LayoutKind.Sequential)]

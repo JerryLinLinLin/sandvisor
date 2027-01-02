@@ -12,6 +12,7 @@ internal static partial class Kernel32
     public const uint PROCESS_QUERY_INFORMATION = 0x0400;
     public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     public const uint SYNCHRONIZE = 0x00100000;
+    public const uint WAIT_OBJECT_0 = 0;
 
     public const int ERROR_INVALID_PARAMETER = 87;
     public const int ERROR_INSUFFICIENT_BUFFER = 122;

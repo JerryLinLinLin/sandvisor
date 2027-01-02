@@ -32,6 +32,28 @@ internal sealed partial class SandboxRuntimeCoordinator
         bool CountsTowardNonAdminConcurrencyLimit,
         string? LeftoverSandboxName = null);
 
+    /// <summary>
+    /// A virtual machine that did not end when its sandbox stopped.
+    /// </summary>
+    internal readonly record struct LeftoverVm(
+        string SandboxId,
+        string SandboxName,
+        string ComputeSystemId,
+        string VhdxPath,
+        string? GpuDriverDiffVhdxPath,
+        bool IsTemplateMaintenance,
+        string? OwnerSid)
+    {
+        public static LeftoverVm FromSession(ActiveSandboxSession session) => new(
+            session.SandboxId,
+            session.Name,
+            session.ComputeSystemId,
+            session.VhdxPath,
+            session.GpuDriverDiffVhdxPath,
+            session.IsTemplateMaintenance,
+            session.OwnerSid);
+    }
+
     internal const int DefaultAgentUnresponsiveFailureThreshold = 7;
 
     internal const int MaxConcurrentRunningSandboxesPerNonAdminUser = 8;
@@ -77,6 +99,8 @@ internal sealed partial class SandboxRuntimeCoordinator
     private static readonly TimeSpan s_templateUnlockWaitTimeout = TimeSpan.FromSeconds(5);
 
     private static readonly TimeSpan s_templateUnlockPollInterval = TimeSpan.FromMilliseconds(200);
+
+    private static readonly TimeSpan s_leftoverDiskMaxPollInterval = TimeSpan.FromSeconds(30);
 
     private static readonly TimeSpan s_guestDiagnosticsPullTimeout = TimeSpan.FromSeconds(3);
 
@@ -1802,7 +1826,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                                     .ConfigureAwait(false);
                             }
                         }
-                        catch (HcsOperationException)
+                        catch (HcsOperationException ex) when (ex.HResult != ComputeCore.HcsErrorOperationTimeout)
                         {
                             // VM already exited.
                         }
@@ -1833,7 +1857,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     }
 
                     _guestControlClient.UnregisterVmSessionKey(session.RuntimeVmId);
-                    await CloseVmHandleAsync(session).ConfigureAwait(false);
+                    await CloseVmHandleAsync(session.SystemHandle, session.SandboxId).ConfigureAwait(false);
 
                     if (!string.IsNullOrWhiteSpace(session.GpuDriverDiffVhdxPath))
                     {
@@ -1848,7 +1872,12 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
             else
             {
-                ReleaseVmAdmission(session.SandboxId);
+                // A restart of Windows in the sandbox has already tried to end the machine.
+                isVmLeftOver = session.IsOldVmLeftOver && HostEnvironmentService.IsFileInUse(session.VhdxPath);
+                if (!isVmLeftOver)
+                {
+                    ReleaseVmAdmission(session.SandboxId);
+                }
             }
 
             bool shouldReconcileWarmStandby = false;
@@ -1938,7 +1967,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             if (isVmLeftOver)
             {
                 FollowLeftoverVm(
-                    session,
+                    LeftoverVm.FromSession(session),
                     async () =>
                     {
                         if (session.LifecycleMode != LifecycleMode.Ephemeral)
@@ -1981,34 +2010,28 @@ internal sealed partial class SandboxRuntimeCoordinator
     /// Reports a virtual machine that did not end, and keeps its sandbox from starting again until it has. After that,
     /// <paramref name="cleanUpAsync"/> does what the machine was in the way of.
     /// </summary>
-    private void FollowLeftoverVm(ActiveSandboxSession session, Func<Task>? cleanUpAsync = null)
+    internal void FollowLeftoverVm(LeftoverVm vm, Func<Task>? cleanUpAsync = null)
     {
-        HoldVmAdmissionForLeftoverVm(session.SandboxId, session.Name);
-        RecordSandboxStopFailedActivity(session);
+        HoldVmAdmissionForLeftoverVm(vm.SandboxId, vm.SandboxName);
+        RecordSandboxStopFailedActivity(vm);
         _ = Task.Run(
             async () =>
             {
                 try
                 {
-                    await _hcsComputeManager.WaitForLeftoverVmAsync(session.ComputeSystemId).ConfigureAwait(false);
-                    LogVmEnded(_logger, session.ComputeSystemId, session.SandboxId);
-                    try
+                    await _hcsComputeManager.WaitForLeftoverVmAsync(vm.ComputeSystemId).ConfigureAwait(false);
+
+                    // The disk of a template can be in use for a good reason: other sandboxes start from it.
+                    if (!vm.IsTemplateMaintenance)
                     {
-                        // Windows can hold the disks a little longer than the machine.
-                        if (File.Exists(session.VhdxPath))
-                        {
-                            await WaitForExclusiveVhdxAccessAsync(session.VhdxPath, session.Name, CancellationToken.None)
-                                .ConfigureAwait(false);
-                        }
-                    }
-                    catch (IOException ex)
-                    {
-                        LogShutdownCleanupError(_logger, session.SandboxId, ex);
+                        await WaitUntilDiskIsReleasedAsync(vm).ConfigureAwait(false);
                     }
 
-                    if (!string.IsNullOrWhiteSpace(session.GpuDriverDiffVhdxPath))
+                    LogVmEnded(_logger, vm.ComputeSystemId, vm.SandboxId);
+
+                    if (!string.IsNullOrWhiteSpace(vm.GpuDriverDiffVhdxPath))
                     {
-                        HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.GpuDriverDiffVhdxPath, _logger);
+                        HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, vm.GpuDriverDiffVhdxPath, _logger);
                     }
 
                     if (cleanUpAsync is not null)
@@ -2018,53 +2041,83 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
-                    LogShutdownCleanupError(_logger, session.SandboxId, ex);
+                    LogShutdownCleanupError(_logger, vm.SandboxId, ex);
                 }
                 finally
                 {
-                    ReleaseVmAdmission(session.SandboxId);
+                    ReleaseVmAdmission(vm.SandboxId);
                 }
             },
             CancellationToken.None);
     }
 
+    /// <summary>
+    /// Waits for as long as the disk of a virtual machine is in use. Windows usually lets go of it at once. But its
+    /// process can hang for good after Windows has stopped listing the machine, and only a restart of the PC ends it.
+    /// </summary>
+    private async Task WaitUntilDiskIsReleasedAsync(LeftoverVm vm)
+    {
+        bool isReported = false;
+        TimeSpan delay = s_templateUnlockPollInterval;
+        while (HostEnvironmentService.IsFileInUse(vm.VhdxPath))
+        {
+            if (!isReported && delay > s_templateUnlockWaitTimeout)
+            {
+                isReported = true;
+                LogLeftoverVmHoldsDisk(_logger, vm.ComputeSystemId, vm.SandboxId, vm.VhdxPath);
+            }
+
+            await Task.Delay(delay).ConfigureAwait(false);
+            delay = delay * 2 < s_leftoverDiskMaxPollInterval ? delay * 2 : s_leftoverDiskMaxPollInterval;
+        }
+    }
+
     private void DeleteEphemeralDisks(ActiveSandboxSession session)
     {
-        HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.VhdxPath);
-        HostEnvironmentService.TryDeleteFileBestEffort(session.VmgsPath);
+        HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.VhdxPath, _logger);
+        HostEnvironmentService.TryDeleteFileBestEffort(session.VmgsPath, _logger);
     }
 
     /// <summary>
     /// Closes the handle without letting Windows hold up the rest of the teardown.
     /// </summary>
-    private async Task CloseVmHandleAsync(ActiveSandboxSession session)
+    private async Task CloseVmHandleAsync(SafeHcsSystemHandle systemHandle, string sandboxId)
     {
         try
         {
-            await Task.Run(session.SystemHandle.Dispose).WaitAsync(s_vmResourceReleaseTimeout).ConfigureAwait(false);
+            await Task.Run(systemHandle.Dispose).WaitAsync(s_vmResourceReleaseTimeout).ConfigureAwait(false);
         }
         catch (TimeoutException ex)
         {
-            LogShutdownCleanupError(_logger, session.SandboxId, ex);
+            LogShutdownCleanupError(_logger, sandboxId, ex);
         }
     }
 
-    public async Task StopAllSessionsBestEffortAsync()
+    /// <summary>
+    /// Stops every sandbox. Each stop waits for its sandbox lock, so this also waits for requests that are starting,
+    /// stopping, or saving a sandbox.
+    /// </summary>
+    /// <param name="skipSoftwareJobs">Leaves out the templates that a software job is still working in.</param>
+    public async Task StopAllSessionsBestEffortAsync(bool skipSoftwareJobs = false)
     {
-        string[] activeIds = [.. _runningSessions.Keys];
-        if (activeIds.Length == 0)
-        {
-            return;
-        }
+        var sandboxIds = new HashSet<string>(_sandboxLocks.GetActiveKeys(), StringComparer.OrdinalIgnoreCase);
+        sandboxIds.UnionWith(_runningSessions.Keys);
 
-        Task[] stopTasks = new Task[activeIds.Length];
-        for (int i = 0; i < activeIds.Length; i++)
+        var stopTasks = new List<Task>(sandboxIds.Count);
+        foreach (string sandboxId in sandboxIds)
         {
-            string sandboxId = activeIds[i];
-            stopTasks[i] = StopSandboxBestEffortAsync(
+            if (skipSoftwareJobs
+                && _runningSessions.TryGetValue(sandboxId, out ActiveSandboxSession? session)
+                && !string.IsNullOrWhiteSpace(session.MaintenanceTemplateId)
+                && _hasActiveSoftwareJobForTemplate?.Invoke(session.MaintenanceTemplateId) == true)
+            {
+                continue;
+            }
+
+            stopTasks.Add(StopSandboxBestEffortAsync(
                 sandboxId,
                 reconcileWarmStandby: false,
-                sealMaintenanceTemplate: false);
+                sealMaintenanceTemplate: false));
         }
 
         await Task.WhenAll(stopTasks).ConfigureAwait(false);

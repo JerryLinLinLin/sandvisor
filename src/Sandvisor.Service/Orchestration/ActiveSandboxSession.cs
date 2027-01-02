@@ -201,6 +201,7 @@ internal sealed class ActiveSandboxSession
     private long _osShutdownGraceDurationTicks = DefaultOsShutdownGraceDuration.Ticks;
     private int _externalStopRequested;
     private int _hasReleasedOldRuntimeHandles;
+    private int _isOldVmLeftOver;
     private CancellationTokenSource? _rebootCts;
     private Task? _rebootTask;
     private SandboxExecCancelReason _execCancelReason;
@@ -900,6 +901,15 @@ internal sealed class ActiveSandboxSession
     }
 
     public bool IsExternalStopRequested => Volatile.Read(ref _externalStopRequested) != 0;
+
+    /// <summary>
+    /// Whether the virtual machine did not end in time when Windows in the sandbox restarted.
+    /// </summary>
+    public bool IsOldVmLeftOver
+    {
+        get => Volatile.Read(ref _isOldVmLeftOver) != 0;
+        set => Volatile.Write(ref _isOldVmLeftOver, value ? 1 : 0);
+    }
 
     public bool HasReleasedOldRuntimeHandles
     {

@@ -71,6 +71,7 @@ public sealed class HcsComputeManager
     private static readonly TimeSpan s_terminateTimeout = TimeSpan.FromSeconds(35);
     private static readonly TimeSpan s_leftoverVmFirstRetryDelay = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan s_leftoverVmMaxRetryDelay = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan s_closeHandleTimeout = TimeSpan.FromSeconds(15);
 
     private static readonly SchemaVersion s_hcsSchemaVersion = new(2, 5);
     private static readonly string[] s_defaultPropertyTypes = ["Memory"];
@@ -79,6 +80,7 @@ public sealed class HcsComputeManager
     private readonly ConcurrentDictionary<string, VmDeviceAttachmentState> _vmStates =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, Task> _leftoverVms = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, bool> _vmsThatTimedOut = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _ownerName;
     private readonly IDiagnosticSink? _diagnosticSink;
 
@@ -458,7 +460,11 @@ public sealed class HcsComputeManager
             }
 
             _vmStates.TryRemove(computeSystemId, out _);
-            systemHandle.Dispose();
+
+            // Closing the handle can block for as long as the machine hangs.
+            _ = await Task.WhenAny(
+                Task.Run(systemHandle.Dispose, CancellationToken.None),
+                Task.Delay(s_closeHandleTimeout, CancellationToken.None)).ConfigureAwait(false);
             throw;
         }
     }
@@ -517,6 +523,11 @@ public sealed class HcsComputeManager
         }
         catch (Exception ex) when (ex is HcsOperationException or OperationCanceledException)
         {
+            if (ex.HResult == ComputeCore.HcsErrorOperationTimeout)
+            {
+                _vmsThatTimedOut[computeSystemId] = true;
+            }
+
             _ = _leftoverVms.GetOrAdd(
                 computeSystemId,
                 static (id, manager) => Task.Run(() => manager.EndLeftoverVmAsync(id)),
@@ -535,6 +546,16 @@ public sealed class HcsComputeManager
     public Task WaitForLeftoverVmAsync(string computeSystemId)
     {
         return _leftoverVms.TryGetValue(computeSystemId, out Task? ending) ? ending : Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Tells whether <see cref="TerminateVmAsync"/> once gave up on a virtual machine because it did not end in time.
+    /// This stays true when the machine ends later, and when Windows only stops listing it. Other errors do not count:
+    /// a machine that is already gone can cause them too.
+    /// </summary>
+    public bool HasVmTimedOut(string computeSystemId)
+    {
+        return _vmsThatTimedOut.ContainsKey(computeSystemId);
     }
 
     private static async Task TerminateVmOnceAsync(SafeHcsSystemHandle computeSystem, CancellationToken cancellationToken)
@@ -571,6 +592,7 @@ public sealed class HcsComputeManager
 
     private async Task EndLeftoverVmAsync(string computeSystemId)
     {
+        string outcome = "ended late";
         for (TimeSpan delay = s_leftoverVmFirstRetryDelay; ; delay = delay < s_leftoverVmMaxRetryDelay ? delay * 2 : delay)
         {
             await Task.Delay(delay).ConfigureAwait(false);
@@ -590,6 +612,8 @@ public sealed class HcsComputeManager
             }
             catch (HcsOperationException ex) when (ex.HResult == ComputeCore.HcsErrorSystemNotFound)
             {
+                // Windows also forgets virtual machines whose process hangs and still has the disks open.
+                outcome = "is no longer listed by Windows";
                 break;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -599,7 +623,7 @@ public sealed class HcsComputeManager
         }
 
         _leftoverVms.TryRemove(computeSystemId, out _);
-        _diagnosticSink?.LogWarning("HcsComputeManager", $"VM '{computeSystemId}' ended late.");
+        _diagnosticSink?.LogWarning("HcsComputeManager", $"VM '{computeSystemId}' {outcome}.");
     }
 
     [SuppressMessage(
