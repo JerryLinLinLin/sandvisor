@@ -1,0 +1,44 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.InstallStepRow"
+             x:DataType="vm:InstallStepItem">
+
+  <!-- One step of an installation: done, running or still to come. -->
+  <Grid ColumnDefinitions="22,10,*">
+    <Panel Grid.Column="0" Width="18" Height="18" VerticalAlignment="Center">
+      <controls:SvgIcon Kind="Check"
+                        IconSize="14"
+                        StrokeThickness="2.2"
+                        Foreground="{DynamicResource DotOnBrush}"
+                        IsVisible="{Binding IsCompleted}" />
+      <Panel Width="14" Height="14" IsVisible="{Binding IsActive}">
+        <Ellipse Width="14"
+                 Height="14"
+                 Stroke="{DynamicResource LineStrongBrush}"
+                 StrokeThickness="1.7" />
+        <Arc Classes="OnboardingSpinner"
+             Width="14"
+             Height="14"
+             StartAngle="0"
+             SweepAngle="105"
+             Stroke="{DynamicResource AccentTextBrush}"
+             StrokeThickness="1.7"
+             StrokeLineCap="Round" />
+      </Panel>
+      <Ellipse Width="6"
+               Height="6"
+               Fill="{DynamicResource LineStrongBrush}"
+               HorizontalAlignment="Center"
+               VerticalAlignment="Center"
+               IsVisible="{Binding IsPending}" />
+    </Panel>
+
+    <TextBlock Grid.Column="2"
+               Text="{Binding Label}"
+               FontSize="13"
+               Foreground="{DynamicResource InkBrush}"
+               VerticalAlignment="Center" />
+  </Grid>
+</UserControl>

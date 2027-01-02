@@ -1052,8 +1052,6 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string UnsupportedOsViewRequirements => GetApp("UnsupportedOs.ViewRequirements");
 
     public string LibraryOpenStoreAfterCreateOption => GetApp("Library.OpenStoreAfterCreateOption");
-    public string SidebarBusyInstallingSoftware => GetApp("Sidebar.BusyInstallingSoftware");
-    public string SidebarBusyUpdatingSoftware => GetApp("Sidebar.BusyUpdatingSoftware");
 
     public string TemplateEditPathSubtitle => GetApp("TemplateEditPath.Subtitle");
     public string TemplateEditPathStoreTitle => GetApp("TemplateEditPath.StoreTitle");
@@ -1067,8 +1065,6 @@ public sealed partial class Loc : INotifyPropertyChanged
 
     public string SoftwareStoreTabStore => GetApp("SoftwareStore.TabStore");
     public string SoftwareStoreTabInstalled => GetApp("SoftwareStore.TabInstalled");
-    public string SoftwareStoreHeaderInstalling => GetApp("SoftwareStore.HeaderInstalling");
-    public string SoftwareStoreHeaderUpdating => GetApp("SoftwareStore.HeaderUpdating");
     public string SoftwareStoreOpenDesktopTooltip => GetApp("SoftwareStore.OpenDesktopTooltip");
     public string SoftwareStoreViewQueueAction => GetApp("SoftwareStore.ViewQueueAction");
     public string SoftwareStoreCloneAndEditAction => GetApp("SoftwareStore.CloneAndEditAction");
@@ -1098,29 +1094,20 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SoftwareStoreInventoryEmptyTitle => GetApp("SoftwareStore.InventoryEmptyTitle");
     public string SoftwareStoreInventoryEmptyDesc => GetApp("SoftwareStore.InventoryEmptyDesc");
     public string SoftwareStoreBrowseStoreAction => GetApp("SoftwareStore.BrowseStoreAction");
-    public string SoftwareStorePhasePreparingVm => GetApp("SoftwareStore.PhasePreparingVm");
-    public string SoftwareStorePhasePreparingWinGet => GetApp("SoftwareStore.PhasePreparingWinGet");
-    public string SoftwareStorePhaseRebooting => GetApp("SoftwareStore.PhaseRebooting");
-    public string SoftwareStorePhaseScanning => GetApp("SoftwareStore.PhaseScanning");
-    public string SoftwareStorePhaseFinalizing => GetApp("SoftwareStore.PhaseFinalizing");
-    public string SoftwareStorePhaseReady => GetApp("SoftwareStore.PhaseReady");
     public string SoftwareStoreOpInstall => GetApp("SoftwareStore.OpInstall");
     public string SoftwareStoreOpUpgrade => GetApp("SoftwareStore.OpUpgrade");
     public string SoftwareStoreRemoveQueuedTooltip => GetApp("SoftwareStore.RemoveQueuedTooltip");
     public string SoftwareStoreRetryAction => GetApp("SoftwareStore.RetryAction");
     public string SoftwareStoreDetailsLogLabel => GetApp("SoftwareStore.DetailsLogLabel");
-    public string SoftwareStoreFinishedTitle => GetApp("SoftwareStore.FinishedTitle");
-    public string SoftwareStoreFinishedPartialTitle => GetApp("SoftwareStore.FinishedPartialTitle");
-    public string SoftwareStoreFinishedFailedTitle => GetApp("SoftwareStore.FinishedFailedTitle");
-    public string SoftwareStoreFinishedCanceledTitle => GetApp("SoftwareStore.FinishedCanceledTitle");
     public string SoftwareStoreClearSelection => GetApp("SoftwareStore.ClearSelection");
     public string SoftwareStoreAutoSealLabel => GetApp("SoftwareStore.AutoSealLabel");
-    public string SoftwareStoreCancelRemainingAction => GetApp("SoftwareStore.CancelRemainingAction");
     public string SoftwareStoreAddMoreAction => GetApp("SoftwareStore.AddMoreAction");
     public string SoftwareStoreRunInBackgroundAction => GetApp("SoftwareStore.RunInBackgroundAction");
     public string SoftwareStoreViewInstalledAction => GetApp("SoftwareStore.ViewInstalledAction");
     public string SoftwareStoreDoneAction => GetApp("SoftwareStore.DoneAction");
-    public string SoftwareStoreInstallingStatus => GetApp("SoftwareStore.InstallingStatus");
+    public string SoftwareStoreLockNowAction => GetApp("SoftwareStore.LockNowAction");
+    public string SoftwareStoreStopInstallAction => GetApp("SoftwareStore.StopInstallAction");
+    public string SoftwareStoreStopUpdateAction => GetApp("SoftwareStore.StopUpdateAction");
     public string SoftwareStoreUpdatingStatus => GetApp("SoftwareStore.UpdatingStatus");
     public string SoftwareStoreViewProgressTooltip => GetApp("SoftwareStore.ViewProgressTooltip");
     public string SoftwareStoreViewInventoryOrCloneTooltip => GetApp("SoftwareStore.ViewInventoryOrCloneTooltip");
@@ -1694,9 +1681,7 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string AppsWizardErrInstallTimeout => GetApp("Apps.WizardErrInstallTimeout");
     public string AppsInstallingStatusPreparing => GetApp("Apps.InstallingStatusPreparing");
     public string AppsInstallingStatusQueued => GetApp("Apps.InstallingStatusQueued");
-    public string AppsInstallingStatusDownloading => GetApp("Apps.InstallingStatusDownloading");
     public string AppsInstallingStatusInstalling => GetApp("Apps.InstallingStatusInstalling");
-    public string AppsInstallingStatusFinishing => GetApp("Apps.InstallingStatusFinishing");
     public string AppsMenuViewInstallProgress => GetApp("Apps.MenuViewInstallProgress");
     public string AppsMenuCancelInstall => GetApp("Apps.MenuCancelInstall");
     public string AppsWizardTemplateInstallingTag => GetApp("Apps.WizardTemplateInstallingTag");

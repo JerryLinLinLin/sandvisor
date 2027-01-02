@@ -63,9 +63,9 @@ public sealed partial class MainViewModel
             return true;
         }
 
-        if (Apps.IsBackgroundAppInstallActive)
+        if (IsWizardInstallInBackground)
         {
-            title = Loc.Instance.AppsWizardProgressTitle;
+            title = SoftwareInstallStage;
             subtitle = Apps.BackgroundAppInstallLabel;
             target = NavigationSection.Apps;
             return true;
@@ -422,7 +422,7 @@ public sealed partial class MainViewModel
 
     private void OpenSoftwareInstallProgress()
     {
-        if (Apps.IsBackgroundAppInstallActive)
+        if (IsWizardInstallInBackground)
         {
             CurrentSection = NavigationSection.Apps;
             Apps.OpenActiveInstallProgress();

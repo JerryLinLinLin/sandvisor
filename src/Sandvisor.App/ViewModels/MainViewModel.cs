@@ -192,6 +192,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 Library.GetEditorState,
                 OpenTemplateEditorDesktopAsync,
                 (templateId, name) => Library.SealTemplateByIdAsync(templateId, name)),
+            ApplySoftwareJob,
             templateId => OpenTemplateSoftwareModal(templateId, preferInventoryTab: false));
         Apps.PropertyChanged += OnAppsViewModelActivityChanged;
         TemplateSoftwareModal = new TemplateSoftwareModalViewModel(
@@ -201,6 +202,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             templateId => Library.StartMaintenanceByIdAsync(templateId),
             templateId => Library.CloneTemplateByIdAsync(templateId),
             (templateId, name) => Library.SealTemplateByIdAsync(templateId, name),
+            ApplySoftwareJob,
             uiCallbacks,
             CloseTemplateSoftwareModal);
         TemplateEditPathModal = new TemplateEditPathModalViewModel(
@@ -915,9 +917,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private enum TemplateLockReason
     {
         None,
-        InstallingApps,
         InstallingSoftware,
-        UpdatingSoftware,
         Finalizing,
         Editing,
         NotFinalized,
@@ -939,16 +939,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return TemplateLockReason.None;
             }
 
-            if (Apps.IsBackgroundAppInstallActive)
+            if (RunningSoftwareJob is not null || Apps.IsBackgroundAppInstallActive)
             {
-                return TemplateLockReason.InstallingApps;
-            }
-
-            if (Library.HasActiveSoftwareJob)
-            {
-                return Library.IsActiveSoftwareJobUpdateOnly
-                    ? TemplateLockReason.UpdatingSoftware
-                    : TemplateLockReason.InstallingSoftware;
+                return TemplateLockReason.InstallingSoftware;
             }
 
             TemplateLockReason reason = TemplateLockReason.NotFinalized;
@@ -970,10 +963,24 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private bool IsOnlyTemplateUpdating => UnavailableTemplateReason
-        is TemplateLockReason.InstallingApps
-        or TemplateLockReason.InstallingSoftware
-        or TemplateLockReason.UpdatingSoftware;
+    private bool IsOnlyTemplateUpdating => UnavailableTemplateReason == TemplateLockReason.InstallingSoftware;
+
+    private TemplateSoftwareJobState? RunningSoftwareJob =>
+        _lastTemplateSoftwareJob is { IsRunning: true } job ? job : null;
+
+    /// <summary>
+    /// Gets whether the Add App wizard installs in the background and the running job, if there is one, is its own.
+    /// </summary>
+    private bool IsWizardInstallInBackground =>
+        Apps.IsBackgroundAppInstallActive
+        && (RunningSoftwareJob is not { } job || Apps.IsInstallingInto(job.TemplateId));
+
+    /// <summary>
+    /// Gets what the running job does. There is no job yet while the wizard creates or copies a template.
+    /// </summary>
+    private string SoftwareInstallStage => RunningSoftwareJob is { } job
+        ? SoftwareJobText.GetStage(job)
+        : Loc.Instance.AppsWizardProgressTitle;
 
     public bool IsHomeComposerLockedOutdated => HasAllBaseImagesOutdated || HasAllTemplatesOutdated;
 
@@ -1045,9 +1052,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                             ? Loc.Instance.HomeOutdatedTemplatesOverlayTitle
                             : UnavailableTemplateReason switch
                             {
-                                TemplateLockReason.InstallingApps => Loc.Instance.AppsWizardProgressTitle,
-                                TemplateLockReason.InstallingSoftware => Loc.Instance.SidebarBusyInstallingSoftware,
-                                TemplateLockReason.UpdatingSoftware => Loc.Instance.SidebarBusyUpdatingSoftware,
+                                TemplateLockReason.InstallingSoftware => SoftwareInstallStage,
                                 TemplateLockReason.Finalizing => Loc.Instance.SidebarBusyFinalizingTemplate,
                                 TemplateLockReason.Editing => Loc.Instance.SidebarBusyEditingTemplate,
                                 TemplateLockReason.NotFinalized => Loc.Instance.HomeTemplateNotLockedOverlayTitle,
@@ -1232,6 +1237,55 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             showCompletedJobSummary,
             isEditorDesktopOpen: editorDesktopOpen);
         IsTemplateSoftwareModalOpen = true;
+    }
+
+    /// <summary>
+    /// Shows a new job state on every page at once. The windows that follow a job poll it much more often than the whole
+    /// state is refreshed, so without this the other pages would lag behind them.
+    /// </summary>
+    private void ApplySoftwareJob(TemplateSoftwareJobState latest)
+    {
+        TemplateSoftwareJobState job = KeepFinishedJob(latest)!;
+        ReportFinishedSoftwareJob(job);
+        _lastTemplateSoftwareJob = job;
+        Apps.SyncTemplateSoftwareJob(job);
+        if (IsTemplateSoftwareModalOpen)
+        {
+            TemplateSoftwareModal.SyncJob(job);
+        }
+
+        Library.SyncTemplateSoftwareJob(job);
+    }
+
+    /// <summary>
+    /// Returns the finished state of the job if an answer that was on its way for longer still calls it running.
+    /// </summary>
+    private TemplateSoftwareJobState? KeepFinishedJob(TemplateSoftwareJobState? latest) =>
+        latest is { IsRunning: true }
+        && _lastTemplateSoftwareJob is { IsCompleted: true } finished
+        && string.Equals(finished.OperationId, latest.OperationId, StringComparison.Ordinal)
+            ? finished
+            : latest;
+
+    /// <summary>
+    /// Tells the user that a job they watched in no window is done. The user stopped a canceled job, so it stays silent.
+    /// </summary>
+    private void ReportFinishedSoftwareJob(TemplateSoftwareJobState? job)
+    {
+        if (job is not { IsCompleted: true, CanViewDetails: true }
+            || _lastTemplateSoftwareJob is not { IsRunning: true } previous
+            || !string.Equals(previous.OperationId, job.OperationId, StringComparison.Ordinal)
+            || !SoftwareJobText.IsWorthANotification(job)
+            || Apps.IsShowingInstallOf(job.TemplateId)
+            || (IsTemplateSoftwareModalOpen && TemplateSoftwareModal.IsShowingJobOf(job.TemplateId)))
+        {
+            return;
+        }
+
+        ShowToast(
+            SoftwareJobText.GetResultTitle(job),
+            SoftwareJobText.GetNotificationBody(job),
+            job.Phase == TemplateSoftwareJobPhase.Completed ? ToastSeverity.Info : ToastSeverity.Warning);
     }
 
     public void CloseTemplateSoftwareModal()
@@ -1549,6 +1603,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (response.State is SandvisorStateDocument state)
         {
             _lastState = state;
+            TemplateSoftwareJobState? softwareJob = KeepFinishedJob(response.TemplateSoftwareJob);
             _isApplyingHomeSettingsFromState = true;
             try
             {
@@ -1566,7 +1621,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             // The Apps page shows the same editor state as the Templates page, so the templates come first.
             Library.UpdateFromState(state, _lastRunning, _railController.GetTrackedWindowCount, _lastEditingTemplateIds);
-            Apps.UpdateFromState(state, _lastRunning, _lastHostGpus, IsHostEnvironmentReady, response.TemplateSoftwareJob);
+            Apps.UpdateFromState(state, _lastRunning, _lastHostGpus, IsHostEnvironmentReady, softwareJob);
             Inspector.UpdateSandboxes(state, _lastRunning);
             Settings.UpdateFromState(state, IsServiceConnected, _lastHostGpus);
             SyncHomeSettingsFromState(state);
@@ -1640,10 +1695,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
             else
             {
-                _lastTemplateSoftwareJob = response.TemplateSoftwareJob;
+                ReportFinishedSoftwareJob(softwareJob);
+                _lastTemplateSoftwareJob = softwareJob;
                 Library.SyncLiveBuildProgress(response.BuildProgress);
                 Library.SyncExternalTemplateBuildProgress(response.TemplateBuildProgress, state);
-                Library.SyncTemplateSoftwareJob(response.TemplateSoftwareJob);
+                Library.SyncTemplateSoftwareJob(softwareJob);
                 if (IsTemplateSoftwareModalOpen)
                 {
                     bool editorDesktopOpen = TemplateSoftwareModal.CurrentTemplateId is string openTemplateId
@@ -1652,7 +1708,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                         state,
                         _lastRunning,
                         _lastEditingTemplateIds,
-                        response.TemplateSoftwareJob,
+                        softwareJob,
                         isEditorDesktopOpen: editorDesktopOpen);
                 }
 
@@ -1664,7 +1720,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                         state,
                         _lastRunning,
                         _lastEditingTemplateIds,
-                        response.TemplateSoftwareJob,
+                        softwareJob,
                         isEditorDesktopOpen: editorDesktopOpen);
                 }
             }

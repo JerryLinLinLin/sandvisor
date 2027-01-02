@@ -94,6 +94,9 @@
     <Setter Property="TextTrimming" Value="CharacterEllipsis" />
     <Setter Property="controls:EffectiveVisibilityAnimation.Enable" Value="True" />
   </Style>
+  <Style Selector="TextBlock.AppInstallingStatus.Done">
+    <Setter Property="Foreground" Value="{DynamicResource DotOnBrush}" />
+  </Style>
   <Style Selector="Window:not(.NoAnimations) TextBlock.AppInstallingStatus.ActiveAnim">
     <Style.Animations>
       <Animation Duration="0:0:1.8" IterationCount="INFINITE" Easing="SineEaseInOut">

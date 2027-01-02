@@ -335,7 +335,7 @@
                         </MenuItem>
                         <MenuItem Classes="DangerMenuItem"
                                   Header="{Binding AppsMenuCancelInstall, Source={x:Static loc:Loc.Instance}}"
-                                  IsVisible="{Binding IsInstalling}"
+                                  IsVisible="{Binding CanCancelInstall}"
                                   Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).CancelInstallForTileCommand}"
                                   CommandParameter="{Binding}">
                           <MenuItem.Icon>
@@ -458,7 +458,7 @@
 
                         <!-- Background Installing Frosted Circular Spinner Overlay -->
                         <Border Classes="AppInstallingRingBadge"
-                                IsVisible="{Binding IsInstalling}">
+                                IsVisible="{Binding ShowInstallSpinner}">
                           <Panel Width="20"
                                  Height="20"
                                  HorizontalAlignment="Center"
@@ -514,6 +514,7 @@
                       <!-- Quiet Single-Line Installing Caption OR Lucide Micro-Cues (18px, Say It Once) -->
                       <Panel Height="18" Margin="0,4,0,0">
                         <TextBlock Classes="AppInstallingStatus"
+                                   Classes.Done="{Binding IsInstallDone}"
                                    Text="{Binding InstallStatusText}"
                                    IsVisible="{Binding IsInstalling}" />
 

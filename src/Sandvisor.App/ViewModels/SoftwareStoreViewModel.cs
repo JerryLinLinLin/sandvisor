@@ -1156,7 +1156,7 @@ public sealed partial class SoftwareStoreViewModel : ObservableObject, IDisposab
             && CanOpenDesktop;
         DetailDrawer.QueuedTooltip = isInstalled
             ? Loc.Instance.SoftwareStoreUpdatingStatus
-            : Loc.Instance.SoftwareStoreInstallingStatus;
+            : Loc.GetApp("SoftwareStore.StageInstalling");
         DetailDrawer.UpdateTooltip = FormatUpdateTooltip(installed?.Version, availableUpdate);
         DetailDrawer.InstalledTooltip = DetailDrawer.IsBuiltInApp
             ? Loc.Instance.SoftwareStoreDetailSourceBuiltIn

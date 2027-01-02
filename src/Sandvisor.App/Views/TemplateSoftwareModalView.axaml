@@ -567,48 +567,20 @@
         <Grid x:Name="QueueModeContainer"
               RowDefinitions="Auto,*,Auto"
               IsVisible="{Binding IsQueueMode}">
-          <!-- Preparation & Overall Progress Strip -->
+          <!-- Steps From Preparation To Locked Template -->
           <Border Grid.Row="0"
                   Background="{DynamicResource SubtleBgBrush}"
                   BorderBrush="{DynamicResource LineBrush}"
                   BorderThickness="0,0,0,1"
-                  Padding="18,12">
-            <StackPanel Spacing="8">
-              <Grid ColumnDefinitions="Auto,8,*,Auto" VerticalAlignment="Center">
-                <Panel Grid.Column="0" Width="15" Height="15" VerticalAlignment="Center">
-                  <controls:SvgIcon Kind="Check"
-                                    IconSize="14"
-                                    StrokeThickness="2.2"
-                                    Foreground="{DynamicResource DotOnBrush}"
-                                    IsVisible="{Binding IsQueuePrepDone}" />
-                  <Panel Width="13" Height="13" IsVisible="{Binding !IsQueuePrepDone}">
-                    <Ellipse Width="13" Height="13" Stroke="{DynamicResource LineStrongBrush}" StrokeThickness="1.8" />
-                    <Arc Classes="OnboardingSpinner"
-                         Width="13" Height="13"
-                         StartAngle="0" SweepAngle="100"
-                         Stroke="{DynamicResource AccentTextBrush}" StrokeThickness="1.8" StrokeLineCap="Round" />
-                  </Panel>
-                </Panel>
-                <TextBlock Grid.Column="2"
-                           Text="{Binding QueuePrepStatusText}"
-                           FontSize="12.5"
-                           FontWeight="Medium"
-                           VerticalAlignment="Center" />
-                <TextBlock Grid.Column="3"
-                           Text="{Binding QueueProgressSummaryText}"
-                           FontFamily="{StaticResource MonoFontFamily}"
-                           FontSize="12"
-                           Foreground="{DynamicResource InkSecondaryBrush}"
-                           VerticalAlignment="Center" />
-              </Grid>
-
-              <ProgressBar Classes="FlatProgress"
-                           Height="4"
-                           MinHeight="4"
-                           Minimum="0"
-                           Maximum="100"
-                           Value="{Binding QueueProgressPercent}" />
-            </StackPanel>
+                  Padding="18,8">
+            <ItemsControl x:Name="SoftwareQueueSteps"
+                          ItemsSource="{Binding QueueSteps}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:InstallStepItem">
+                  <views:InstallStepRow Margin="0,3" />
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
           </Border>
 
           <!-- Serial Queue Item List -->
@@ -696,7 +668,11 @@
                         </Panel>
                       </StackPanel>
 
-                      <StackPanel Grid.Column="6" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                      <StackPanel Grid.Column="6"
+                                  Orientation="Horizontal"
+                                  Spacing="4"
+                                  VerticalAlignment="Center"
+                                  IsVisible="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).CanAppendToQueue}">
                         <Button Classes="IconBtn"
                                 Width="26"
                                 Height="26"
@@ -709,8 +685,8 @@
                         <Button Classes="IconBtn"
                                 Width="26"
                                 Height="26"
-                                IsVisible="{Binding CanRetry}"
-                                Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).RetrySingleFailedItemCommand}"
+                                IsVisible="{Binding IsFailed}"
+                                Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).RetryQueueItemCommand}"
                                 CommandParameter="{Binding}"
                                 ToolTip.Tip="{Binding SoftwareStoreRetryAction, Source={x:Static loc:Loc.Instance}}">
                           <controls:SvgIcon Kind="RotateCcw" IconSize="13.5" />
@@ -768,93 +744,16 @@
           </Border>
         </Grid>
 
-        <!-- MODE 4: FINISHED SUMMARY (SINGLE CENTERED HERO TITLE) -->
+        <!-- MODE 4: RESULT OF THE JOB, APP BY APP -->
         <ScrollViewer x:Name="FinishedModeContainer"
                       IsVisible="{Binding IsFinishedMode}"
                       HorizontalScrollBarVisibility="Disabled"
                       VerticalScrollBarVisibility="Auto">
-          <StackPanel HorizontalAlignment="Center"
-                      VerticalAlignment="Center"
-                      MaxWidth="500"
-                      Margin="24,36"
-                      Spacing="12">
-            <Panel Width="44" Height="44" HorizontalAlignment="Center">
-              <Border Width="44"
-                      Height="44"
-                      CornerRadius="22"
-                      Background="{DynamicResource AccentSoftBrush}"
-                      IsVisible="{Binding IsFinishedSuccess}">
-                <controls:SvgIcon Kind="Check"
-                                  IconSize="22"
-                                  StrokeThickness="2.2"
-                                  Foreground="{DynamicResource DotOnBrush}"
-                                  HorizontalAlignment="Center"
-                                  VerticalAlignment="Center" />
-              </Border>
-              <Border Width="44"
-                      Height="44"
-                      CornerRadius="22"
-                      Background="{DynamicResource WarnSoftBrush}"
-                      IsVisible="{Binding !IsFinishedSuccess}">
-                <controls:SvgIcon Kind="AlertTriangle"
-                                  IconSize="22"
-                                  Foreground="{DynamicResource DotWarnBrush}"
-                                  HorizontalAlignment="Center"
-                                  VerticalAlignment="Center" />
-              </Border>
-            </Panel>
-
-            <TextBlock Text="{Binding FinishedTitle}"
-                       FontSize="16"
-                       FontWeight="SemiBold"
-                       HorizontalAlignment="Center"
-                       TextAlignment="Center" />
-
-            <TextBlock Text="{Binding FinishedSubtitle}"
-                       IsVisible="{Binding FinishedSubtitle, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
-                       FontSize="13"
-                       Foreground="{DynamicResource InkSecondaryBrush}"
-                       HorizontalAlignment="Center"
-                       TextAlignment="Center"
-                       TextWrapping="Wrap" />
-
-            <Border IsVisible="{Binding HasFailedSummaryItems}"
-                    Background="{DynamicResource SubtleBgBrush}"
-                    BorderBrush="{DynamicResource LineBrush}"
-                    BorderThickness="1"
-                    CornerRadius="8"
-                    Padding="12,8"
-                    Margin="0,4,0,0">
-              <StackPanel Spacing="6">
-                <ItemsControl ItemsSource="{Binding FailedSummaryItems}">
-                  <ItemsControl.ItemTemplate>
-                    <DataTemplate x:DataType="vm:SoftwareQueueItemViewModel">
-                      <Grid ColumnDefinitions="Auto,8,*" Margin="0,2">
-                        <controls:AppIcon Grid.Column="0"
-                                          Source="{Binding IconBitmap}"
-                                          FallbackGlyph="{Binding FallbackGlyph}"
-                                          NeedsLightBackdrop="{Binding NeedsLightBackdrop}"
-                                          BoxSize="22"
-                                          IconSize="16"
-                                          BoxCornerRadius="5"
-                                          VerticalAlignment="Center" />
-                        <StackPanel Grid.Column="2" Spacing="1">
-                          <TextBlock Text="{Binding DisplayName}" FontSize="12.5" FontWeight="Medium" />
-                          <TextBlock Text="{Binding DetailText}" FontSize="11.5" Foreground="{DynamicResource InkSecondaryBrush}" TextWrapping="Wrap" />
-                        </StackPanel>
-                      </Grid>
-                    </DataTemplate>
-                  </ItemsControl.ItemTemplate>
-                </ItemsControl>
-
-                <Button Classes="BtnSecondary Compact"
-                        HorizontalAlignment="Right"
-                        IsVisible="{Binding IsEditable}"
-                        Command="{Binding RetryAllFailedItemsCommand}"
-                        Content="{Binding RetryFailedButtonText}" />
-              </StackPanel>
-            </Border>
-          </StackPanel>
+          <views:SoftwareJobResultView HorizontalAlignment="Center"
+                                       VerticalAlignment="Center"
+                                       Width="440"
+                                       Margin="24,28"
+                                       DataContext="{Binding Result}" />
         </ScrollViewer>
 
         <!-- Package details, over the store and over the installed software -->
@@ -891,7 +790,7 @@
             <Button x:Name="InstallSelectedButton"
                     Grid.Column="3"
                     Classes="BtnPrimary"
-                    IsEnabled="{Binding Store.HasSelection}"
+                    IsEnabled="{Binding CanSubmitSelection}"
                     Command="{Binding InstallSelectedCommand}"
                     Content="{Binding StorePrimaryActionText}" />
           </Grid>
@@ -918,26 +817,36 @@
                     Content="{Binding LibraryTemplateFinalizeButton, Source={x:Static loc:Loc.Instance}}" />
           </Grid>
 
-          <!-- Queue Footer -->
+          <!-- Queue Footer: While The Template Gets Ready Again There Is Nothing Left To Decide -->
           <Grid ColumnDefinitions="*,Auto"
                 IsVisible="{Binding IsQueueMode}"
                 VerticalAlignment="Center">
-            <StackPanel Grid.Column="0"
+            <CheckBox x:Name="QueueAutoSealCheckBox"
+                      Grid.Column="0"
+                      IsVisible="{Binding ShowQueueAutoSealOption}"
+                      IsChecked="{Binding AutoSealAfterInstall}"
+                      VerticalAlignment="Center"
+                      FontSize="12"
+                      Content="{Binding SoftwareStoreAutoSealLabel, Source={x:Static loc:Loc.Instance}}" />
+
+            <StackPanel Grid.Column="1"
                         Orientation="Horizontal"
                         Spacing="8"
                         VerticalAlignment="Center">
-              <Button Classes="BtnQuiet Compact"
+              <Button x:Name="StopQueueButton"
+                      Classes="BtnQuiet"
+                      IsVisible="{Binding CanStopQueue}"
                       Command="{Binding CancelAllQueueItemsCommand}"
-                      Content="{Binding SoftwareStoreCancelRemainingAction, Source={x:Static loc:Loc.Instance}}" />
-              <Button Classes="BtnSecondary Compact"
+                      Content="{Binding StopQueueText}" />
+              <Button x:Name="AddMoreToQueueButton"
+                      Classes="BtnSecondary"
+                      IsVisible="{Binding CanAppendToQueue}"
                       Command="{Binding OpenStoreToAppendMoreCommand}"
                       Content="{Binding SoftwareStoreAddMoreAction, Source={x:Static loc:Loc.Instance}}" />
+              <Button Classes="BtnPrimary"
+                      Command="{Binding CloseOrRunInBackgroundCommand}"
+                      Content="{Binding SoftwareStoreRunInBackgroundAction, Source={x:Static loc:Loc.Instance}}" />
             </StackPanel>
-
-            <Button Grid.Column="1"
-                    Classes="BtnPrimary"
-                    Command="{Binding CloseOrRunInBackgroundCommand}"
-                    Content="{Binding SoftwareStoreRunInBackgroundAction, Source={x:Static loc:Loc.Instance}}" />
           </Grid>
 
           <!-- Finished Footer -->
@@ -954,13 +863,16 @@
                         Orientation="Horizontal"
                         Spacing="8"
                         VerticalAlignment="Center">
-              <Button Classes="BtnSecondary"
-                      IsVisible="{Binding ShowFinalizeButtonInInventory}"
-                      Command="{Binding FinalizeTemplateCommand}"
-                      Content="{Binding LibraryTemplateFinalizeButton, Source={x:Static loc:Loc.Instance}}" />
-              <Button Classes="BtnPrimary"
+              <Button x:Name="FinishedDoneButton"
+                      Classes.BtnPrimary="{Binding !ShowFinalizeButtonInInventory}"
+                      Classes.BtnSecondary="{Binding ShowFinalizeButtonInInventory}"
                       Command="{Binding CloseOrRunInBackgroundCommand}"
                       Content="{Binding SoftwareStoreDoneAction, Source={x:Static loc:Loc.Instance}}" />
+              <Button x:Name="FinishedLockNowButton"
+                      Classes="BtnPrimary"
+                      IsVisible="{Binding ShowFinalizeButtonInInventory}"
+                      Command="{Binding FinalizeTemplateCommand}"
+                      Content="{Binding SoftwareStoreLockNowAction, Source={x:Static loc:Loc.Instance}}" />
             </StackPanel>
           </Grid>
         </Panel>

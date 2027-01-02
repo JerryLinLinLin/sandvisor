@@ -128,7 +128,6 @@ public sealed partial class SoftwareQueueItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsFailed))]
     [NotifyPropertyChangedFor(nameof(IsCanceled))]
     [NotifyPropertyChangedFor(nameof(CanRemove))]
-    [NotifyPropertyChangedFor(nameof(CanRetry))]
     [NotifyPropertyChangedFor(nameof(ShowDetailText))]
     [NotifyPropertyChangedFor(nameof(DisplayDetailText))]
     [NotifyPropertyChangedFor(nameof(IsDetailMono))]
@@ -148,7 +147,7 @@ public sealed partial class SoftwareQueueItemViewModel : ObservableObject
 
     public bool IsQueued => Status == TemplateSoftwareJobItemStatus.Queued;
 
-    public bool IsActive => Status is TemplateSoftwareJobItemStatus.Downloading or TemplateSoftwareJobItemStatus.Installing;
+    public bool IsActive => Status == TemplateSoftwareJobItemStatus.Installing;
 
     public bool IsSucceeded => Status is TemplateSoftwareJobItemStatus.Succeeded or TemplateSoftwareJobItemStatus.AlreadyUpToDate;
 
@@ -157,8 +156,6 @@ public sealed partial class SoftwareQueueItemViewModel : ObservableObject
     public bool IsCanceled => Status == TemplateSoftwareJobItemStatus.Canceled;
 
     public bool CanRemove => IsQueued;
-
-    public bool CanRetry => IsFailed;
 
     public string DisplayDetailText => IsSucceeded
         ? (InstalledVersion ?? string.Empty)
@@ -181,6 +178,42 @@ public sealed partial class SoftwareQueueItemViewModel : ObservableObject
             : (state.Detail ?? string.Empty);
     }
 
+    public TemplateSoftwareOperationRequest ToOperation() => new(WingetId, DisplayName, Kind, IconKey);
+
+    public void BindIcon(SoftwareCatalogService catalog, SoftwareTemplateRecord? template)
+    {
+        // Strict Tier 3 (SHA-256 verified store icon) > Tier 1 (current template) > Tier 2 (learned community).
+        SoftwareCatalogEntry? catalogEntry = catalog.FindCatalogEntry(WingetId);
+        if (catalogEntry is not null && catalog.TryGetStoreIcon(catalogEntry.IconKey) is { } storeIcon)
+        {
+            IconBitmap = storeIcon;
+            NeedsLightBackdrop = catalogEntry.NeedsLightBackdrop;
+            return;
+        }
+
+        TemplateSoftwareEntry? installed = template?.SoftwareInventory?.FirstOrDefault(
+            entry => string.Equals(entry.WingetId, WingetId, StringComparison.OrdinalIgnoreCase));
+        if (installed is not null
+            && catalog.TryGetTemplateEntryIcon(template!.Id, installed, out bool templateLight) is { } templateIcon)
+        {
+            IconBitmap = templateIcon;
+            NeedsLightBackdrop = templateLight;
+            return;
+        }
+
+        if (catalogEntry is null && catalog.TryGetLearnedCommunityIcon(WingetId, out bool learnedLight) is { } learnedIcon)
+        {
+            IconBitmap = learnedIcon;
+            NeedsLightBackdrop = learnedLight;
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(IconKey))
+        {
+            IconBitmap = catalog.TryGetStoreIcon(IconKey);
+        }
+    }
+
     public void RefreshLocalizedText()
     {
         OnPropertyChanged(nameof(KindLabel));
@@ -195,6 +228,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     private readonly Func<string, Task> _openEditorDesktopAsync;
     private readonly Func<string, Task<SoftwareTemplateRecord?>> _cloneTemplateForEditAsync;
     private readonly Func<string, string, Task> _sealTemplateAsync;
+    private readonly Action<TemplateSoftwareJobState> _publishJob;
     private readonly Action<string, string, ToastSeverity> _showToast;
     private readonly Action<string> _showErrorDialog;
     private readonly Action<ModalDialogViewModel> _showDialog;
@@ -212,7 +246,12 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     private int _openGeneration;
     private List<TemplateSoftwareOperationRequest>? _pendingRestartOps;
     private bool _pendingRestartAutoSeal;
-    private bool _isUpdateOnlyJob;
+
+    // Stays set while the user confirms a restart of the template, which sends the same apps again.
+    private bool _isRetrySubmission;
+    private TemplateSoftwareJobState? _job;
+    private bool _isApplyingJobState;
+    private int _pendingAutoSealChanges;
     private bool _disposed;
 
     public TemplateSoftwareModalViewModel(
@@ -222,9 +261,11 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         Func<string, Task> openEditorDesktopAsync,
         Func<string, Task<SoftwareTemplateRecord?>> cloneTemplateForEditAsync,
         Func<string, string, Task> sealTemplateAsync,
+        Action<TemplateSoftwareJobState> publishJob,
         ShellUiCallbacks ui,
         Action closeModal)
     {
+        ArgumentNullException.ThrowIfNull(publishJob);
         ArgumentNullException.ThrowIfNull(ui);
 
         _backend = backend;
@@ -233,12 +274,16 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         _openEditorDesktopAsync = openEditorDesktopAsync;
         _cloneTemplateForEditAsync = cloneTemplateForEditAsync;
         _sealTemplateAsync = sealTemplateAsync;
+        _publishJob = publishJob;
         _showToast = ui.ShowToast;
         _showErrorDialog = ui.ShowErrorDialog;
         _showDialog = ui.ShowDialog;
         _closeDialog = ui.CloseDialog;
         _closeModal = closeModal;
         _inventorySkeletonGate = new DelayedSkeletonGate(NotifyInventorySkeletonChanged);
+        Result = new SoftwareJobResultViewModel(
+            operations => SubmitOrAppendOperationsAsync([.. operations], isRetry: true),
+            item => item.BindIcon(_catalog, _template));
         Store = new SoftwareStoreViewModel(
             catalog,
             SoftwareStoreUsage.EditTemplate,
@@ -270,7 +315,14 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
     public ObservableCollection<SoftwareQueueItemViewModel> QueueItems { get; } = [];
 
-    public ObservableCollection<SoftwareQueueItemViewModel> FailedSummaryItems { get; } = [];
+    public ObservableCollection<InstallStepItem> QueueSteps { get; } =
+    [
+        new("Apps.WizardProgressStepTemplate"),
+        new("Apps.WizardProgressStepInstall"),
+        new("Apps.WizardProgressStepFinalize"),
+    ];
+
+    public SoftwareJobResultViewModel Result { get; }
 
     public string TemplateId => _template?.Id ?? string.Empty;
 
@@ -393,31 +445,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     public partial bool ShowAirGappedRestartConfirm { get; set; }
 
     [ObservableProperty]
-    public partial string QueuePrepStatusText { get; set; } = string.Empty;
-
-    [ObservableProperty]
-    public partial bool IsQueuePrepDone { get; set; }
-
-    [ObservableProperty]
-    public partial string QueueProgressSummaryText { get; set; } = string.Empty;
-
-    [ObservableProperty]
-    public partial int QueueProgressPercent { get; set; }
-
-    [ObservableProperty]
     public partial string QueueLogText { get; set; } = string.Empty;
-
-    [ObservableProperty]
-    public partial string FinishedTitle { get; set; } = string.Empty;
-
-    [ObservableProperty]
-    public partial string FinishedSubtitle { get; set; } = string.Empty;
-
-    [ObservableProperty]
-    public partial bool IsFinishedSuccess { get; set; }
-
-    [ObservableProperty]
-    public partial bool IsFinishedWithErrors { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanOpenEditorDesktop))]
@@ -443,9 +471,34 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
     public bool ShowHeaderStatusText => IsQueueMode;
 
-    public string HeaderStatusText => IsQueueMode
-        ? _isUpdateOnlyJob ? Loc.Instance.SoftwareStoreHeaderUpdating : Loc.Instance.SoftwareStoreHeaderInstalling
+    public string HeaderStatusText => IsQueueMode && _job is { IsRunning: true } job
+        ? SoftwareJobText.GetStage(job)
         : string.Empty;
+
+    /// <summary>
+    /// Gets whether the running job still takes more software.
+    /// </summary>
+    public bool CanAppendToQueue => _job is { CanAppend: true };
+
+    /// <summary>
+    /// Gets whether there is still something to stop. After that the template only gets ready again.
+    /// </summary>
+    public bool CanStopQueue => _job is { CanCancel: true };
+
+    public bool ShowQueueAutoSealOption => _job is { CanCancel: true, CanChangeAutoSeal: true };
+
+    public string StopQueueText => _job is { IsUpdateOnly: true }
+        ? Loc.Instance.SoftwareStoreStopUpdateAction
+        : Loc.Instance.SoftwareStoreStopInstallAction;
+
+    public bool CanSubmitSelection => Store.HasSelection && (!IsJobActiveForCurrentTemplate || CanAppendToQueue);
+
+    /// <summary>
+    /// Returns whether the window shows the progress or the result of the job in the given template.
+    /// </summary>
+    public bool IsShowingJobOf(string templateId) =>
+        (IsQueueMode || IsFinishedMode)
+        && string.Equals(_template?.Id, templateId, StringComparison.OrdinalIgnoreCase);
 
     public bool IsEditable => !IsReadOnlyTemplate;
 
@@ -453,6 +506,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         !IsReadOnlyTemplate
         && !IsOpeningDesktop
         && !ShowReturnToQueueButton
+        && _job is not { IsRunning: true, Phase: TemplateSoftwareJobPhase.FinalizingTemplate }
         && !(IsFinishedMode && IsFinishedAutoSealed);
 
     public bool ShowReadOnlyIndicator => IsReadOnlyTemplate;
@@ -551,10 +605,6 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         || ShowStoreFooter
         || (IsInventoryMode && ShowFinalizeButtonInInventory);
 
-    public bool HasFailedSummaryItems => FailedSummaryItems.Count > 0;
-
-    public string RetryFailedButtonText => Loc.FormatApp("SoftwareStore.RetryFailedFormat", FailedSummaryItems.Count);
-
     public bool HasQueueLog => !string.IsNullOrWhiteSpace(QueueLogText);
 
     public void OpenForTemplate(
@@ -581,10 +631,11 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         _pendingRestartOps = null;
         _availableUpdatesByWingetId.Clear();
         QueueItems.Clear();
-        FailedSummaryItems.Clear();
+        Result.Clear();
+        Result.IsRetryAllowed = dependentSandboxCount == 0;
+        _job = null;
+        IsJobActiveForCurrentTemplate = false;
         QueueLogText = string.Empty;
-        QueueProgressPercent = 0;
-        QueueProgressSummaryText = string.Empty;
         IsCheckingUpdates = false;
         IsRefreshingInventory = false;
 
@@ -594,7 +645,9 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         IsEditorDesktopOpen = isMaintenanceOpen && isEditorDesktopOpen;
         IsDraftTemplate = !template.IsSealedReadOnly;
         ShowAirGappedRestartConfirm = false;
-        AutoSealAfterInstall = template.IsSealedReadOnly && !isMaintenanceOpen;
+
+        // Apps only start from a locked template. A user who is editing it by hand decides when that is done.
+        AutoSealAfterInstall = !isMaintenanceOpen;
         IsQueueLogExpanded = false;
         IsBuiltInSectionExpanded = false;
         HasCheckedAllUpToDate = false;
@@ -675,6 +728,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         _dependentSandboxCount = depCount;
         TemplateName = updated.Name;
         IsReadOnlyTemplate = nextReadOnly;
+        Result.IsRetryAllowed = !nextReadOnly;
         IsMaintenanceOpen = maintOpen;
         IsEditorDesktopOpen = maintOpen && (isEditorDesktopOpen ?? IsEditorDesktopOpen);
         IsDraftTemplate = !updated.IsSealedReadOnly;
@@ -710,6 +764,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         }
         else if (IsJobActiveForCurrentTemplate)
         {
+            _job = null;
             IsJobActiveForCurrentTemplate = false;
             StopJobPolling();
             Store.SetQueuedPackages(new HashSet<string>());
@@ -754,6 +809,12 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
             QueueItems[i].RefreshLocalizedText();
         }
 
+        for (int i = 0; i < QueueSteps.Count; i++)
+        {
+            QueueSteps[i].RefreshLocalizedText();
+        }
+
+        Result.RefreshLocalizedText();
         NotifyAllComputedProperties();
     }
 
@@ -819,7 +880,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     [RelayCommand]
     private async Task InstallSelectedAsync()
     {
-        if (!Store.HasSelection || IsReadOnlyTemplate || IsSubmittingJob)
+        if (!CanSubmitSelection || IsReadOnlyTemplate || IsSubmittingJob)
         {
             return;
         }
@@ -1128,31 +1189,86 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     [RelayCommand]
     private async Task RemoveQueuedItemAsync(SoftwareQueueItemViewModel? item)
     {
-        if (item is null || !item.CanRemove || _template is null)
+        if (item is { CanRemove: true })
         {
-            return;
+            _ = await ModifyJobAsync(TemplateSoftwareJobActions.RemoveQueued, targetWingetId: item.WingetId);
         }
+    }
 
-        IpcResponse response = await _backend.SendAsync(
-            new IpcRequest(
-                Guid.NewGuid().ToString("N"),
-                IpcCommands.ModifyTemplateSoftwareJob,
-                ModifyTemplateSoftwareJob: new ModifyTemplateSoftwareJobRequest(
-                    TemplateId: _template.Id,
-                    Action: TemplateSoftwareJobActions.RemoveQueued,
-                    TargetWingetId: item.WingetId)));
-        if (response.Success && response.TemplateSoftwareJob is not null)
+    /// <summary>
+    /// Puts a failed app back into the queue that still runs.
+    /// </summary>
+    [RelayCommand]
+    private async Task RetryQueueItemAsync(SoftwareQueueItemViewModel? item)
+    {
+        if (item is { IsFailed: true } && CanAppendToQueue)
         {
-            ApplyJobState(response.TemplateSoftwareJob, switchToQueueIfRunning: false);
+            await SubmitOrAppendOperationsAsync([item.ToOperation()]);
         }
     }
 
     [RelayCommand]
     private async Task CancelAllQueueItemsAsync()
     {
-        if (_template is null || !IsJobActiveForCurrentTemplate)
+        if (CanStopQueue)
+        {
+            _ = await ModifyJobAsync(TemplateSoftwareJobActions.CancelAll);
+        }
+    }
+
+    partial void OnAutoSealAfterInstallChanged(bool value)
+    {
+        if (!_isApplyingJobState && IsJobActiveForCurrentTemplate)
+        {
+            _ = ChangeJobAutoSealAsync(value);
+        }
+    }
+
+    private async Task ChangeJobAutoSealAsync(bool autoSeal)
+    {
+        // An answer that the service gave before this change would flip the check box back.
+        _pendingAutoSealChanges++;
+        try
+        {
+            if (await ModifyJobAsync(TemplateSoftwareJobActions.SetAutoSeal, autoSeal: autoSeal))
+            {
+                return;
+            }
+        }
+        finally
+        {
+            _pendingAutoSealChanges--;
+        }
+
+        SyncAutoSealFromJob();
+    }
+
+    private void SyncAutoSealFromJob()
+    {
+        if (_pendingAutoSealChanges > 0 || _job is not { IsRunning: true } job)
         {
             return;
+        }
+
+        _isApplyingJobState = true;
+        try
+        {
+            AutoSealAfterInstall = job.AutoSeal;
+        }
+        finally
+        {
+            _isApplyingJobState = false;
+        }
+    }
+
+    /// <summary>
+    /// Changes the running job and shows its new state. Returns false after telling the user why that did not work.
+    /// </summary>
+    private async Task<bool> ModifyJobAsync(string action, string? targetWingetId = null, bool? autoSeal = null)
+    {
+        if (_template is null)
+        {
+            return false;
         }
 
         IpcResponse response = await _backend.SendAsync(
@@ -1161,49 +1277,20 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
                 IpcCommands.ModifyTemplateSoftwareJob,
                 ModifyTemplateSoftwareJob: new ModifyTemplateSoftwareJobRequest(
                     TemplateId: _template.Id,
-                    Action: TemplateSoftwareJobActions.CancelAll)));
-        if (response.Success && response.TemplateSoftwareJob is not null)
+                    Action: action,
+                    TargetWingetId: targetWingetId,
+                    AutoSeal: autoSeal)));
+        if (response.TemplateSoftwareJob is { } job)
         {
-            ApplyJobState(response.TemplateSoftwareJob, switchToQueueIfRunning: false);
-        }
-    }
-
-    [RelayCommand]
-    private async Task RetrySingleFailedItemAsync(SoftwareQueueItemViewModel? item)
-    {
-        if (item is null || !item.CanRetry || IsReadOnlyTemplate)
-        {
-            return;
+            PublishJobState(job, switchToQueueIfRunning: false);
         }
 
-        var op = new TemplateSoftwareOperationRequest(
-            WingetId: item.WingetId,
-            DisplayName: item.DisplayName,
-            Kind: item.Kind,
-            IconKey: item.IconKey);
-        await SubmitOrAppendOperationsAsync([op]);
-    }
-
-    [RelayCommand]
-    private async Task RetryAllFailedItemsAsync()
-    {
-        if (FailedSummaryItems.Count == 0 || IsReadOnlyTemplate)
+        if (!response.Success)
         {
-            return;
+            _showToast(TemplateName, response.ErrorMessage ?? Loc.Instance.CommonError, ToastSeverity.Warning);
         }
 
-        var ops = new List<TemplateSoftwareOperationRequest>(FailedSummaryItems.Count);
-        for (int i = 0; i < FailedSummaryItems.Count; i++)
-        {
-            SoftwareQueueItemViewModel item = FailedSummaryItems[i];
-            ops.Add(new TemplateSoftwareOperationRequest(
-                WingetId: item.WingetId,
-                DisplayName: item.DisplayName,
-                Kind: item.Kind,
-                IconKey: item.IconKey));
-        }
-
-        await SubmitOrAppendOperationsAsync(ops);
+        return response.Success;
     }
 
     [RelayCommand]
@@ -1294,13 +1381,14 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         _closeModal();
     }
 
-    private async Task SubmitOrAppendOperationsAsync(List<TemplateSoftwareOperationRequest> operations)
+    private async Task SubmitOrAppendOperationsAsync(List<TemplateSoftwareOperationRequest> operations, bool isRetry = false)
     {
         if (_template is null || IsReadOnlyTemplate || operations.Count == 0 || IsSubmittingJob)
         {
             return;
         }
 
+        _isRetrySubmission = isRetry;
         string targetTemplateId = _template.Id;
         int generation = _openGeneration;
         if (IsJobActiveForCurrentTemplate)
@@ -1325,6 +1413,11 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
                 if (!appendResp.Success)
                 {
+                    if (appendResp.TemplateSoftwareJob is not null)
+                    {
+                        PublishJobState(appendResp.TemplateSoftwareJob, switchToQueueIfRunning: false);
+                    }
+
                     _showErrorDialog(appendResp.ErrorMessage ?? Loc.Instance.CommonError);
                     return;
                 }
@@ -1332,7 +1425,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
                 Store.ClearSelection();
                 if (appendResp.TemplateSoftwareJob is not null)
                 {
-                    ApplyJobState(appendResp.TemplateSoftwareJob, switchToQueueIfRunning: true);
+                    PublishJobState(appendResp.TemplateSoftwareJob, switchToQueueIfRunning: true);
                 }
 
                 Mode = TemplateSoftwareModalMode.Queue;
@@ -1425,7 +1518,12 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
             ShowAirGappedRestartConfirm = false;
             if (response.TemplateSoftwareJob is not null)
             {
-                ApplyJobState(response.TemplateSoftwareJob, switchToQueueIfRunning: true);
+                if (_isRetrySubmission)
+                {
+                    Result.RetryOperationId = response.TemplateSoftwareJob.OperationId;
+                }
+
+                PublishJobState(response.TemplateSoftwareJob, switchToQueueIfRunning: true);
                 StartJobPolling();
                 _ = _refreshStateAsync();
             }
@@ -1476,7 +1574,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
                 if (resp.Success && resp.TemplateSoftwareJob is not null)
                 {
                     bool wasRunning = IsJobActiveForCurrentTemplate;
-                    ApplyJobState(resp.TemplateSoftwareJob, switchToQueueIfRunning: false);
+                    PublishJobState(resp.TemplateSoftwareJob, switchToQueueIfRunning: false);
                     if (wasRunning && resp.TemplateSoftwareJob.IsCompleted)
                     {
                         _catalog.InvalidateTemplateIconStamp(_template.Id);
@@ -1514,6 +1612,23 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         NotifyInventoryProperties();
     }
 
+    /// <summary>
+    /// Shows a job state that another page received.
+    /// </summary>
+    public void SyncJob(TemplateSoftwareJobState job)
+    {
+        if (!ReferenceEquals(job, _job))
+        {
+            ApplyJobState(job, switchToQueueIfRunning: false);
+        }
+    }
+
+    private void PublishJobState(TemplateSoftwareJobState job, bool switchToQueueIfRunning)
+    {
+        ApplyJobState(job, switchToQueueIfRunning);
+        _publishJob(job);
+    }
+
     private void ApplyJobState(TemplateSoftwareJobState job, bool switchToQueueIfRunning)
     {
         if (_template is null
@@ -1522,90 +1637,19 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
             return;
         }
 
+        _job = job;
         IsJobActiveForCurrentTemplate = job.IsRunning;
-        _isUpdateOnlyJob = job.IsUpdateOnly;
-
-        QueuePrepStatusText = job.Phase switch
-        {
-            TemplateSoftwareJobPhase.PreparingVm => Loc.Instance.SoftwareStorePhasePreparingVm,
-            TemplateSoftwareJobPhase.PreparingWinGet => Loc.Instance.SoftwareStorePhasePreparingWinGet,
-            TemplateSoftwareJobPhase.RebootingGuest => Loc.Instance.SoftwareStorePhaseRebooting,
-            TemplateSoftwareJobPhase.ScanningInventory => Loc.Instance.SoftwareStorePhaseScanning,
-            TemplateSoftwareJobPhase.FinalizingTemplate => Loc.Instance.SoftwareStorePhaseFinalizing,
-            _ => Loc.Instance.SoftwareStorePhaseReady,
-        };
-        IsQueuePrepDone = job.WinGetReady
-            && job.Phase is not (TemplateSoftwareJobPhase.PreparingVm or TemplateSoftwareJobPhase.PreparingWinGet);
-
-        int completed = 0;
-        int succeeded = 0;
-        int alreadyUpToDate = 0;
-        int failed = 0;
-        int total = job.Items.Count;
-
-        while (QueueItems.Count > job.Items.Count)
-        {
-            QueueItems.RemoveAt(QueueItems.Count - 1);
-        }
-
-        FailedSummaryItems.Clear();
-        for (int i = 0; i < job.Items.Count; i++)
-        {
-            TemplateSoftwareJobItemState itemState = job.Items[i];
-            SoftwareQueueItemViewModel vm;
-            if (i < QueueItems.Count && string.Equals(QueueItems[i].WingetId, itemState.WingetId, StringComparison.OrdinalIgnoreCase))
-            {
-                vm = QueueItems[i];
-                vm.Update(itemState);
-            }
-            else
-            {
-                vm = new SoftwareQueueItemViewModel(itemState);
-                if (i < QueueItems.Count)
-                {
-                    QueueItems[i] = vm;
-                }
-                else
-                {
-                    QueueItems.Add(vm);
-                }
-            }
-
-            BindIconForQueueItem(vm);
-
-            switch (itemState.Status)
-            {
-                case TemplateSoftwareJobItemStatus.Succeeded:
-                    completed++;
-                    succeeded++;
-                    break;
-                case TemplateSoftwareJobItemStatus.AlreadyUpToDate:
-                    completed++;
-                    alreadyUpToDate++;
-                    break;
-                case TemplateSoftwareJobItemStatus.Failed:
-                    completed++;
-                    failed++;
-                    FailedSummaryItems.Add(vm);
-                    break;
-                case TemplateSoftwareJobItemStatus.Canceled:
-                    completed++;
-                    break;
-            }
-        }
-
-        QueueProgressPercent = total > 0 ? (int)Math.Round(completed * 100.0 / total) : 0;
-        QueueProgressSummaryText = Loc.FormatApp("SoftwareStore.QueueProgressFormat", completed, total);
+        SyncAutoSealFromJob();
+        UpdateQueueItems(job);
+        QueueSteps[1].LabelKey = job.IsUpdateOnly ? "SoftwareStore.StepUpdate" : "Apps.WizardProgressStepInstall";
+        QueueSteps[2].LabelKey = InstallStepItem.GetFinalizeLabelKey(job);
+        InstallStepItem.SetActive(QueueSteps, SoftwareJobText.GetStepIndex(job));
         QueueLogText = job.LogTail ?? string.Empty;
         OnPropertyChanged(nameof(HasQueueLog));
-        OnPropertyChanged(nameof(HasFailedSummaryItems));
-        OnPropertyChanged(nameof(RetryFailedButtonText));
 
         Store.SetQueuedPackages(job.IsRunning
             ? job.Items
-                .Where(static item => item.Status is TemplateSoftwareJobItemStatus.Queued
-                    or TemplateSoftwareJobItemStatus.Downloading
-                    or TemplateSoftwareJobItemStatus.Installing)
+                .Where(static item => item.IsPending)
                 .Select(static item => item.WingetId)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase)
             : []);
@@ -1621,26 +1665,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         {
             StopJobPolling();
             IsFinishedAutoSealed = job.AutoSealed;
-            IsFinishedWithErrors = failed > 0 || job.Phase is TemplateSoftwareJobPhase.Failed or TemplateSoftwareJobPhase.CompletedWithErrors;
-            IsFinishedSuccess = !IsFinishedWithErrors && job.Phase != TemplateSoftwareJobPhase.Canceled;
-
-            FinishedTitle = job.Phase switch
-            {
-                TemplateSoftwareJobPhase.Canceled => Loc.Instance.SoftwareStoreFinishedCanceledTitle,
-                TemplateSoftwareJobPhase.Failed => Loc.Instance.SoftwareStoreFinishedFailedTitle,
-                TemplateSoftwareJobPhase.CompletedWithErrors => Loc.Instance.SoftwareStoreFinishedPartialTitle,
-                _ => Loc.Instance.SoftwareStoreFinishedTitle,
-            };
-
-            if (!string.IsNullOrWhiteSpace(job.ErrorMessage) && job.Phase == TemplateSoftwareJobPhase.Failed)
-            {
-                FinishedSubtitle = job.ErrorMessage;
-            }
-            else
-            {
-                FinishedSubtitle = FormatFinishedSummary(succeeded, alreadyUpToDate, failed, job.AutoSealed);
-            }
-
+            Result.Show(job);
             if (Mode == TemplateSoftwareModalMode.Queue || switchToQueueIfRunning)
             {
                 Mode = TemplateSoftwareModalMode.Finished;
@@ -1650,34 +1675,32 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         NotifyAllComputedProperties();
     }
 
-    internal static string FormatFinishedSummary(int succeeded, int alreadyUpToDate, int failed, bool autoSealed)
+    private void UpdateQueueItems(TemplateSoftwareJobState job)
     {
-        var parts = new List<string>(4);
-        if (succeeded > 0)
+        while (QueueItems.Count > job.Items.Count)
         {
-            parts.Add(Loc.FormatApp("SoftwareStore.FinishedSucceededPartFormat", succeeded));
+            QueueItems.RemoveAt(QueueItems.Count - 1);
         }
 
-        if (alreadyUpToDate > 0)
+        for (int i = 0; i < job.Items.Count; i++)
         {
-            parts.Add(Loc.FormatApp("SoftwareStore.FinishedUpToDatePartFormat", alreadyUpToDate));
-        }
+            TemplateSoftwareJobItemState itemState = job.Items[i];
+            if (i < QueueItems.Count
+                && string.Equals(QueueItems[i].WingetId, itemState.WingetId, StringComparison.OrdinalIgnoreCase))
+            {
+                QueueItems[i].Update(itemState);
+            }
+            else if (i < QueueItems.Count)
+            {
+                QueueItems[i] = new SoftwareQueueItemViewModel(itemState);
+            }
+            else
+            {
+                QueueItems.Add(new SoftwareQueueItemViewModel(itemState));
+            }
 
-        if (failed > 0)
-        {
-            parts.Add(Loc.FormatApp("SoftwareStore.FinishedFailedPartFormat", failed));
+            QueueItems[i].BindIcon(_catalog, _template);
         }
-
-        string separator = Loc.GetApp("SoftwareStore.FinishedPartSeparator");
-        string counts = string.Join(separator, parts);
-        if (autoSealed)
-        {
-            return string.IsNullOrEmpty(counts)
-                ? Loc.GetApp("SoftwareStore.FinishedSealedSuffix")
-                : Loc.FormatApp("SoftwareStore.FinishedSealedWithCountsFormat", counts);
-        }
-
-        return counts;
     }
 
     private void RebuildInventoryLists()
@@ -1771,7 +1794,11 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         }
     }
 
-    private void OnStoreSelectionChanged() => OnPropertyChanged(nameof(StorePrimaryActionText));
+    private void OnStoreSelectionChanged()
+    {
+        OnPropertyChanged(nameof(StorePrimaryActionText));
+        OnPropertyChanged(nameof(CanSubmitSelection));
+    }
 
     protected override void OnPropertyChanged(System.ComponentModel.PropertyChangedEventArgs e)
     {
@@ -1808,75 +1835,10 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
         for (int i = 0; i < QueueItems.Count; i++)
         {
-            BindIconForQueueItem(QueueItems[i]);
-        }
-    }
-
-    private void BindIconForQueueItem(SoftwareQueueItemViewModel vm)
-    {
-        // Strict Tier 3 (SHA-256 verified store icon) > Tier 1 (current template) > Tier 2 (learned community).
-        SoftwareCatalogEntry? catalogEntry = _catalog.FindCatalogEntry(vm.WingetId);
-        if (catalogEntry is not null)
-        {
-            IImage? storeIcon = _catalog.TryGetStoreIcon(catalogEntry.IconKey);
-            if (storeIcon is not null)
-            {
-                vm.IconBitmap = storeIcon;
-                vm.NeedsLightBackdrop = catalogEntry.NeedsLightBackdrop;
-                return;
-            }
+            QueueItems[i].BindIcon(_catalog, _template);
         }
 
-        if (_template is not null)
-        {
-            TemplateSoftwareEntry? installed = FindInstalledEntry(vm.WingetId);
-            if (installed is not null)
-            {
-                IImage? tier1Icon = _catalog.TryGetTemplateEntryIcon(_template.Id, installed, out bool tier1Light);
-                if (tier1Icon is not null)
-                {
-                    vm.IconBitmap = tier1Icon;
-                    vm.NeedsLightBackdrop = tier1Light;
-                    return;
-                }
-            }
-        }
-
-        if (catalogEntry is null)
-        {
-            IImage? tier2Icon = _catalog.TryGetLearnedCommunityIcon(vm.WingetId, out bool tier2Light);
-            if (tier2Icon is not null)
-            {
-                vm.IconBitmap = tier2Icon;
-                vm.NeedsLightBackdrop = tier2Light;
-                return;
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(vm.IconKey))
-        {
-            vm.IconBitmap = _catalog.TryGetStoreIcon(vm.IconKey);
-        }
-    }
-
-    private TemplateSoftwareEntry? FindInstalledEntry(string wingetId)
-    {
-        if (_template?.SoftwareInventory is null)
-        {
-            return null;
-        }
-
-        for (int i = 0; i < _template.SoftwareInventory.Count; i++)
-        {
-            TemplateSoftwareEntry entry = _template.SoftwareInventory[i];
-            if (!string.IsNullOrWhiteSpace(entry.WingetId)
-                && string.Equals(entry.WingetId, wingetId, StringComparison.OrdinalIgnoreCase))
-            {
-                return entry;
-            }
-        }
-
-        return null;
+        Result.RefreshIcons();
     }
 
     private int CountUserInstalledApps() => CountUserInstalledApps(_template);
@@ -2023,5 +1985,10 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         OnPropertyChanged(nameof(ShowHeaderStatusText));
         OnPropertyChanged(nameof(HeaderStatusText));
         OnPropertyChanged(nameof(ShowReturnToQueueButton));
+        OnPropertyChanged(nameof(CanAppendToQueue));
+        OnPropertyChanged(nameof(CanStopQueue));
+        OnPropertyChanged(nameof(ShowQueueAutoSealOption));
+        OnPropertyChanged(nameof(StopQueueText));
+        OnPropertyChanged(nameof(CanSubmitSelection));
     }
 }

@@ -284,16 +284,37 @@
           </StackPanel>
         </ScrollViewer>
 
+        <!-- STEP 3: RESULT, APP BY APP -->
+        <ScrollViewer x:Name="WizardResultContainer"
+                      IsVisible="{Binding ShowWizardResult}"
+                      HorizontalScrollBarVisibility="Disabled"
+                      VerticalScrollBarVisibility="Auto">
+          <StackPanel Width="440"
+                      HorizontalAlignment="Center"
+                      VerticalAlignment="Center"
+                      Spacing="12"
+                      Margin="24,28">
+            <views:SoftwareJobResultView DataContext="{Binding WizardResult}" />
+            <TextBlock Text="{Binding WizardCompletedNote}"
+                       IsVisible="{Binding HasWizardCompletedNote}"
+                       FontSize="12.5"
+                       Foreground="{DynamicResource InkSecondaryBrush}"
+                       TextAlignment="Center"
+                       TextWrapping="Wrap" />
+          </StackPanel>
+        </ScrollViewer>
+
         <!-- STEP 3: PROGRESSIVE INSTALL CHECKLIST -->
         <StackPanel Classes="WizardStepPanel"
-                    IsVisible="{Binding IsWizardStep3}"
+                    IsVisible="{Binding ShowWizardProgressPanel}"
                     HorizontalAlignment="Center"
                     VerticalAlignment="Center"
                     MaxWidth="420"
                     Spacing="16"
                     Margin="28">
           <StackPanel Spacing="6" HorizontalAlignment="Center">
-            <TextBlock Text="{Binding AppsWizardProgressTitle, Source={x:Static loc:Loc.Instance}}"
+            <TextBlock x:Name="WizardProgressTitleText"
+                       Text="{Binding WizardProgressTitle}"
                        IsVisible="{Binding IsWizardInstallRunning}"
                        FontSize="16"
                        FontWeight="SemiBold"
@@ -304,17 +325,18 @@
                        FontWeight="SemiBold"
                        HorizontalAlignment="Center" />
             <TextBlock Text="{Binding AppsWizardProgressDoneTitle, Source={x:Static loc:Loc.Instance}}"
-                       IsVisible="{Binding IsWizardInstallCompleted}"
+                       IsVisible="{Binding ShowWizardDoneText}"
                        FontSize="16"
                        FontWeight="SemiBold"
                        HorizontalAlignment="Center" />
-            <TextBlock Text="{Binding AppsWizardProgressSub, Source={x:Static loc:Loc.Instance}}"
+            <TextBlock x:Name="WizardProgressDetailText"
+                       Text="{Binding WizardProgressDetail}"
                        IsVisible="{Binding IsWizardInstallRunning}"
                        FontSize="12.5"
                        Foreground="{DynamicResource InkSecondaryBrush}"
                        HorizontalAlignment="Center" />
             <TextBlock Text="{Binding AppsWizardProgressDoneSub, Source={x:Static loc:Loc.Instance}}"
-                       IsVisible="{Binding IsWizardInstallCompleted}"
+                       IsVisible="{Binding ShowWizardDoneText}"
                        FontSize="12.5"
                        Foreground="{DynamicResource InkSecondaryBrush}"
                        HorizontalAlignment="Center" />
@@ -329,42 +351,8 @@
 
           <ItemsControl ItemsSource="{Binding WizardProgressSteps}">
             <ItemsControl.ItemTemplate>
-              <DataTemplate x:DataType="vm:WizardInstallStepItem">
-                <Grid ColumnDefinitions="22,10,*" Margin="0,5">
-                  <Panel Grid.Column="0" Width="18" Height="18" VerticalAlignment="Center">
-                    <controls:SvgIcon Kind="Check"
-                                      IconSize="14"
-                                      StrokeThickness="2.2"
-                                      Foreground="{DynamicResource DotOnBrush}"
-                                      IsVisible="{Binding IsCompleted}" />
-                    <Panel Width="14" Height="14" IsVisible="{Binding IsActive}">
-                      <Ellipse Width="14"
-                               Height="14"
-                               Stroke="{DynamicResource LineStrongBrush}"
-                               StrokeThickness="1.7" />
-                      <Arc Classes="OnboardingSpinner"
-                           Width="14"
-                           Height="14"
-                           StartAngle="0"
-                           SweepAngle="105"
-                           Stroke="{DynamicResource AccentTextBrush}"
-                           StrokeThickness="1.7"
-                           StrokeLineCap="Round" />
-                    </Panel>
-                    <Ellipse Width="6"
-                             Height="6"
-                             Fill="{DynamicResource LineStrongBrush}"
-                             HorizontalAlignment="Center"
-                             VerticalAlignment="Center"
-                             IsVisible="{Binding IsPending}" />
-                  </Panel>
-
-                  <TextBlock Grid.Column="2"
-                             Text="{Binding Label}"
-                             FontSize="13"
-                             Foreground="{DynamicResource InkBrush}"
-                             VerticalAlignment="Center" />
-                </Grid>
+              <DataTemplate x:DataType="vm:InstallStepItem">
+                <views:InstallStepRow Margin="0,5" />
               </DataTemplate>
             </ItemsControl.ItemTemplate>
           </ItemsControl>
@@ -445,14 +433,15 @@
             <Button Grid.Column="0"
                     Classes="BtnQuiet"
                     HorizontalAlignment="Left"
-                    IsVisible="{Binding IsWizardInstallRunning}"
+                    x:Name="WizardStopInstallButton"
+                    IsVisible="{Binding CanStopWizardInstall}"
                     Command="{Binding CancelAddAppWizardCommand}"
-                    Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+                    Content="{Binding StopWizardInstallText}" />
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
               <Button Classes="BtnSecondary"
                       IsVisible="{Binding IsWizardInstallRunning}"
                       Command="{Binding RunWizardInBackgroundCommand}"
-                      Content="{Binding AppsWizardRunInBackground, Source={x:Static loc:Loc.Instance}}" />
+                      Content="{Binding SoftwareStoreRunInBackgroundAction, Source={x:Static loc:Loc.Instance}}" />
               <Button Classes="BtnQuiet"
                       IsVisible="{Binding HasWizardInstallError}"
                       Command="{Binding CloseAddAppWizardCommand}"
@@ -461,6 +450,11 @@
                       IsVisible="{Binding IsWizardInstallCompleted}"
                       Command="{Binding CloseAddAppWizardCommand}"
                       Content="{Binding AppsWizardDone, Source={x:Static loc:Loc.Instance}}" />
+              <Button x:Name="WizardLockNowButton"
+                      Classes="BtnPrimary"
+                      IsVisible="{Binding CanLockWizardTemplate}"
+                      Command="{Binding LockWizardTemplateCommand}"
+                      Content="{Binding SoftwareStoreLockNowAction, Source={x:Static loc:Loc.Instance}}" />
               <Button x:Name="WizardLaunchNowButton"
                       Classes="BtnPrimary"
                       IsVisible="{Binding ShowWizardLaunchNowButton}"

@@ -1787,10 +1787,10 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
                 WinGetReady: true,
                 Items:
                 [
-                    new TemplateSoftwareJobItemState("Mozilla.Firefox", "Firefox", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Succeeded, 100, InstalledVersion: "136.0.2", Detail: "已完成", IconKey: "firefox"),
-                    new TemplateSoftwareJobItemState("Microsoft.VisualStudioCode", "VS Code", TemplateSoftwareOperationKind.Upgrade, TemplateSoftwareJobItemStatus.Installing, 45, Detail: "正在下载并安装", IconKey: "vscode"),
-                    new TemplateSoftwareJobItemState("Python.Python.3.12", "Python 3.12", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Queued, 0, Detail: "等待安装", IconKey: "python"),
-                    new TemplateSoftwareJobItemState("WiresharkFoundation.Wireshark", "Wireshark", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Failed, 0, Detail: "Npcap 驱动需要手动确认", IconKey: "wireshark"),
+                    new TemplateSoftwareJobItemState("Mozilla.Firefox", "Firefox", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Succeeded, InstalledVersion: "136.0.2", Detail: "已完成", IconKey: "firefox"),
+                    new TemplateSoftwareJobItemState("Microsoft.VisualStudioCode", "VS Code", TemplateSoftwareOperationKind.Upgrade, TemplateSoftwareJobItemStatus.Installing, Detail: "正在下载并安装", IconKey: "vscode"),
+                    new TemplateSoftwareJobItemState("Python.Python.3.12", "Python 3.12", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Queued, Detail: "等待安装", IconKey: "python"),
+                    new TemplateSoftwareJobItemState("WiresharkFoundation.Wireshark", "Wireshark", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Failed, Detail: "Npcap 驱动需要手动确认", IconKey: "wireshark"),
                 ],
                 LogTail: "[WinGet] Ready (v1.10.340)\n[Firefox] Installed successfully.");
             viewModel.TemplateSoftwareModal.ApplyJobStateForTesting(runningJob, switchToQueueIfRunning: true);
@@ -1804,7 +1804,7 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             Assert.Equal("136.0.2", viewModel.TemplateSoftwareModal.QueueItems[0].DisplayDetailText);
             Assert.True(viewModel.TemplateSoftwareModal.QueueItems[1].ShowKindLabel);
             Assert.False(viewModel.TemplateSoftwareModal.QueueItems[2].ShowDetailText);
-            Assert.Equal("正在安装软件", viewModel.TemplateSoftwareModal.HeaderStatusText);
+            Assert.Equal("正在安装软件 3/4", viewModel.TemplateSoftwareModal.HeaderStatusText);
             CaptureIfRequested(window, captureDir, "software-store-modal-queue-light.png");
 
             // A job that only updates software says so everywhere.
@@ -1812,10 +1812,10 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             viewModel.TemplateSoftwareModal.ApplyJobStateForTesting(updateJob, switchToQueueIfRunning: true);
             viewModel.Library.SyncTemplateSoftwareJob(updateJob);
             PumpUi(window);
-            Assert.Equal("正在更新软件", viewModel.TemplateSoftwareModal.HeaderStatusText);
-            Assert.Equal("正在更新 0/1", viewModel.Library.Templates.Single(item => item.Id == editableTemplate.Id).BusyStatusText);
+            Assert.Equal("正在更新软件 1/1", viewModel.TemplateSoftwareModal.HeaderStatusText);
+            Assert.Equal("正在更新软件 1/1", viewModel.Library.Templates.Single(item => item.Id == editableTemplate.Id).BusyStatusText);
             Assert.True(viewModel.Library.TryGetActiveStatus(out string busyTitle, out _, out _));
-            Assert.Equal("正在更新软件", busyTitle);
+            Assert.Equal("正在更新软件 1/1", busyTitle);
             CaptureIfRequested(window, captureDir, "software-store-modal-queue-update-light.png");
             viewModel.Library.SyncTemplateSoftwareJob(null);
             viewModel.TemplateSoftwareModal.ApplyJobStateForTesting(runningJob, switchToQueueIfRunning: true);
@@ -1861,7 +1861,7 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             viewModel.TemplateSoftwareModal.ApplyJobStateForTesting(runningJob, switchToQueueIfRunning: true);
             PumpUi(window);
 
-            // Switch to Finished mode -> header center MUST be empty (zero duplicate FinishedTitle) and subtitle omits zero counts across locales!
+            // Switch to Finished mode -> header center MUST be empty because the result names itself.
             var finishedJob = runningJob with
             {
                 Phase = TemplateSoftwareJobPhase.Completed,
@@ -1871,8 +1871,8 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
                 Items =
                 [
                     runningJob.Items[0],
-                    runningJob.Items[1] with { Status = TemplateSoftwareJobItemStatus.Succeeded, PercentComplete = 100, InstalledVersion = "1.99.2", Detail = "已完成" },
-                    runningJob.Items[2] with { Status = TemplateSoftwareJobItemStatus.Succeeded, PercentComplete = 100, InstalledVersion = "3.12.10", Detail = "已完成" },
+                    runningJob.Items[1] with { Status = TemplateSoftwareJobItemStatus.Succeeded, InstalledVersion = "1.99.2", Detail = "已完成" },
+                    runningJob.Items[2] with { Status = TemplateSoftwareJobItemStatus.Succeeded, InstalledVersion = "3.12.10", Detail = "已完成" },
                 ],
             };
             viewModel.TemplateSoftwareModal.ApplyJobStateForTesting(finishedJob, switchToQueueIfRunning: true);
@@ -1881,20 +1881,9 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             Assert.False(viewModel.TemplateSoftwareModal.ShowHeaderStatusText);
             Assert.True(string.IsNullOrEmpty(viewModel.TemplateSoftwareModal.HeaderStatusText));
             Assert.False(viewModel.TemplateSoftwareModal.ShowFinalizeButtonInInventory);
-            Assert.DoesNotContain("0", viewModel.TemplateSoftwareModal.FinishedSubtitle, StringComparison.Ordinal);
-            using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.EnglishLanguageCode))
-            {
-                Assert.Equal(
-                    "3 installed or updated. Template finalized and locked.",
-                    TemplateSoftwareModalViewModel.FormatFinishedSummary(3, 0, 0, autoSealed: true));
-            }
-
-            using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.JapaneseLanguageCode))
-            {
-                Assert.Equal(
-                    "3 件完了。テンプレートは自動的に確定・ロックされました。",
-                    TemplateSoftwareModalViewModel.FormatFinishedSummary(3, 0, 0, autoSealed: true));
-            }
+            Assert.Equal("安装完成", viewModel.TemplateSoftwareModal.Result.Title);
+            Assert.Equal("3 个应用已可用，模板已锁定", viewModel.TemplateSoftwareModal.Result.Detail);
+            Assert.Equal(3, viewModel.TemplateSoftwareModal.Result.Items.Count);
 
             Assert.True(modalFooter.IsVisible);
             Assert.True(Math.Abs(modalCard.Bounds.Height - storeCardHeight) < 0.5, $"Finished mode changed modal height: {modalCard.Bounds.Height} vs {storeCardHeight}");
@@ -1970,7 +1959,7 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
                 WinGetReady: true,
                 Items:
                 [
-                    new TemplateSoftwareJobItemState("Broken.Pkg", "Broken Pkg", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Failed, 0, ErrorCode: "DownloadFailed", Detail: "Download failed"),
+                    new TemplateSoftwareJobItemState("Broken.Pkg", "Broken Pkg", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Failed, ErrorCode: "DownloadFailed", Detail: "Download failed"),
                 ],
                 LogTail: "[Broken Pkg] HTTP 503");
             viewModel.TemplateSoftwareModal.OpenForTemplate(
@@ -1983,7 +1972,7 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
                 showCompletedJobSummary: true);
             PumpUi(window);
             Assert.Equal(TemplateSoftwareModalMode.Finished, viewModel.TemplateSoftwareModal.Mode);
-            Assert.Single(viewModel.TemplateSoftwareModal.FailedSummaryItems);
+            Assert.True(Assert.Single(viewModel.TemplateSoftwareModal.Result.Items).IsFailed);
 
             // Verify legacy upgraded template (SoftwareInventory == null, InstalledSoftware non-empty) populates Inventory rows matching tab badge count!
             SoftwareTemplateRecord legacyTemplate = editableTemplate with
@@ -2376,7 +2365,7 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
                 WinGetReady: true,
                 Items:
                 [
-                    new TemplateSoftwareJobItemState("Mozilla.Firefox", "Firefox", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Installing, 50, Detail: "Installing"),
+                    new TemplateSoftwareJobItemState("Mozilla.Firefox", "Firefox", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Installing, Detail: "Installing"),
                 ],
                 LogTail: "[Firefox] Installing");
             backend.CustomHandler = (req, _) =>
@@ -2427,6 +2416,248 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             catch (UnauthorizedAccessException)
             {
             }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SoftwareWindowOffersOnlyWhatStillHasAnEffectAndLocksByDefault()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorStateDocument seed = CreateSeedState("zh-CN");
+
+        // The template was left unlocked by an earlier edit, and nobody is editing it now.
+        SoftwareTemplateRecord template = seed.Templates[0] with { Name = "日常", IsSealedReadOnly = false, SoftwareInventory = [] };
+        SandvisorStateDocument state = seed with
+        {
+            Templates = [template],
+            Sandboxes = [],
+            Settings = seed.Settings with { OnboardingCompleted = true },
+        };
+        var backend = new RecordingBackendClient(state, []);
+        var service = new FakeSoftwareJobService(backend);
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+        TemplateSoftwareModalViewModel modal = viewModel.TemplateSoftwareModal;
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateTemplatesCommand.Execute(null);
+
+            viewModel.OpenTemplateSoftwareModal(template.Id, preferInventoryTab: false);
+            PumpUi(window);
+            Assert.True(modal.AutoSealAfterInstall);
+            modal.OpenForTemplate(template, state.Settings, dependentSandboxCount: 0, isMaintenanceOpen: true, activeOrLatestJob: null);
+            Assert.False(modal.AutoSealAfterInstall);
+
+            // 1. Apps are still to come: the user can stop, add more, and decide about the lock.
+            service.Job = FakeSoftwareJobService.CreateJob(
+                template,
+                TemplateSoftwareJobPhase.RunningQueue,
+                TemplateSoftwareJobItemStatus.Installing,
+                TemplateSoftwareJobItemStatus.Queued);
+            await viewModel.RefreshStateAsync();
+            viewModel.OpenTemplateSoftwareModal(template.Id, preferInventoryTab: false);
+            PumpUi(window);
+            TemplateSoftwareModalView view = FindSingleDescendant<TemplateSoftwareModalView>(window);
+            AssertFooter(canStop: true, canAdd: true, canChangeLock: true);
+            Assert.Equal(["准备模板环境", "安装软件", "扫描应用并锁定模板"], modal.QueueSteps.Select(static step => step.Label));
+            CaptureInBothThemes("software-window-installing");
+
+            // The longer languages must fit the smallest window too.
+            (double width, double height) = (window.Width, window.Height);
+            (window.Width, window.Height) = (window.MinWidth, window.MinHeight);
+            foreach (string language in new[] { "en-US", "ja-JP" })
+            {
+                SandvisorLocalizer.SetLanguage(language);
+                PumpUi(window);
+                CheckBox option = view.FindControl<CheckBox>("QueueAutoSealCheckBox")!;
+                Button stop = view.FindControl<Button>("StopQueueButton")!;
+                double optionEnd = option.TranslatePoint(new Point(option.DesiredSize.Width, 0), window)!.Value.X;
+                Assert.True(optionEnd <= stop.TranslatePoint(default, window)!.Value.X, $"The footer does not fit in {language}.");
+                CaptureInBothThemes($"software-window-installing-compact-{language}");
+            }
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            (window.Width, window.Height) = (width, height);
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 2. The choice reaches the running job. A refused one goes back to what the job does.
+            CheckBox autoSeal = view.FindControl<CheckBox>("QueueAutoSealCheckBox")!;
+            autoSeal.IsChecked = false;
+            PumpUi(window);
+            ModifyTemplateSoftwareJobRequest change = Assert.Single(service.Changes);
+            Assert.Equal(TemplateSoftwareJobActions.SetAutoSeal, change.Action);
+            Assert.False(change.AutoSeal);
+            Assert.False(modal.AutoSealAfterInstall);
+            Assert.Equal("扫描应用，模板保持未锁定", modal.QueueSteps[2].Label);
+            service.ChangeError = "Too late";
+            autoSeal.IsChecked = true;
+            PumpUi(window);
+            Assert.Equal(2, service.Changes.Count);
+            Assert.False(modal.AutoSealAfterInstall);
+            Assert.Contains(viewModel.Notifications, static toast => toast.Body == "Too late");
+            viewModel.Notifications.Clear();
+            service.ChangeError = null;
+            autoSeal.IsChecked = true;
+            PumpUi(window);
+            Assert.True(service.Job!.AutoSeal);
+            Assert.True(modal.AutoSealAfterInstall);
+
+            // 3. Everything is installed. What is left only gets the template ready.
+            foreach ((TemplateSoftwareJobPhase phase, string stage) in new[]
+            {
+                (TemplateSoftwareJobPhase.RebootingGuest, "正在重启模板…"),
+                (TemplateSoftwareJobPhase.ScanningInventory, "正在扫描应用…"),
+                (TemplateSoftwareJobPhase.FinalizingTemplate, "正在锁定模板…"),
+            })
+            {
+                service.Job = service.Job with
+                {
+                    Phase = phase,
+                    Items = [.. service.Job.Items.Select(static item => item with { Status = TemplateSoftwareJobItemStatus.Succeeded })],
+                };
+                await viewModel.RefreshStateAsync();
+                PumpUi(window);
+                Assert.Equal(stage, modal.HeaderStatusText);
+                AssertFooter(canStop: false, canAdd: false, canChangeLock: false);
+                Assert.Equal([true, true, false], modal.QueueSteps.Select(static step => step.IsCompleted));
+                Assert.True(modal.QueueSteps[2].IsActive);
+
+                // Nobody can use the desktop of a template that is being locked.
+                Assert.Equal(phase != TemplateSoftwareJobPhase.FinalizingTemplate, modal.CanOpenEditorDesktop);
+            }
+
+            CaptureInBothThemes("software-window-locking");
+
+            // 4. Locked: the apps can be used. Not locked: the user gets the way to lock them.
+            service.Complete();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.Equal(TemplateSoftwareModalMode.Finished, modal.Mode);
+            Assert.Equal("安装完成", modal.Result.Title);
+            Assert.Equal("2 个应用已可用，模板已锁定", modal.Result.Detail);
+            Assert.Equal(2, modal.Result.Items.Count);
+            Assert.DoesNotContain(viewModel.Notifications, static toast => toast.Title == "安装完成");
+            CaptureInBothThemes("software-window-finished");
+
+            service.Job = FakeSoftwareJobService.CreateJob(
+                template,
+                TemplateSoftwareJobPhase.ScanningInventory,
+                TemplateSoftwareJobItemStatus.Succeeded,
+                TemplateSoftwareJobItemStatus.Succeeded) with
+            {
+                OperationId = "swjob-unlocked",
+                AutoSeal = false,
+            };
+            service.Complete();
+            modal.OpenForTemplate(
+                backend.CurrentState.Templates[0],
+                state.Settings,
+                dependentSandboxCount: 0,
+                isMaintenanceOpen: false,
+                activeOrLatestJob: null);
+            await viewModel.RefreshStateAsync();
+            modal.ApplyJobStateForTesting(service.Job, switchToQueueIfRunning: true);
+            PumpUi(window);
+            Assert.Equal("模板未锁定，锁定后才能启动应用", modal.Result.Detail);
+            Assert.True(view.FindControl<Button>("FinishedLockNowButton")!.IsEffectivelyVisible);
+            CaptureInBothThemes("software-window-finished-not-locked");
+
+            // 5. A retry completes the shown result. Another install has its own, even if it includes the failed app.
+            await InstallAsync("Google.Chrome", "VideoLAN.VLC");
+            await FinishAsync(TemplateSoftwareJobItemStatus.Succeeded, TemplateSoftwareJobItemStatus.Failed);
+            await modal.Result.RetryCommand.ExecuteAsync(Assert.Single(modal.Result.Items, static item => item.IsFailed));
+            await FinishAsync(TemplateSoftwareJobItemStatus.Failed);
+            Assert.Equal(["Google.Chrome", "VideoLAN.VLC"], modal.Result.Items.Select(static item => item.WingetId));
+            Assert.Equal("1 个应用已安装，1 个安装失败", modal.Result.Title);
+            await InstallAsync("VideoLAN.VLC", "Brave.Brave");
+            await FinishAsync(TemplateSoftwareJobItemStatus.Succeeded, TemplateSoftwareJobItemStatus.Succeeded);
+            Assert.Equal(["VideoLAN.VLC", "Brave.Brave"], modal.Result.Items.Select(static item => item.WingetId));
+
+            // A job without apps, such as the one of another user, has nothing to count.
+            modal.ApplyJobStateForTesting(
+                service.Job with { OperationId = "swjob-empty", Phase = TemplateSoftwareJobPhase.CompletedWithErrors, Items = [] },
+                switchToQueueIfRunning: true);
+            Assert.Equal("安装已结束", modal.Result.Title);
+            Assert.Equal("模板已锁定，可以正常使用", modal.Result.Detail);
+
+            // 6. Many apps: every row can be reached in the smallest window.
+            TemplateSoftwareJobItemState sample = service.Job.Items[0];
+            modal.ApplyJobStateForTesting(
+                service.Job with
+                {
+                    OperationId = "swjob-many",
+                    Phase = TemplateSoftwareJobPhase.CompletedWithErrors,
+                    Items =
+                    [
+                        .. Enumerable.Range(1, 15).Select(index => sample with
+                        {
+                            WingetId = $"Many.App{index}",
+                            DisplayName = $"应用 {index}",
+                            Status = index % 5 == 0 ? TemplateSoftwareJobItemStatus.Failed : TemplateSoftwareJobItemStatus.Succeeded,
+                            Detail = index % 5 == 0 ? FakeSoftwareJobService.FailureDetail : null,
+                        }),
+                    ],
+                },
+                switchToQueueIfRunning: true);
+            (window.Width, window.Height) = (window.MinWidth, window.MinHeight);
+            PumpUi(window);
+            ScrollViewer results = view.FindControl<ScrollViewer>("FinishedModeContainer")!;
+            Assert.True(results.Extent.Height > results.Viewport.Height);
+            Assert.True(results.Extent.Width <= results.Viewport.Width);
+            CaptureInBothThemes("software-window-finished-many-top");
+            results.ScrollToEnd();
+            PumpUi(window);
+            Assert.Equal(results.Extent.Height - results.Viewport.Height, results.Offset.Y, 1.0);
+            CaptureInBothThemes("software-window-finished-many-end");
+
+            async Task InstallAsync(params string[] wingetIds)
+            {
+                modal.SelectStoreTabCommand.Execute(null);
+                PumpUi(window);
+                foreach (string wingetId in wingetIds)
+                {
+                    modal.Store.ToggleCardCommand.Execute(Assert.Single(modal.Store.CuratedApps, card => card.WingetId == wingetId));
+                }
+
+                await modal.InstallSelectedCommand.ExecuteAsync(null);
+                Assert.Equal(wingetIds, service.Starts[^1].Operations.Select(static operation => operation.WingetId));
+            }
+
+            async Task FinishAsync(params TemplateSoftwareJobItemStatus[] statuses)
+            {
+                service.Complete(statuses);
+                await viewModel.RefreshStateAsync();
+                PumpUi(window);
+                Assert.Equal(TemplateSoftwareModalMode.Finished, modal.Mode);
+            }
+
+            void AssertFooter(bool canStop, bool canAdd, bool canChangeLock)
+            {
+                Assert.Equal(canStop, view.FindControl<Button>("StopQueueButton")!.IsEffectivelyVisible);
+                Assert.Equal(canAdd, view.FindControl<Button>("AddMoreToQueueButton")!.IsEffectivelyVisible);
+                Assert.Equal(canChangeLock, view.FindControl<CheckBox>("QueueAutoSealCheckBox")!.IsEffectivelyVisible);
+            }
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+
+        void CaptureInBothThemes(string name)
+        {
+            CaptureIfRequested(window, captureDir, $"{name}-light.png", minWidth: (int)window.MinWidth, minHeight: (int)window.MinHeight);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, $"{name}-dark.png", minWidth: (int)window.MinWidth, minHeight: (int)window.MinHeight);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
         }
     }
 
@@ -2617,6 +2848,7 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
                     openEditorDesktopAsync: static _ => Task.CompletedTask,
                     cloneTemplateForEditAsync: static _ => Task.FromResult<SoftwareTemplateRecord?>(null),
                     sealTemplateAsync: static (_, _) => Task.CompletedTask,
+                    publishJob: static _ => { },
                     ui: new ShellUiCallbacks(
                         ShowToast: static (_, _, _) => { },
                         ShowErrorDialog: static _ => { },

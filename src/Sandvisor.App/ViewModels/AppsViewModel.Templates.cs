@@ -39,6 +39,14 @@ public sealed partial class AppsViewModel
         && string.Equals(job.TemplateId, templateId, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
+    /// Returns whether the install of an app that shows as installing can still be canceled.
+    /// </summary>
+    private bool CanCancelInstallIn(string templateId) =>
+        IsJobTarget(templateId)
+            ? _activeTemplateSoftwareJob is { CanCancel: true }
+            : _wizardJob is not { IsCompleted: true };
+
+    /// <summary>
     /// A template that was never locked and never edited by hand, such as a fresh copy, has no apps to offer yet.
     /// </summary>
     private bool ShouldListApps(SoftwareTemplateRecord template) =>
@@ -51,7 +59,9 @@ public sealed partial class AppsViewModel
     {
         if (IsJobTarget(template.Id))
         {
-            return AppUnavailableReason.TemplateUpdating;
+            return _activeTemplateSoftwareJob is { Phase: TemplateSoftwareJobPhase.FinalizingTemplate }
+                ? AppUnavailableReason.TemplateLocking
+                : AppUnavailableReason.TemplateUpdating;
         }
 
         return _templateActions.GetEditorState(template.Id) switch

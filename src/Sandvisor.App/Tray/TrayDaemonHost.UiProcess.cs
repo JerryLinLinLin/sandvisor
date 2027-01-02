@@ -262,6 +262,13 @@ internal sealed partial class TrayDaemonHost
             return;
         }
 
+        // The UI announces the end of a running job from now on. If it closes earlier, the probe above finds the job again.
+        // A job that ended just before was only seen running here, so the UI does not know that it is news.
+        if (Interlocked.Exchange(ref _lastObservedRunningSoftwareJobOpId, null) is { } observedOperationId)
+        {
+            _ = Task.Run(() => AnnounceJobThatEndedBeforeUiConnectedAsync(observedOperationId, _shutdownCts.Token));
+        }
+
         List<(IReadOnlyList<string> Args, string? OpenSandboxId)>? pending = null;
         bool shouldActivateForeground = false;
         int? connectedUiPid;

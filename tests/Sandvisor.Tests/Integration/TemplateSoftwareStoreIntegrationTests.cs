@@ -979,7 +979,7 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
         TemplateSoftwareJobState finalJob = await WaitForJobCompletionAsync(orchestrator, adminCaller, template.Id, ct);
 
         Assert.Equal(TemplateSoftwareJobPhase.CompletedWithErrors, finalJob.Phase);
-        Assert.False(finalJob.AutoSealed); // Has a failed item -> must NOT auto-seal!
+        Assert.True(finalJob.AutoSealed); // One broken installer must not leave the whole template unusable.
         Assert.Equal(TemplateSoftwareJobItemStatus.Succeeded, finalJob.Items[0].Status);
         Assert.Equal(TemplateSoftwareJobItemStatus.Failed, finalJob.Items[1].Status);
         Assert.Equal(TemplateSoftwareJobItemStatus.AlreadyUpToDate, finalJob.Items[2].Status);
@@ -1157,66 +1157,10 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
     public async Task SoftwareJobReprimesAfter1641RebootAndFailsCleanlyOnPrimeError()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string dataRoot = Path.Combine(_tempRoot, "service-data-prime");
-        Directory.CreateDirectory(dataRoot);
-        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
-
         var driver = new RecordingSoftwareExecutionDriver();
-        var configStore = new SandvisorConfigStore(dataRoot);
-        var vhdxManager = new VhdxManager();
-        var baseImageBuilder = new BaseImageBuilder(vhdxManager);
-        var hcsComputeManager = new HcsComputeManager();
-        var hcnNetworkManager = new HcnNetworkManager();
-        var warmStandbyPool = new WarmStandbyPool(configStore, hcsComputeManager, hcnNetworkManager, vhdxManager);
-
-        await using var orchestrator = new SandboxOrchestrator(
-            configStore,
-            hcsComputeManager,
-            hcnNetworkManager,
-            vhdxManager,
-            baseImageBuilder,
-            warmStandbyPool,
-            templateProvisioningHook: null,
-            ownsDependencies: true,
-            hostPrerequisiteProbe: FakeHostPrerequisiteProbe.CreateReady(),
-            templateSoftwareExecutionDriver: driver);
-        await orchestrator.InitializeAsync(ct);
-
-        configStore.EnsureDirectoryStructure();
-        string baseVhdx = Path.Combine(configStore.BaseImagesDirectory, "base-prime.vhdx");
-        string templateVhdx = Path.Combine(configStore.TemplatesDirectory, "tpl-prime.vhdx");
-        vhdxManager.CreateDynamicBaseVhdx(baseVhdx, TestVhdxVirtualSizeBytes, TestVhdxBlockSizeBytes);
-        vhdxManager.SetReadOnlyLock(baseVhdx, readOnly: true);
-        vhdxManager.CreateDifferencingVhdx(templateVhdx, baseVhdx);
-        vhdxManager.SetReadOnlyLock(templateVhdx, readOnly: true);
-
-        var baseImage = new BaseImageRecord(
-            Id: "base-prime",
-            Name: "Win11 Test Base",
-            EditionName: "Windows 11 Pro",
-            VhdxPath: baseVhdx,
-            VirtualSizeBytes: (long)TestVhdxVirtualSizeBytes,
-            FileSizeBytes: (long)TestVhdxVirtualSizeBytes,
-            GuestUsername: SandvisorConstants.DefaultGuestUsername,
-            ProtectedPasswordBase64: string.Empty,
-            CreatedAtUtc: DateTimeOffset.UtcNow,
-            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
-        await configStore.UpsertBaseImageAsync(baseImage, ct);
-
-        var template = new SoftwareTemplateRecord(
-            Id: "tpl-prime",
-            Name: "Prime Template",
-            Description: string.Empty,
-            BaseImageId: baseImage.Id,
-            VhdxPath: templateVhdx,
-            InstalledSoftware: [],
-            IsSealedReadOnly: true,
-            CreatedAtUtc: DateTimeOffset.UtcNow,
-            UpdatedAtUtc: DateTimeOffset.UtcNow,
-            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
-        await configStore.UpsertTemplateAsync(template, ct);
-
-        var adminCaller = new CallerIdentityInfo(ProcessId: Environment.ProcessId, Sid: currentUserSid.Value, IsElevatedAdmin: true);
+        (SandboxOrchestrator createdOrchestrator, SoftwareTemplateRecord template, CallerIdentityInfo adminCaller) =
+            await CreateOrchestratorWithLockedTemplateAsync("prime", driver, ct);
+        await using SandboxOrchestrator orchestrator = createdOrchestrator;
 
         // 1. Spontaneous 1641 reboot on Item 1 must Bounce AND re-prime Session 1 before Item 2 runs.
         driver.ResultsByWingetId["Microsoft.VCRedist.2015+.x64"] = new GuestSoftwareOpResult(
@@ -1280,6 +1224,153 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
         Assert.Equal(TemplateSoftwareJobPhase.Failed, failedJob.Phase);
         Assert.Equal(SandvisorLocalizer.Get("SoftwareErr.SessionPrimeFailed"), failedJob.ErrorMessage);
         Assert.DoesNotContain("EnsureWinGetReady", driver.StepLog);
+    }
+
+    [Fact]
+    public async Task SoftwareJobLocksTheTemplateAfterFailureOrCancelAndClosesTheQueueFirst()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var driver = new RecordingSoftwareExecutionDriver();
+        (SandboxOrchestrator orchestrator, SoftwareTemplateRecord template, CallerIdentityInfo caller) =
+            await CreateOrchestratorWithLockedTemplateAsync("wrapup", driver, ct);
+        await using var ownedOrchestrator = orchestrator;
+
+        // 1. An app that failed is tried again in its old place while the queue still runs.
+        int attempts = 0;
+        StepGate secondInstall = driver.PauseAt("Op:Install:Second.App");
+        driver.ResultFactory = id => string.Equals(id, "First.App", StringComparison.OrdinalIgnoreCase) && ++attempts == 1
+            ? new GuestSoftwareOpResult(id, TemplateSoftwareOperationKind.Install, Succeeded: false, ExitCode: WingetExitCodes.DownloadFailed)
+            : null;
+        await StartJobAsync(autoSeal: true, "First.App", "Second.App");
+        await secondInstall.Entered.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        IpcResponse retry = await ModifyJobAsync(new ModifyTemplateSoftwareJobRequest(
+            template.Id,
+            TemplateSoftwareJobActions.Append,
+            Operations: [new TemplateSoftwareOperationRequest("first.app", "First")]));
+        Assert.True(retry.Success, retry.ErrorMessage);
+        Assert.Equal(
+            [TemplateSoftwareJobItemStatus.Queued, TemplateSoftwareJobItemStatus.Installing],
+            retry.TemplateSoftwareJob!.Items.Select(static item => item.Status));
+        secondInstall.Release();
+        TemplateSoftwareJobState retried = await WaitForJobCompletionAsync(orchestrator, caller, template.Id, ct);
+        Assert.Equal(TemplateSoftwareJobPhase.Completed, retried.Phase);
+        Assert.Equal(2, attempts);
+
+        // 2. Canceling keeps what is installed, and the template is still scanned and locked.
+        driver.Reset();
+        secondInstall = driver.PauseAt("Op:Install:Second.App");
+        await StartJobAsync(autoSeal: true, "First.App", "Second.App", "Third.App");
+        await secondInstall.Entered.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        IpcResponse cancel = await ModifyJobAsync(new ModifyTemplateSoftwareJobRequest(template.Id, TemplateSoftwareJobActions.CancelAll));
+        Assert.True(cancel.Success, cancel.ErrorMessage);
+        TemplateSoftwareJobState canceled = await WaitForJobCompletionAsync(orchestrator, caller, template.Id, ct);
+        Assert.Equal(TemplateSoftwareJobPhase.Canceled, canceled.Phase);
+        Assert.Equal(
+            [TemplateSoftwareJobItemStatus.Succeeded, TemplateSoftwareJobItemStatus.Canceled, TemplateSoftwareJobItemStatus.Canceled],
+            canceled.Items.Select(static item => item.Status));
+        Assert.True(canceled.AutoSealed);
+        Assert.Equal(["Scan", "FinalizeAndSeal"], driver.StepLog.TakeLast(2));
+
+        // The same goes for a cancel before the first app is installed, because the user may have installed something by hand.
+        driver.Reset();
+        StepGate firstInstall = driver.PauseAt("Op:Install:First.App");
+        await StartJobAsync(autoSeal: true, "First.App");
+        await firstInstall.Entered.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        cancel = await ModifyJobAsync(new ModifyTemplateSoftwareJobRequest(template.Id, TemplateSoftwareJobActions.CancelAll));
+        Assert.True(cancel.Success, cancel.ErrorMessage);
+        canceled = await WaitForJobCompletionAsync(orchestrator, caller, template.Id, ct);
+        Assert.Equal(TemplateSoftwareJobPhase.Canceled, canceled.Phase);
+        Assert.Equal(["Scan", "FinalizeAndSeal"], driver.StepLog.TakeLast(2));
+
+        // A restart that an installer began is finished before the disk is locked, even if the user cancels during it.
+        driver.Reset();
+        driver.ResultFactory = static id => new GuestSoftwareOpResult(
+            id,
+            TemplateSoftwareOperationKind.Install,
+            Succeeded: false,
+            ExitCode: WingetExitCodes.RebootInitiated);
+        StepGate restart = driver.PauseAt("Bounce");
+        await StartJobAsync(autoSeal: true, "First.App", "Second.App");
+        await restart.Entered.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        driver.PauseAt("Bounce").Release();
+        cancel = await ModifyJobAsync(new ModifyTemplateSoftwareJobRequest(template.Id, TemplateSoftwareJobActions.CancelAll));
+        Assert.True(cancel.Success, cancel.ErrorMessage);
+        canceled = await WaitForJobCompletionAsync(orchestrator, caller, template.Id, ct);
+        Assert.Equal(TemplateSoftwareJobPhase.Canceled, canceled.Phase);
+        Assert.False(canceled.PendingReboot);
+        Assert.Equal(["Bounce", "Bounce", "PrimeSession", "Scan", "FinalizeAndSeal"], driver.StepLog.TakeLast(5));
+
+        // 3. Once scanning starts, the queue takes no more apps and a late cancel changes nothing. Auto-lock can still be turned off.
+        driver.Reset();
+        StepGate scan = driver.PauseAt("Scan");
+        await StartJobAsync(autoSeal: true, "First.App");
+        await scan.Entered.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        IpcResponse lateAppend = await ModifyJobAsync(new ModifyTemplateSoftwareJobRequest(
+            template.Id,
+            TemplateSoftwareJobActions.Append,
+            Operations: [new TemplateSoftwareOperationRequest("Late.App", "Late")]));
+        Assert.False(lateAppend.Success);
+        Assert.False(lateAppend.TemplateSoftwareJob!.CanAppend);
+        IpcResponse lateCancel = await ModifyJobAsync(new ModifyTemplateSoftwareJobRequest(template.Id, TemplateSoftwareJobActions.CancelAll));
+        Assert.True(lateCancel.Success, lateCancel.ErrorMessage);
+        Assert.False(lateCancel.TemplateSoftwareJob!.CanCancel);
+        IpcResponse keepUnlocked = await ModifyJobAsync(new ModifyTemplateSoftwareJobRequest(
+            template.Id,
+            TemplateSoftwareJobActions.SetAutoSeal,
+            AutoSeal: false));
+        Assert.True(keepUnlocked.Success, keepUnlocked.ErrorMessage);
+        scan.Release();
+        TemplateSoftwareJobState unlocked = await WaitForJobCompletionAsync(orchestrator, caller, template.Id, ct);
+        Assert.Equal(TemplateSoftwareJobPhase.Completed, unlocked.Phase);
+        Assert.False(unlocked.AutoSealed);
+        Assert.DoesNotContain("FinalizeAndSeal", driver.StepLog);
+
+        // 4. A template that could not even be prepared is locked again, and the first error is the one that is reported.
+        driver.Reset();
+        driver.PrimeException = new InvalidOperationException("prime failed");
+        await StartJobAsync(autoSeal: true, "First.App");
+        TemplateSoftwareJobState failed = await WaitForJobCompletionAsync(orchestrator, caller, template.Id, ct);
+        Assert.Equal(TemplateSoftwareJobPhase.Failed, failed.Phase);
+        Assert.Equal("prime failed", failed.ErrorMessage);
+        Assert.True(failed.AutoSealed);
+        Assert.Equal(["Scan", "FinalizeAndSeal"], driver.StepLog.TakeLast(2));
+
+        // 5. A lock that fails is reported as an error, never as a locked template.
+        driver.Reset();
+        driver.SealException = new IOException("disk is in use");
+        await StartJobAsync(autoSeal: true, "First.App");
+        TemplateSoftwareJobState notLocked = await WaitForJobCompletionAsync(orchestrator, caller, template.Id, ct);
+        Assert.Equal(TemplateSoftwareJobPhase.CompletedWithErrors, notLocked.Phase);
+        Assert.Equal(SandvisorLocalizer.Get("SoftwareErr.TemplateSealFailed"), notLocked.ErrorMessage);
+        Assert.False(notLocked.AutoSealed);
+
+        // 6. A service shutdown is not a user cancel. It must stop at once instead of scanning and locking.
+        driver.Reset();
+        StepGate install = driver.PauseAt("Op:Install:First.App");
+        await StartJobAsync(autoSeal: true, "First.App");
+        await install.Entered.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await orchestrator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), ct);
+        Assert.Equal("Op:Install:First.App", driver.StepLog[^1]);
+
+        async Task StartJobAsync(bool autoSeal, params string[] wingetIds)
+        {
+            IpcResponse response = await orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommandNames.StartTemplateSoftwareJob,
+                    StartTemplateSoftwareJob: new StartTemplateSoftwareJobRequest(
+                        template.Id,
+                        [.. wingetIds.Select(static id => new TemplateSoftwareOperationRequest(id, id))],
+                        AutoSeal: autoSeal)),
+                caller,
+                ct);
+            Assert.True(response.Success, response.ErrorMessage);
+        }
+
+        Task<IpcResponse> ModifyJobAsync(ModifyTemplateSoftwareJobRequest request) => orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ModifyTemplateSoftwareJob, ModifyTemplateSoftwareJob: request),
+            caller,
+            ct);
     }
 
     [Fact]
@@ -1671,6 +1762,69 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
         public override void Write(byte[] buffer, int offset, int count) { }
     }
 
+    private async Task<(SandboxOrchestrator Orchestrator, SoftwareTemplateRecord Template, CallerIdentityInfo Caller)>
+        CreateOrchestratorWithLockedTemplateAsync(string name, RecordingSoftwareExecutionDriver driver, CancellationToken ct)
+    {
+        string dataRoot = Path.Combine(_tempRoot, $"service-data-{name}");
+        Directory.CreateDirectory(dataRoot);
+        var configStore = new SandvisorConfigStore(dataRoot);
+        var vhdxManager = new VhdxManager();
+        var hcsComputeManager = new HcsComputeManager();
+        var hcnNetworkManager = new HcnNetworkManager();
+        var orchestrator = new SandboxOrchestrator(
+            configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            vhdxManager,
+            new BaseImageBuilder(vhdxManager),
+            new WarmStandbyPool(configStore, hcsComputeManager, hcnNetworkManager, vhdxManager),
+            templateProvisioningHook: null,
+            ownsDependencies: true,
+            hostPrerequisiteProbe: FakeHostPrerequisiteProbe.CreateReady(),
+            templateSoftwareExecutionDriver: driver);
+        await orchestrator.InitializeAsync(ct);
+
+        configStore.EnsureDirectoryStructure();
+        string baseVhdx = Path.Combine(configStore.BaseImagesDirectory, $"base-{name}.vhdx");
+        string templateVhdx = Path.Combine(configStore.TemplatesDirectory, $"tpl-{name}.vhdx");
+        vhdxManager.CreateDynamicBaseVhdx(baseVhdx, TestVhdxVirtualSizeBytes, TestVhdxBlockSizeBytes);
+        vhdxManager.SetReadOnlyLock(baseVhdx, readOnly: true);
+        vhdxManager.CreateDifferencingVhdx(templateVhdx, baseVhdx);
+        vhdxManager.SetReadOnlyLock(templateVhdx, readOnly: true);
+
+        var baseImage = new BaseImageRecord(
+            Id: $"base-{name}",
+            Name: "Win11 Test Base",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: baseVhdx,
+            VirtualSizeBytes: (long)TestVhdxVirtualSizeBytes,
+            FileSizeBytes: (long)TestVhdxVirtualSizeBytes,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
+        await configStore.UpsertBaseImageAsync(baseImage, ct);
+
+        var template = new SoftwareTemplateRecord(
+            Id: $"tpl-{name}",
+            Name: "Test Template",
+            Description: string.Empty,
+            BaseImageId: baseImage.Id,
+            VhdxPath: templateVhdx,
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            UpdatedAtUtc: DateTimeOffset.UtcNow,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+        await configStore.UpsertTemplateAsync(template, ct);
+
+        var caller = new CallerIdentityInfo(
+            ProcessId: Environment.ProcessId,
+            Sid: ProcessTokenHelper.GetCurrentUserSid(),
+            IsElevatedAdmin: true);
+        return (orchestrator, template, caller);
+    }
+
     private static async Task<TemplateSoftwareJobState> WaitForJobCompletionAsync(
         SandboxOrchestrator orchestrator,
         CallerIdentityInfo caller,
@@ -1695,9 +1849,51 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
         throw new TimeoutException("Timed out waiting for template software job completion.");
     }
 
+    /// <summary>
+    /// Holds a job at one step, so a test can act on it at exactly that moment.
+    /// </summary>
+    private sealed class StepGate
+    {
+        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task Entered => _entered.Task;
+
+        public void Release() => _released.TrySetResult();
+
+        public Task PassAsync(CancellationToken cancellationToken)
+        {
+            _entered.TrySetResult();
+            return _released.Task.WaitAsync(cancellationToken);
+        }
+    }
+
     private sealed class RecordingSoftwareExecutionDriver : ITemplateSoftwareExecutionDriver
     {
+        private readonly Dictionary<string, StepGate> _gates = [];
+
         public List<string> StepLog { get; } = [];
+
+        public Func<string, GuestSoftwareOpResult?>? ResultFactory { get; set; }
+
+        public Exception? SealException { get; set; }
+
+        public StepGate PauseAt(string step) => _gates[step] = new StepGate();
+
+        public void Reset()
+        {
+            _gates.Clear();
+            StepLog.Clear();
+            ResultFactory = null;
+            PrimeException = null;
+            SealException = null;
+        }
+
+        private Task EnterStepAsync(string step, CancellationToken cancellationToken)
+        {
+            StepLog.Add(step);
+            return _gates.TryGetValue(step, out StepGate? gate) ? gate.PassAsync(cancellationToken) : Task.CompletedTask;
+        }
 
         public Dictionary<string, GuestSoftwareOpResult> ResultsByWingetId { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -1728,14 +1924,14 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
             return Task.FromResult<ActiveSandboxSession?>(null);
         }
 
-        public Task<ActiveSandboxSession?> BounceMaintenanceSessionAsync(
+        public async Task<ActiveSandboxSession?> BounceMaintenanceSessionAsync(
             SoftwareTemplateRecord template,
             CallerIdentityInfo caller,
             bool temporaryAllowInternet,
             CancellationToken cancellationToken)
         {
-            StepLog.Add("Bounce");
-            return Task.FromResult<ActiveSandboxSession?>(null);
+            await EnterStepAsync("Bounce", cancellationToken);
+            return null;
         }
 
         public Task EnsureInteractiveSessionReadyAsync(
@@ -1781,11 +1977,16 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
             string? wingetExecutablePath,
             CancellationToken cancellationToken)
         {
-            StepLog.Add($"Op:{operation.Kind}:{operation.WingetId}");
+            await EnterStepAsync($"Op:{operation.Kind}:{operation.WingetId}", cancellationToken);
             if (Interlocked.Increment(ref _opCount) == 1 && PauseFirstOperation)
             {
                 FirstOperationEnteredTcs.TrySetResult();
                 await ReleaseFirstOperation.Task.WaitAsync(cancellationToken);
+            }
+
+            if (ResultFactory?.Invoke(operation.WingetId) is { } produced)
+            {
+                return produced;
             }
 
             if (ResultsByWingetId.TryGetValue(operation.WingetId, out GuestSoftwareOpResult? configured))
@@ -1796,14 +1997,14 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
             return new GuestSoftwareOpResult(operation.WingetId, operation.Kind, Succeeded: true, ExitCode: 0, InstalledVersion: "1.0.0");
         }
 
-        public Task<GuestInstalledSoftwareScanResult?> ScanInstalledSoftwareAsync(
+        public async Task<GuestInstalledSoftwareScanResult?> ScanInstalledSoftwareAsync(
             SoftwareTemplateRecord template,
             ActiveSandboxSession? session,
             string? wingetExecutablePath,
             CancellationToken cancellationToken)
         {
-            StepLog.Add("Scan");
-            return Task.FromResult(ScanResult);
+            await EnterStepAsync("Scan", cancellationToken);
+            return ScanResult;
         }
 
         public Task<SoftwareTemplateRecord?> FinalizeAndSealTemplateAsync(
@@ -1812,6 +2013,11 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
             CancellationToken cancellationToken)
         {
             StepLog.Add("FinalizeAndSeal");
+            if (SealException is not null)
+            {
+                return Task.FromException<SoftwareTemplateRecord?>(SealException);
+            }
+
             return Task.FromResult<SoftwareTemplateRecord?>(template with { IsSealedReadOnly = true });
         }
     }

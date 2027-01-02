@@ -35,32 +35,6 @@ public sealed record WizardTemplateOption(
 
 public sealed record WizardBaseImageOption(string BaseImageId, string Name);
 
-public sealed partial class WizardInstallStepItem : ObservableObject
-{
-    public WizardInstallStepItem(string labelKey)
-    {
-        LabelKey = labelKey;
-        Label = Loc.GetApp(labelKey);
-    }
-
-    public string LabelKey { get; }
-
-    [ObservableProperty]
-    public partial string Label { get; set; }
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsPending))]
-    public partial bool IsCompleted { get; set; }
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsPending))]
-    public partial bool IsActive { get; set; }
-
-    public bool IsPending => !IsCompleted && !IsActive;
-
-    public void RefreshLocalizedText() => Label = Loc.GetApp(LabelKey);
-}
-
 public sealed partial class AppsViewModel
 {
     private sealed record PendingWizardAppRegistration(
@@ -72,12 +46,37 @@ public sealed partial class AppsViewModel
         bool CreateDesktopShortcut,
         bool CreateStartMenuShortcut);
 
+    /// <summary>
+    /// Where the wizard installs to. A new template has no ID yet, and a copy has the ID of the template it is made from.
+    /// </summary>
+    private sealed record WizardInstallTarget(
+        string? TemplateId,
+        string TemplateName,
+        string? NewTemplateBaseImageId = null,
+        string? CloneName = null)
+    {
+        public bool CreatesTemplate => TemplateId is null || CloneName is not null;
+
+        public string FinalName => CloneName ?? TemplateName;
+    }
+
+    /// <param name="FirstAppId">The app that the wizard offers to start, if any app was added.</param>
+    /// <param name="FirstAppName">The name of that app.</param>
+    /// <param name="Note">Names the installed tools that have nothing to open from the Apps page, if there are any.</param>
+    private sealed record AddedWizardApps(string? FirstAppId, string? FirstAppName, string? Note);
+
     private const string PendingNewTemplateBucketKey = "__pending_new_template__";
 
     private CancellationTokenSource? _wizardInstallCts;
     private bool _wizardActiveTemplateBuild;
     private string? _wizardActiveSoftwareJobTemplateId;
     private readonly Dictionary<string, List<PendingWizardAppRegistration>> _pendingAppRegistrations = new(StringComparer.OrdinalIgnoreCase);
+
+    // What the user chose for apps that could not be installed, so that a retry does not ask again.
+    private readonly List<PendingWizardAppRegistration> _failedAppRegistrations = [];
+    private TemplateSoftwareJobState? _wizardJob;
+    private int _wizardFirstJobStep;
+    private bool _hasUnseenFailedApps;
     private NetworkProfileConfig? _wizardCustomNetwork;
     private string? _wizardCompletedFirstAppId;
     private string? _wizardCompletedFirstAppName;
@@ -99,7 +98,9 @@ public sealed partial class AppsViewModel
 
     public SoftwareStoreViewModel WizardStore { get; }
 
-    public ObservableCollection<WizardInstallStepItem> WizardProgressSteps { get; } = [];
+    public ObservableCollection<InstallStepItem> WizardProgressSteps { get; } = [];
+
+    public SoftwareJobResultViewModel WizardResult { get; }
 
     [ObservableProperty]
     public partial bool IsAddAppWizardOpen { get; set; }
@@ -112,6 +113,11 @@ public sealed partial class AppsViewModel
     [NotifyPropertyChangedFor(nameof(IsWizardStep2Done))]
     [NotifyPropertyChangedFor(nameof(IsWizardStep3Done))]
     [NotifyPropertyChangedFor(nameof(IsWizardInstallRunning))]
+    [NotifyPropertyChangedFor(nameof(CanStopWizardInstall))]
+    [NotifyPropertyChangedFor(nameof(ShowWizardResult))]
+    [NotifyPropertyChangedFor(nameof(ShowWizardProgressPanel))]
+    [NotifyPropertyChangedFor(nameof(CanLockWizardTemplate))]
+    [NotifyPropertyChangedFor(nameof(ShowWizardLaunchNowButton))]
     public partial int WizardStep { get; set; } = 1;
 
     public bool IsWizardStep1 => WizardStep == 1;
@@ -243,11 +249,17 @@ public sealed partial class AppsViewModel
     // Step 3 install state
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsWizardInstallRunning))]
+    [NotifyPropertyChangedFor(nameof(CanStopWizardInstall))]
     public partial bool IsWizardInstallInFlight { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsWizardStep3Done))]
     [NotifyPropertyChangedFor(nameof(IsWizardInstallRunning))]
+    [NotifyPropertyChangedFor(nameof(CanStopWizardInstall))]
+    [NotifyPropertyChangedFor(nameof(ShowWizardResult))]
+    [NotifyPropertyChangedFor(nameof(ShowWizardProgressPanel))]
+    [NotifyPropertyChangedFor(nameof(ShowWizardDoneText))]
+    [NotifyPropertyChangedFor(nameof(CanLockWizardTemplate))]
     [NotifyPropertyChangedFor(nameof(ShowWizardLaunchNowButton))]
     [NotifyPropertyChangedFor(nameof(WizardLaunchNowLabel))]
     public partial bool IsWizardInstallCompleted { get; set; }
@@ -255,6 +267,7 @@ public sealed partial class AppsViewModel
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasWizardInstallError))]
     [NotifyPropertyChangedFor(nameof(IsWizardInstallRunning))]
+    [NotifyPropertyChangedFor(nameof(CanStopWizardInstall))]
     public partial string? WizardInstallError { get; set; }
 
     /// <summary>
@@ -270,7 +283,38 @@ public sealed partial class AppsViewModel
 
     public bool IsWizardInstallRunning => IsWizardInstallInFlight && WizardStep == 3 && !IsWizardInstallCompleted && !HasWizardInstallError;
 
-    public bool ShowWizardLaunchNowButton => IsWizardInstallCompleted && !string.IsNullOrWhiteSpace(_wizardCompletedFirstAppId);
+    /// <summary>
+    /// Gets whether the last step shows what became of each app. Apps that were already installed need no software job
+    /// and only get the plain text.
+    /// </summary>
+    public bool ShowWizardResult => IsWizardStep3 && IsWizardInstallCompleted && WizardResult.HasResult;
+
+    public bool ShowWizardProgressPanel => IsWizardStep3 && !ShowWizardResult;
+
+    public bool ShowWizardDoneText => IsWizardInstallCompleted && !WizardResult.HasResult;
+
+    public string WizardProgressTitle => _wizardJob is { IsRunning: true } job
+        ? SoftwareJobText.GetStage(job)
+        : Loc.Instance.AppsWizardProgressTitle;
+
+    public string WizardProgressDetail => _wizardJob is { IsRunning: true } job
+        ? SoftwareJobText.GetStageDetail(job)
+        : Loc.Instance.AppsWizardProgressSub;
+
+    /// <summary>
+    /// Gets whether there is still something to stop. After that the template only gets ready again.
+    /// </summary>
+    public bool CanStopWizardInstall => IsWizardInstallRunning && _wizardJob is null or { CanCancel: true };
+
+    public string StopWizardInstallText => _wizardJob is null
+        ? Loc.Instance.CommonCancel
+        : Loc.Instance.SoftwareStoreStopInstallAction;
+
+    public bool CanLockWizardTemplate => ShowWizardResult && WizardResult.Job is { AutoSealed: false };
+
+    public bool ShowWizardLaunchNowButton => IsWizardInstallCompleted
+        && !CanLockWizardTemplate
+        && !string.IsNullOrWhiteSpace(_wizardCompletedFirstAppId);
 
     public string WizardLaunchNowLabel => string.IsNullOrWhiteSpace(_wizardCompletedFirstAppName)
         ? Loc.Instance.AppsLaunchAction
@@ -293,10 +337,7 @@ public sealed partial class AppsViewModel
     }
 
     private static bool IsJobPhaseAppendable(TemplateSoftwareJobState? job) =>
-        job is { IsRunning: true, AutoSeal: true, CanViewDetails: true }
-        && job.Phase is TemplateSoftwareJobPhase.PreparingVm
-            or TemplateSoftwareJobPhase.PreparingWinGet
-            or TemplateSoftwareJobPhase.RunningQueue;
+        job is { CanAppend: true, AutoSeal: true, CanViewDetails: true };
 
     private void RefreshWizardTemplatesFromState(SandvisorStateDocument state, bool forceRefresh = false)
     {
@@ -531,6 +572,15 @@ public sealed partial class AppsViewModel
         }
 
         IsHiddenAppsPopoverOpen = false;
+        if (_hasUnseenFailedApps && !IsWizardInstallInFlight && FindTemplate(WizardResult.Job?.TemplateId) is not null)
+        {
+            // An install in the background left failed apps. Show them once, so that the user can retry them without
+            // choosing their settings again.
+            _hasUnseenFailedApps = false;
+            WizardStep = 3;
+            IsAddAppWizardOpen = true;
+            return;
+        }
 
         // Always open a fresh Step 1 selection screen — never trap the user on an older Step 3 progress screen.
         // Active background installs continue running uninterrupted and stay visible as installing tiles in AppsView.
@@ -540,6 +590,11 @@ public sealed partial class AppsViewModel
         }
 
         WizardStep = 1;
+        if (!IsWizardInstallInFlight)
+        {
+            ClearWizardResult();
+        }
+
         _step2PinnedTargetCaptured = false;
         _step2PinnedCloneTemplate = false;
         _step2PinnedCloneName = string.Empty;
@@ -588,11 +643,17 @@ public sealed partial class AppsViewModel
     [RelayCommand]
     private async Task CancelAddAppWizardAsync()
     {
+        if (_wizardActiveSoftwareJobTemplateId is { } jobTemplateId)
+        {
+            // The installed apps stay, and the job goes on until the template is locked again. So the wizard keeps
+            // following it, adds the installed apps and shows what became of the others.
+            await StopSoftwareJobAsync(jobTemplateId);
+            return;
+        }
+
         bool cancelTemplateBuild = _wizardActiveTemplateBuild;
-        string? activeJobTemplateId = _wizardActiveSoftwareJobTemplateId;
         CancellationTokenSource? ctsToCancel = _wizardInstallCts;
         _wizardInstallCts = null;
-        _wizardActiveSoftwareJobTemplateId = null;
         _step2PinnedTargetCaptured = false;
         _step2PinnedCloneTemplate = false;
         _step2PinnedCloneName = string.Empty;
@@ -617,18 +678,6 @@ public sealed partial class AppsViewModel
                 _ = await _backend.SendAsync(
                     new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.CancelTemplateBuild));
             }
-            else if (!string.IsNullOrWhiteSpace(activeJobTemplateId))
-            {
-                _ = await _backend.SendAsync(
-                    new IpcRequest(
-                        Guid.NewGuid().ToString("N"),
-                        IpcCommands.ModifyTemplateSoftwareJob,
-                        ModifyTemplateSoftwareJob: new ModifyTemplateSoftwareJobRequest(activeJobTemplateId, TemplateSoftwareJobActions.CancelAll)));
-                if (string.Equals(_activeTemplateSoftwareJob?.TemplateId, activeJobTemplateId, StringComparison.OrdinalIgnoreCase))
-                {
-                    _activeTemplateSoftwareJob = null;
-                }
-            }
 
             await _refreshStateAsync();
         }
@@ -637,6 +686,43 @@ public sealed partial class AppsViewModel
             // Best-effort cancellation on backend.
             _ = ex;
         }
+    }
+
+    private async Task StopSoftwareJobAsync(string templateId)
+    {
+        try
+        {
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.ModifyTemplateSoftwareJob,
+                    ModifyTemplateSoftwareJob: new ModifyTemplateSoftwareJobRequest(templateId, TemplateSoftwareJobActions.CancelAll)));
+            if (response.TemplateSoftwareJob is { } job)
+            {
+                _publishSoftwareJob(job);
+            }
+
+            if (!response.Success)
+            {
+                _ui.ShowErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _ui.ShowErrorDialog(ex.Message);
+        }
+    }
+
+    [RelayCommand]
+    private async Task LockWizardTemplateAsync()
+    {
+        if (WizardResult.Job is not { } job)
+        {
+            return;
+        }
+
+        IsAddAppWizardOpen = false;
+        await _templateActions.LockAsync(job.TemplateId, job.TemplateName);
     }
 
     [RelayCommand]
@@ -944,29 +1030,28 @@ public sealed partial class AppsViewModel
                 ? effectiveCloneName
                 : sourceTemplateName;
 
+        List<PendingWizardAppRegistration> registrations =
+        [
+            .. picked.Select(package => new PendingWizardAppRegistration(
+                package,
+                displayTemplateName,
+                launchMode,
+                configuredNetwork,
+                behaviorMonitoring,
+                createDesktopShortcut,
+                createStartMenuShortcut)),
+        ];
+
         // Fast path 1: Already-installed direct registration on a sealed template (never disturbs an in-flight background install on another template).
         if (alreadyInstalled && !string.IsNullOrWhiteSpace(sourceTemplateId))
         {
             string installedTemplateId = sourceTemplateId;
-            var directRegs = new List<PendingWizardAppRegistration>(picked.Count);
-            for (int i = 0; i < picked.Count; i++)
-            {
-                directRegs.Add(new PendingWizardAppRegistration(
-                    picked[i],
-                    displayTemplateName,
-                    launchMode,
-                    configuredNetwork,
-                    behaviorMonitoring,
-                    createDesktopShortcut,
-                    createStartMenuShortcut));
-            }
-
             if (IsWizardInstallInFlight)
             {
                 _isWizardStep2Submitting = true;
                 try
                 {
-                    await PersistRegistrationsAndShortcutsAsync(installedTemplateId, directRegs, CancellationToken.None);
+                    _ = await PersistRegistrationsAndShortcutsAsync(installedTemplateId, registrations, CancellationToken.None);
                     await _refreshStateAsync();
                     _step2PinnedTargetCaptured = false;
                     IsAddAppWizardOpen = false;
@@ -988,18 +1073,13 @@ public sealed partial class AppsViewModel
 
             _isWizardStep2Submitting = true;
             _step2PinnedTargetCaptured = false;
-            WizardInstallError = null;
-            IsWizardInstallCompleted = false;
-            IsWizardInstallInFlight = true;
-            WizardStep = 3;
-            WizardProgressSteps.Clear();
-            WizardProgressSteps.Add(new WizardInstallStepItem("Apps.WizardProgressStepShortcuts"));
-            MarkWizardStepActive(0);
+            ClearWizardResult();
+            ShowWizardProgress("Apps.WizardProgressStepShortcuts");
 
             try
             {
-                await PersistRegistrationsAndShortcutsAsync(installedTemplateId, directRegs, CancellationToken.None);
-                MarkWizardStepDone(0);
+                ShowAddedApps(await PersistRegistrationsAndShortcutsAsync(installedTemplateId, registrations, CancellationToken.None));
+                InstallStepItem.SetActive(WizardProgressSteps, WizardProgressSteps.Count);
                 await _refreshStateAsync();
                 IsWizardInstallCompleted = true;
             }
@@ -1020,6 +1100,13 @@ public sealed partial class AppsViewModel
         if (appendToActive && !string.IsNullOrWhiteSpace(sourceTemplateId))
         {
             string appendTemplateId = sourceTemplateId;
+            if (IsWizardInstallInFlight && !IsInstallingInto(appendTemplateId))
+            {
+                // The wizard follows one install at a time. Following this job would abandon the apps of the other one.
+                ShowInstallAlreadyRunningError(BackgroundAppInstallLabel);
+                return;
+            }
+
             List<TemplateSoftwareOperationRequest> appendOps = BuildMissingInstallOperations(appendTemplateId, picked, includeQueuedActiveJob: true);
             _isWizardStep2Submitting = true;
             try
@@ -1038,7 +1125,7 @@ public sealed partial class AppsViewModel
                     {
                         if (modResp.TemplateSoftwareJob is { } latestJob)
                         {
-                            _activeTemplateSoftwareJob = latestJob.IsRunning ? latestJob : null;
+                            _publishSoftwareJob(latestJob);
                         }
 
                         ReturnToWizardStep1();
@@ -1053,20 +1140,12 @@ public sealed partial class AppsViewModel
 
                     if (modResp.TemplateSoftwareJob is { } updatedJob)
                     {
-                        _activeTemplateSoftwareJob = updatedJob;
+                        _publishSoftwareJob(updatedJob);
                     }
                 }
 
                 _step2PinnedTargetCaptured = false;
-                RegisterPendingAppConfigs(
-                    appendTemplateId,
-                    picked,
-                    displayTemplateName,
-                    launchMode,
-                    configuredNetwork,
-                    behaviorMonitoring,
-                    createDesktopShortcut,
-                    createStartMenuShortcut);
+                AddPendingRegistrations(appendTemplateId, registrations);
                 UpdateBackgroundInstallLabelFromPending();
 
                 if (_lastState is not null)
@@ -1091,351 +1170,277 @@ public sealed partial class AppsViewModel
             }
 
             // Otherwise (job was originally started from Templates Software Store), attach a monitor loop for this template.
-            await MonitorExistingSoftwareJobAsync(appendTemplateId);
+            ClearWizardResult();
+            await RunWizardInstallAsync(
+                "Apps.WizardProgressStepTemplate",
+                firstJobStep: 0,
+                appendTemplateId,
+                _ => Task.FromResult((appendTemplateId, true)));
             return;
         }
 
+        await InstallAsync(
+            new WizardInstallTarget(
+                createNewTpl ? null : sourceTemplateId,
+                createNewTpl ? newTemplateName : sourceTemplateName,
+                NewTemplateBaseImageId: createNewTpl ? selectedBaseImageId : null,
+                CloneName: needsClone ? effectiveCloneName : null),
+            registrations);
+    }
+
+    /// <summary>
+    /// Installs the failed apps of the shown result again, into the same template and with the settings chosen before.
+    /// </summary>
+    private async Task RetryFailedAppsAsync(IReadOnlyList<TemplateSoftwareOperationRequest> operations)
+    {
+        if (WizardResult.Job is not { } job || operations.Count == 0)
+        {
+            return;
+        }
+
+        await InstallAsync(
+            new WizardInstallTarget(job.TemplateId, job.TemplateName),
+            [
+                .. _failedAppRegistrations.Where(registration => operations.Any(operation =>
+                    string.Equals(operation.WingetId, registration.Package.WingetId, StringComparison.OrdinalIgnoreCase))),
+            ],
+            operations);
+    }
+
+    private async Task InstallAsync(
+        WizardInstallTarget target,
+        IReadOnlyList<PendingWizardAppRegistration> registrations,
+        IReadOnlyList<TemplateSoftwareOperationRequest>? retriedOperations = null)
+    {
         // Guard: Never cancel an in-flight background install or create orphan templates when another software job is already running.
         if (IsWizardInstallInFlight || _activeTemplateSoftwareJob is { IsRunning: true })
         {
-            string activeTplName = !string.IsNullOrWhiteSpace(_activeTemplateSoftwareJob?.TemplateName)
+            ShowInstallAlreadyRunningError(!string.IsNullOrWhiteSpace(_activeTemplateSoftwareJob?.TemplateName)
                 ? _activeTemplateSoftwareJob.TemplateName
-                : (!string.IsNullOrWhiteSpace(BackgroundAppInstallLabel) ? BackgroundAppInstallLabel : Loc.Instance.NavTemplates);
-            _ui.ShowErrorDialog(SandvisorLocalizer.Format("ServiceErr.SoftwareJobAlreadyRunning", activeTplName));
+                : BackgroundAppInstallLabel);
             return;
         }
 
-        // Mid-Step-2 safety re-check (strictly after the active-job guard so we never prompt to destroy sandboxes before rejecting install):
-        // if the user planned to install in-place on an existing template and a new dependent sandbox started while configuring Step 2,
-        // intercept cleanly with the same Proposal B blocking dialog.
-        if (!createNewTpl
-            && !alreadyInstalled
-            && !appendToActive
-            && !needsClone
-            && !string.IsNullOrWhiteSpace(sourceTemplateId)
+        // Safety re-check, strictly after the active-job guard so the user is never asked to remove sandboxes for an
+        // install that is then rejected: a sandbox that uses the template can have started while the user set up the apps
+        // or looked at the result. It needs the same choice as in the first step.
+        if (target is { TemplateId: { } existingTemplateId, CloneName: null }
             && _lastState is not null
-            && TemplateBlockingDialogViewModel.FindActiveCompatibleTemplate(_lastState, sourceTemplateId) is not null)
+            && TemplateBlockingDialogViewModel.FindActiveCompatibleTemplate(_lastState, existingTemplateId) is not null)
         {
             IReadOnlyList<TemplateBlockingSandboxItem> liveBlockers = TemplateBlockingDialogViewModel.CollectBlockingSandboxes(
                 _lastState,
                 _lastRunning,
-                sourceTemplateId,
+                existingTemplateId,
                 _blockingCurrentUserSidProvider?.Invoke());
             if (liveBlockers.Count > 0)
             {
-                string defaultCloneName = BuildDefaultCloneTemplateName(sourceTemplateName, picked);
+                string defaultCloneName = BuildDefaultCloneTemplateName(
+                    target.TemplateName,
+                    [.. registrations.Select(static registration => registration.Package)]);
                 TemplateBlockingDialog.Open(
-                    templateId: sourceTemplateId,
-                    templateName: sourceTemplateName,
+                    templateId: existingTemplateId,
+                    templateName: target.TemplateName,
                     defaultCloneName: defaultCloneName,
                     blockingSandboxes: liveBlockers,
                     onResolvedAsync: resolution =>
                     {
-                        _step2PinnedCloneTemplate = resolution.CloneTemplate;
-                        _step2PinnedCloneName = resolution.CloneTemplate
-                            ? (resolution.CloneTemplateName ?? defaultCloneName)
-                            : string.Empty;
-                        OnPropertyChanged(nameof(WizardStep2TargetSummaryText));
-                        OnPropertyChanged(nameof(HasWizardStep2TargetSummary));
-                        // Dispatch install via StartWizardInstallCommand instead of awaiting it inside
-                        // TemplateBlockingDialog.ConfirmCommand so ConfirmCommand finishes immediately on close.
-                        StartWizardInstallCommand.Execute(null);
+                        // Not awaited, so that the dialog's ConfirmCommand ends when the dialog closes and not when the
+                        // install does.
+                        _ = InstallAsync(
+                            resolution.CloneTemplate
+                                ? target with { CloneName = resolution.CloneTemplateName ?? defaultCloneName }
+                                : target,
+                            registrations,
+                            retriedOperations);
                         return Task.CompletedTask;
                     });
                 return;
             }
         }
 
-        // Standard path: New install / clone / new template.
-        _step2PinnedTargetCaptured = false;
-        WizardInstallError = null;
-        WizardCompletedNote = null;
-        IsWizardInstallCompleted = false;
-        IsWizardInstallInFlight = true;
-        WizardStep = 3;
-        WizardProgressSteps.Clear();
+        if (retriedOperations is null)
+        {
+            ClearWizardResult();
+        }
 
-        WizardProgressSteps.Add(new WizardInstallStepItem(
-            createNewTpl
-                ? "Apps.WizardProgressStepCreate"
-                : needsClone
-                    ? "Apps.WizardProgressStepClone"
-                    : "Apps.WizardProgressStepTemplate"));
-        WizardProgressSteps.Add(new WizardInstallStepItem("Apps.WizardProgressStepInstall"));
-        WizardProgressSteps.Add(new WizardInstallStepItem("Apps.WizardProgressStepFinalize"));
-        WizardProgressSteps.Add(new WizardInstallStepItem("Apps.WizardProgressStepShortcuts"));
-
-        string initialBucketKey = createNewTpl || needsClone
-            ? PendingNewTemplateBucketKey
-            : (sourceTemplateId ?? PendingNewTemplateBucketKey);
-
-        RegisterPendingAppConfigs(
-            initialBucketKey,
-            picked,
-            displayTemplateName,
-            launchMode,
-            configuredNetwork,
-            behaviorMonitoring,
-            createDesktopShortcut,
-            createStartMenuShortcut);
+        string bucketKey = target.CreatesTemplate ? PendingNewTemplateBucketKey : target.TemplateId!;
+        AddPendingRegistrations(
+            bucketKey,
+            [.. registrations.Select(registration => registration with { TemplateName = target.FinalName })]);
         UpdateBackgroundInstallLabelFromPending();
         if (_lastState is not null)
         {
             ReconcileAppsFromState(_lastState, _lastRunning);
         }
 
-        _wizardInstallCts?.Cancel();
-        _wizardInstallCts?.Dispose();
-        var cts = new CancellationTokenSource();
-        _wizardInstallCts = cts;
-        CancellationToken ct = cts.Token;
+        _step2PinnedTargetCaptured = false;
+        await RunWizardInstallAsync(
+            target.TemplateId is null
+                ? "Apps.WizardProgressStepCreate"
+                : target.CloneName is not null
+                    ? "Apps.WizardProgressStepClone"
+                    : "Apps.WizardProgressStepTemplate",
+            firstJobStep: target.CreatesTemplate ? 1 : 0,
+            bucketKey,
+            ct => StartInstallJobAsync(target, bucketKey, registrations, retriedOperations, ct));
+    }
 
-        string? resolvedTemplateId = sourceTemplateId;
+    private void ShowInstallAlreadyRunningError(string runningName) =>
+        _ui.ShowErrorDialog(SandvisorLocalizer.Format(
+            "ServiceErr.SoftwareJobAlreadyRunning",
+            string.IsNullOrWhiteSpace(runningName) ? Loc.Instance.NavTemplates : runningName));
+
+    /// <summary>
+    /// Creates or copies the template if the target needs that, then starts the software job. Returns no job when the
+    /// template has all the apps already.
+    /// </summary>
+    private async Task<(string TemplateId, bool HasJob)> StartInstallJobAsync(
+        WizardInstallTarget target,
+        string bucketKey,
+        IReadOnlyList<PendingWizardAppRegistration> registrations,
+        IReadOnlyList<TemplateSoftwareOperationRequest>? retriedOperations,
+        CancellationToken ct)
+    {
+        string? templateId = target.TemplateId;
+        if (templateId is null)
+        {
+            templateId = await CreateWizardTemplateAsync(target, ct);
+        }
+        else if (target.CloneName is not null)
+        {
+            IpcResponse cloneResp = await SendCloneTemplateAsync(templateId, target.CloneName, ct);
+            templateId = cloneResp is { Success: true, Template: { } clone }
+                ? clone.Id
+                : throw new InvalidOperationException(cloneResp.ErrorMessage ?? Loc.Instance.CommonError);
+        }
+
+        InstallStepItem.SetActive(WizardProgressSteps, _wizardFirstJobStep);
+        IReadOnlyList<TemplateSoftwareOperationRequest> operations = retriedOperations
+            ?? BuildMissingInstallOperations(
+                templateId,
+                [.. registrations.Select(static registration => registration.Package)],
+                includeQueuedActiveJob: false,
+                fallbackSourceTemplateId: target.TemplateId);
+        if (operations.Count == 0)
+        {
+            MovePendingRegistrations(bucketKey, templateId);
+            return (templateId, false);
+        }
+
+        IpcResponse jobResp = await _backend.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.StartTemplateSoftwareJob,
+                StartTemplateSoftwareJob: new StartTemplateSoftwareJobRequest(
+                    TemplateId: templateId,
+                    Operations: operations,
+
+                    // A user who is editing the template by hand decides when that is done.
+                    AutoSeal: _templateActions.GetEditorState(templateId) == TemplateEditorState.None,
+                    OpenRdpAfter: false,
+                    TemporaryAllowInternet: true)),
+            ct);
+        if (!jobResp.Success)
+        {
+            throw new InvalidOperationException(jobResp.ErrorMessage ?? Loc.Instance.CommonError);
+        }
+
+        // From now on the tiles find the progress of their app by the ID of the template. If the job had been refused, the
+        // registrations would have to stay where the cleanup looks for them.
+        MovePendingRegistrations(bucketKey, templateId);
+        _wizardActiveSoftwareJobTemplateId = templateId;
+        if (jobResp.TemplateSoftwareJob is { } startedJob)
+        {
+            if (retriedOperations is not null)
+            {
+                WizardResult.RetryOperationId = startedJob.OperationId;
+            }
+
+            _publishSoftwareJob(startedJob);
+        }
+
+        // A created or copied template is not in the last state yet, so its tiles and its row would be missing.
+        await _refreshStateAsync();
+        return (templateId, true);
+    }
+
+    private async Task<string> CreateWizardTemplateAsync(WizardInstallTarget target, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(target.NewTemplateBaseImageId) || string.IsNullOrWhiteSpace(target.TemplateName))
+        {
+            throw new InvalidOperationException(Loc.Instance.CommonError);
+        }
+
+        IpcResponse createResp = await SendCreateTemplateAsync(target.TemplateName, target.NewTemplateBaseImageId, ct);
+        if (!createResp.Success)
+        {
+            throw new InvalidOperationException(createResp.ErrorMessage ?? Loc.Instance.CommonError);
+        }
+
+        _wizardActiveTemplateBuild = true;
         try
         {
-            int stepIndex = 0;
-            MarkWizardStepActive(stepIndex);
-
-            if (createNewTpl)
-            {
-                if (string.IsNullOrWhiteSpace(selectedBaseImageId) || string.IsNullOrWhiteSpace(newTemplateName))
-                {
-                    throw new InvalidOperationException(Loc.Instance.CommonError);
-                }
-
-                IpcResponse createResp = await SendCreateTemplateAsync(newTemplateName, selectedBaseImageId, ct);
-                if (!createResp.Success)
-                {
-                    throw new InvalidOperationException(createResp.ErrorMessage ?? Loc.Instance.CommonError);
-                }
-
-                _wizardActiveTemplateBuild = true;
-                try
-                {
-                    resolvedTemplateId = await WaitForTemplateBuildCompletionAsync(createResp.Template?.Id, ct);
-                }
-                finally
-                {
-                    _wizardActiveTemplateBuild = false;
-                }
-            }
-            else if (needsClone && !string.IsNullOrWhiteSpace(resolvedTemplateId))
-            {
-                IpcResponse cloneResp = await SendCloneTemplateAsync(resolvedTemplateId, effectiveCloneName, ct);
-                if (!cloneResp.Success || cloneResp.Template is null)
-                {
-                    throw new InvalidOperationException(cloneResp.ErrorMessage ?? Loc.Instance.CommonError);
-                }
-
-                resolvedTemplateId = cloneResp.Template.Id;
-            }
-
-            if (string.IsNullOrWhiteSpace(resolvedTemplateId))
-            {
-                throw new InvalidOperationException(Loc.Instance.CommonError);
-            }
-
-            // Re-key pending registrations from synthetic bucket to the real templateId so installing tiles track live job progress.
-            if (!string.Equals(initialBucketKey, resolvedTemplateId, StringComparison.OrdinalIgnoreCase))
-            {
-                MovePendingRegistrations(initialBucketKey, resolvedTemplateId);
-            }
-
-            MarkWizardStepDone(stepIndex++);
-            MarkWizardStepActive(stepIndex);
-
-            List<TemplateSoftwareOperationRequest> ops = BuildMissingInstallOperations(
-                resolvedTemplateId,
-                picked,
-                includeQueuedActiveJob: false,
-                fallbackSourceTemplateId: createNewTpl ? null : sourceTemplateId);
-
-            if (ops.Count > 0)
-            {
-                IpcResponse jobResp = await _backend.SendAsync(
-                    new IpcRequest(
-                        Guid.NewGuid().ToString("N"),
-                        IpcCommands.StartTemplateSoftwareJob,
-                        StartTemplateSoftwareJob: new StartTemplateSoftwareJobRequest(
-                            TemplateId: resolvedTemplateId,
-                            Operations: ops,
-                            AutoSeal: true,
-                            OpenRdpAfter: false,
-                            TemporaryAllowInternet: true)),
-                    ct);
-                if (!jobResp.Success)
-                {
-                    throw new InvalidOperationException(jobResp.ErrorMessage ?? Loc.Instance.CommonError);
-                }
-
-                if (jobResp.TemplateSoftwareJob is { } startedJob)
-                {
-                    _activeTemplateSoftwareJob = startedJob;
-                }
-
-                // Sync immediately so both AppsView installing tiles and TemplatesView row reflect the active install right away
-                // (also pulls newly created/cloned templates into _lastState so they appear as appendable in Step 1).
-                await _refreshStateAsync();
-                if (jobResp.TemplateSoftwareJob is { } latestStartedJob)
-                {
-                    _activeTemplateSoftwareJob = latestStartedJob;
-                }
-
-                if (_lastState is not null)
-                {
-                    ReconcileAppsFromState(_lastState, _lastRunning);
-                    RefreshWizardTemplatesFromState(_lastState);
-                }
-
-                _wizardActiveSoftwareJobTemplateId = resolvedTemplateId;
-                try
-                {
-                    await WaitForSoftwareJobCompletionAsync(resolvedTemplateId, stepIndex, ct);
-                }
-                finally
-                {
-                    if (ReferenceEquals(_wizardInstallCts, cts))
-                    {
-                        _wizardActiveSoftwareJobTemplateId = null;
-                    }
-                }
-            }
-
-            MarkWizardStepDone(stepIndex++); // Install
-            MarkWizardStepDone(stepIndex++); // Finalize
-
-            MarkWizardStepActive(stepIndex);
-            await _refreshStateAsync();
-
-            List<PendingWizardAppRegistration> toRegister = ConsumePendingRegistrations(resolvedTemplateId);
-            if (toRegister.Count == 0)
-            {
-                for (int i = 0; i < picked.Count; i++)
-                {
-                    toRegister.Add(new PendingWizardAppRegistration(
-                        picked[i],
-                        displayTemplateName,
-                        launchMode,
-                        configuredNetwork,
-                        behaviorMonitoring,
-                        createDesktopShortcut,
-                        createStartMenuShortcut));
-                }
-            }
-
-            await PersistRegistrationsAndShortcutsAsync(resolvedTemplateId, toRegister, ct);
-
-            MarkWizardStepDone(stepIndex);
-            await _refreshStateAsync();
-
-            if (ReferenceEquals(_wizardInstallCts, cts))
-            {
-                IsBackgroundAppInstallActive = false;
-                BackgroundAppInstallLabel = string.Empty;
-                IsWizardInstallCompleted = true;
-            }
-
-            if (!IsAddAppWizardOpen || WizardStep != 3)
-            {
-                _ui.ShowInfoToast(
-                    Loc.Instance.AppsWizardProgressDoneTitle,
-                    _wizardCompletedFirstAppName ?? WizardCompletedNote ?? string.Empty);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            if (ReferenceEquals(_wizardInstallCts, cts))
-            {
-                RemovePendingRegistrations(initialBucketKey);
-                if (!string.IsNullOrWhiteSpace(resolvedTemplateId))
-                {
-                    RemovePendingRegistrations(resolvedTemplateId);
-                }
-
-                IsBackgroundAppInstallActive = false;
-                BackgroundAppInstallLabel = string.Empty;
-                WizardStep = 1;
-                if (_lastState is not null)
-                {
-                    ReconcileAppsFromState(_lastState, _lastRunning);
-                }
-            }
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            if (ReferenceEquals(_wizardInstallCts, cts))
-            {
-                RemovePendingRegistrations(initialBucketKey);
-                if (!string.IsNullOrWhiteSpace(resolvedTemplateId))
-                {
-                    RemovePendingRegistrations(resolvedTemplateId);
-                }
-
-                IsBackgroundAppInstallActive = false;
-                BackgroundAppInstallLabel = string.Empty;
-                WizardInstallError = ex.Message;
-                if (_lastState is not null)
-                {
-                    ReconcileAppsFromState(_lastState, _lastRunning);
-                }
-
-                if (!IsAddAppWizardOpen || WizardStep != 3)
-                {
-                    _ui.ShowToast(Loc.Instance.CommonError, ex.Message, ToastSeverity.Error);
-                }
-            }
+            string? templateId = await WaitForTemplateBuildCompletionAsync(createResp.Template?.Id, ct);
+            return !string.IsNullOrWhiteSpace(templateId)
+                ? templateId
+                : throw new InvalidOperationException(Loc.Instance.CommonError);
         }
         finally
         {
-            if (ReferenceEquals(_wizardInstallCts, cts))
-            {
-                IsWizardInstallInFlight = false;
-                _wizardInstallCts = null;
-            }
-
-            cts.Dispose();
+            _wizardActiveTemplateBuild = false;
         }
     }
 
-    private async Task MonitorExistingSoftwareJobAsync(string templateId)
+    /// <summary>
+    /// Shows the progress of an install, waits for its software job, then adds the installed apps to the Apps page.
+    /// </summary>
+    /// <param name="firstStepKey">The label of the first step.</param>
+    /// <param name="firstJobStep">The step that is shown while the job prepares the template.</param>
+    /// <param name="bucketKey">The key of the registrations to drop if there is no job in the end.</param>
+    /// <param name="startAsync">Makes sure that the job runs. Returns its template, and whether there is a job.</param>
+    private async Task RunWizardInstallAsync(
+        string firstStepKey,
+        int firstJobStep,
+        string bucketKey,
+        Func<CancellationToken, Task<(string TemplateId, bool HasJob)>> startAsync)
     {
-        WizardInstallError = null;
-        WizardCompletedNote = null;
-        IsWizardInstallCompleted = false;
-        IsWizardInstallInFlight = true;
-        WizardStep = 3;
-        WizardProgressSteps.Clear();
-        WizardProgressSteps.Add(new WizardInstallStepItem("Apps.WizardProgressStepInstall"));
-        WizardProgressSteps.Add(new WizardInstallStepItem("Apps.WizardProgressStepFinalize"));
-        WizardProgressSteps.Add(new WizardInstallStepItem("Apps.WizardProgressStepShortcuts"));
-        MarkWizardStepActive(0);
+        _wizardFirstJobStep = firstJobStep;
+        ShowWizardProgress(
+            firstStepKey,
+            "Apps.WizardProgressStepInstall",
+            "Apps.WizardProgressStepFinalize",
+            "Apps.WizardProgressStepShortcuts");
 
         _wizardInstallCts?.Cancel();
         _wizardInstallCts?.Dispose();
         var cts = new CancellationTokenSource();
         _wizardInstallCts = cts;
         CancellationToken ct = cts.Token;
-
-        _wizardActiveSoftwareJobTemplateId = templateId;
+        string? templateId = null;
         try
         {
-            await WaitForSoftwareJobCompletionAsync(templateId, installStepIndex: 0, ct);
-            MarkWizardStepDone(0);
-            MarkWizardStepDone(1);
-            MarkWizardStepActive(2);
-            await _refreshStateAsync();
-
-            List<PendingWizardAppRegistration> toRegister = ConsumePendingRegistrations(templateId);
-            if (toRegister.Count > 0)
+            (templateId, bool hasJob) = await startAsync(ct);
+            TemplateSoftwareJobState? finishedJob = null;
+            if (hasJob)
             {
-                await PersistRegistrationsAndShortcutsAsync(templateId, toRegister, ct);
+                _wizardActiveSoftwareJobTemplateId = templateId;
+                finishedJob = await WaitForSoftwareJobCompletionAsync(templateId, ct);
+                _wizardActiveSoftwareJobTemplateId = null;
+                WizardResult.Show(finishedJob);
             }
 
-            MarkWizardStepDone(2);
+            InstallStepItem.SetActive(WizardProgressSteps, WizardProgressSteps.Count - 1);
+            await _refreshStateAsync();
+            ShowAddedApps(await PersistRegistrationsAndShortcutsAsync(
+                templateId,
+                TakeInstalledRegistrations(templateId, finishedJob),
+                ct));
             await _refreshStateAsync();
 
             if (ReferenceEquals(_wizardInstallCts, cts))
             {
+                InstallStepItem.SetActive(WizardProgressSteps, WizardProgressSteps.Count);
                 IsBackgroundAppInstallActive = false;
                 BackgroundAppInstallLabel = string.Empty;
                 IsWizardInstallCompleted = true;
@@ -1443,41 +1448,45 @@ public sealed partial class AppsViewModel
 
             if (!IsAddAppWizardOpen || WizardStep != 3)
             {
-                _ui.ShowInfoToast(
-                    Loc.Instance.AppsWizardProgressDoneTitle,
-                    _wizardCompletedFirstAppName ?? WizardCompletedNote ?? string.Empty);
+                _hasUnseenFailedApps = WizardResult.Items.Any(static item => item.IsFailed);
+                if (finishedJob is null)
+                {
+                    _ui.ShowInfoToast(
+                        Loc.Instance.AppsWizardProgressDoneTitle,
+                        _wizardCompletedFirstAppName ?? WizardCompletedNote ?? string.Empty);
+                }
             }
         }
         catch (OperationCanceledException)
         {
             if (ReferenceEquals(_wizardInstallCts, cts))
             {
-                RemovePendingRegistrations(templateId);
-                IsBackgroundAppInstallActive = false;
-                BackgroundAppInstallLabel = string.Empty;
+                DropWizardInstall(bucketKey, templateId);
                 WizardStep = 1;
-                if (_lastState is not null)
-                {
-                    ReconcileAppsFromState(_lastState, _lastRunning);
-                }
             }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             if (ReferenceEquals(_wizardInstallCts, cts))
             {
-                RemovePendingRegistrations(templateId);
-                IsBackgroundAppInstallActive = false;
-                BackgroundAppInstallLabel = string.Empty;
-                WizardInstallError = ex.Message;
-                if (_lastState is not null)
+                DropWizardInstall(bucketKey, templateId);
+                if (WizardResult.HasResult)
                 {
-                    ReconcileAppsFromState(_lastState, _lastRunning);
+                    // The apps that are installed stay, so their result stays too.
+                    IsWizardInstallCompleted = true;
+                }
+                else
+                {
+                    WizardInstallError = ex.Message;
                 }
 
                 if (!IsAddAppWizardOpen || WizardStep != 3)
                 {
                     _ui.ShowToast(Loc.Instance.CommonError, ex.Message, ToastSeverity.Error);
+                }
+                else if (WizardResult.HasResult)
+                {
+                    _ui.ShowErrorDialog(ex.Message);
                 }
             }
         }
@@ -1494,13 +1503,194 @@ public sealed partial class AppsViewModel
         }
     }
 
-    private async Task PersistRegistrationsAndShortcutsAsync(
+    private void DropWizardInstall(string bucketKey, string? templateId)
+    {
+        _pendingAppRegistrations.Remove(bucketKey);
+        if (!string.IsNullOrWhiteSpace(templateId ?? _wizardActiveSoftwareJobTemplateId))
+        {
+            _pendingAppRegistrations.Remove((templateId ?? _wizardActiveSoftwareJobTemplateId)!);
+        }
+
+        IsBackgroundAppInstallActive = false;
+        BackgroundAppInstallLabel = string.Empty;
+        if (_lastState is not null)
+        {
+            ReconcileAppsFromState(_lastState, _lastRunning);
+        }
+    }
+
+    private void ShowWizardProgress(params ReadOnlySpan<string> stepKeys)
+    {
+        _wizardJob = null;
+        WizardInstallError = null;
+        if (!WizardResult.HasResult)
+        {
+            // During a retry the apps that are installed already stay in the result, and so does the way to start them.
+            WizardCompletedNote = null;
+            _wizardCompletedFirstAppId = null;
+            _wizardCompletedFirstAppName = null;
+        }
+
+        IsWizardInstallCompleted = false;
+        IsWizardInstallInFlight = true;
+        WizardStep = 3;
+        WizardProgressSteps.Clear();
+        foreach (string stepKey in stepKeys)
+        {
+            WizardProgressSteps.Add(new InstallStepItem(stepKey));
+        }
+
+        InstallStepItem.SetActive(WizardProgressSteps, 0);
+        NotifyWizardProgressChanged();
+    }
+
+    private void ClearWizardResult()
+    {
+        WizardResult.Clear();
+        _hasUnseenFailedApps = false;
+        _failedAppRegistrations.Clear();
+        IsWizardInstallCompleted = false;
+    }
+
+    /// <summary>
+    /// Shows the stage of the job that the wizard waits for.
+    /// </summary>
+    private void SyncWizardJob(TemplateSoftwareJobState? job)
+    {
+        if (job is null
+            || !string.Equals(job.TemplateId, _wizardActiveSoftwareJobTemplateId, StringComparison.OrdinalIgnoreCase)
+            || WizardProgressSteps.Count < 4)
+        {
+            return;
+        }
+
+        _wizardJob = job;
+        WizardProgressSteps[2].LabelKey = InstallStepItem.GetFinalizeLabelKey(job);
+        InstallStepItem.SetActive(
+            WizardProgressSteps,
+            job.IsRunning ? Math.Max(_wizardFirstJobStep, SoftwareJobText.GetStepIndex(job)) : WizardProgressSteps.Count - 1);
+        NotifyWizardProgressChanged();
+    }
+
+    private void NotifyWizardProgressChanged()
+    {
+        OnPropertyChanged(nameof(WizardProgressTitle));
+        OnPropertyChanged(nameof(WizardProgressDetail));
+        OnPropertyChanged(nameof(CanStopWizardInstall));
+        OnPropertyChanged(nameof(StopWizardInstallText));
+    }
+
+    /// <summary>
+    /// Returns the chosen settings of the apps that are in the template now, and keeps those of the failed apps for a retry.
+    /// </summary>
+    private List<PendingWizardAppRegistration> TakeInstalledRegistrations(string templateId, TemplateSoftwareJobState? job)
+    {
+        if (!_pendingAppRegistrations.Remove(templateId, out List<PendingWizardAppRegistration>? registrations))
+        {
+            return [];
+        }
+
+        SoftwareTemplateRecord? template = FindTemplate(templateId);
+        List<PendingWizardAppRegistration> installed = [];
+        for (int i = 0; i < registrations.Count; i++)
+        {
+            StorePackage package = registrations[i].Package;
+            _failedAppRegistrations.RemoveAll(
+                failed => string.Equals(failed.Package.WingetId, package.WingetId, StringComparison.OrdinalIgnoreCase));
+            TemplateSoftwareJobItemState? item = job?.Items.FirstOrDefault(
+                candidate => string.Equals(candidate.WingetId, package.WingetId, StringComparison.OrdinalIgnoreCase));
+            if (item is { Status: TemplateSoftwareJobItemStatus.Failed })
+            {
+                _failedAppRegistrations.Add(registrations[i]);
+            }
+            else if (item is { IsInstalled: false })
+            {
+                // The user stopped it.
+                continue;
+            }
+            else if (job is null || item is not null || IsInstalledIn(template, package))
+            {
+                installed.Add(registrations[i]);
+            }
+        }
+
+        return installed;
+    }
+
+    /// <summary>
+    /// Returns whether the template has an app that the job did not install. The user can also have removed it from the queue.
+    /// </summary>
+    private static bool IsInstalledIn(SoftwareTemplateRecord? template, StorePackage package) =>
+        template is not null
+        && FindInventoryMatch(
+            template,
+            package.WingetId,
+            GuestAppLaunchTargetValidator.ResolveCanonicalAppKey(package.WingetId, package.DisplayName),
+            package.DisplayName) is not null;
+
+    /// <summary>
+    /// The software window can install the failed apps of the wizard too, for example after a click on the notification.
+    /// They still get the settings chosen in the wizard, and the wizard no longer shows them as failed.
+    /// </summary>
+    private void AdoptRetryOfSoftwareWindow(TemplateSoftwareJobState? job)
+    {
+        if (job is not { IsCompleted: true }
+            || IsWizardInstallInFlight
+            || WizardResult.Job is not { } shownJob
+            || string.Equals(shownJob.OperationId, job.OperationId, StringComparison.Ordinal)
+            || !string.Equals(shownJob.TemplateId, job.TemplateId, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        List<PendingWizardAppRegistration> installed = _failedAppRegistrations.FindAll(registration => job.Items.Any(
+            item => item.IsInstalled
+                && string.Equals(item.WingetId, registration.Package.WingetId, StringComparison.OrdinalIgnoreCase)));
+        if (installed.Count == 0)
+        {
+            return;
+        }
+
+        _failedAppRegistrations.RemoveAll(installed.Contains);
+        WizardResult.RetryOperationId = job.OperationId;
+        WizardResult.Show(job);
+        _hasUnseenFailedApps &= WizardResult.Items.Any(static item => item.IsFailed);
+        _ = AddAdoptedAppsAsync(job.TemplateId, installed);
+    }
+
+    private async Task AddAdoptedAppsAsync(string templateId, List<PendingWizardAppRegistration> registrations)
+    {
+        try
+        {
+            ShowAddedApps(await PersistRegistrationsAndShortcutsAsync(templateId, registrations, CancellationToken.None));
+            await _refreshStateAsync();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _ui.ShowToast(Loc.Instance.CommonError, ex.Message, ToastSeverity.Error);
+        }
+    }
+
+    private void ShowAddedApps(AddedWizardApps added)
+    {
+        if (added.FirstAppId is not null)
+        {
+            _wizardCompletedFirstAppId = added.FirstAppId;
+            _wizardCompletedFirstAppName = added.FirstAppName;
+        }
+
+        WizardCompletedNote = added.Note ?? WizardCompletedNote;
+        OnPropertyChanged(nameof(ShowWizardLaunchNowButton));
+        OnPropertyChanged(nameof(WizardLaunchNowLabel));
+    }
+
+    private async Task<AddedWizardApps> PersistRegistrationsAndShortcutsAsync(
         string targetTemplateId,
         List<PendingWizardAppRegistration> registrations,
         CancellationToken ct)
     {
-        _wizardCompletedFirstAppId = null;
-        _wizardCompletedFirstAppName = null;
+        string? firstAppId = null;
+        string? firstAppName = null;
         List<string> namesWithoutTile = [];
         for (int i = 0; i < registrations.Count; i++)
         {
@@ -1564,18 +1754,19 @@ public sealed partial class AppsViewModel
                 reg.CreateStartMenuShortcut,
                 ct);
 
-            if (_wizardCompletedFirstAppId is null)
+            if (firstAppId is null)
             {
-                _wizardCompletedFirstAppId = persistedAppId;
-                _wizardCompletedFirstAppName = displayName;
+                firstAppId = persistedAppId;
+                firstAppName = displayName;
             }
         }
 
-        WizardCompletedNote = namesWithoutTile.Count == 0
-            ? null
-            : Loc.FormatApp("Apps.WizardNoTileFormat", string.Join(", ", namesWithoutTile));
-        OnPropertyChanged(nameof(ShowWizardLaunchNowButton));
-        OnPropertyChanged(nameof(WizardLaunchNowLabel));
+        return new AddedWizardApps(
+            firstAppId,
+            firstAppName,
+            Note: namesWithoutTile.Count == 0
+                ? null
+                : Loc.FormatApp("Apps.WizardNoTileFormat", string.Join(", ", namesWithoutTile)));
     }
 
     private async Task CreateAppShortcutsAsync(
@@ -1662,15 +1853,7 @@ public sealed partial class AppsViewModel
         return ops;
     }
 
-    private void RegisterPendingAppConfigs(
-        string bucketKey,
-        IReadOnlyList<StorePackage> picked,
-        string templateName,
-        AppLaunchModePreference launchMode,
-        NetworkProfileConfig? network,
-        bool behaviorMonitoring,
-        bool createDesktopShortcut,
-        bool createStartMenuShortcut)
+    private void AddPendingRegistrations(string bucketKey, IReadOnlyList<PendingWizardAppRegistration> registrations)
     {
         if (!_pendingAppRegistrations.TryGetValue(bucketKey, out List<PendingWizardAppRegistration>? bucket))
         {
@@ -1678,72 +1861,31 @@ public sealed partial class AppsViewModel
             _pendingAppRegistrations[bucketKey] = bucket;
         }
 
-        for (int i = 0; i < picked.Count; i++)
+        for (int i = 0; i < registrations.Count; i++)
         {
-            StorePackage package = picked[i];
-            int existingIdx = bucket.FindIndex(
-                r => string.Equals(r.Package.WingetId, package.WingetId, StringComparison.OrdinalIgnoreCase));
-            var reg = new PendingWizardAppRegistration(
-                package,
-                templateName,
-                launchMode,
-                network,
-                behaviorMonitoring,
-                createDesktopShortcut,
-                createStartMenuShortcut);
+            PendingWizardAppRegistration registration = registrations[i];
+            int existingIdx = bucket.FindIndex(other => string.Equals(
+                other.Package.WingetId,
+                registration.Package.WingetId,
+                StringComparison.OrdinalIgnoreCase));
             if (existingIdx >= 0)
             {
-                bucket[existingIdx] = reg;
+                bucket[existingIdx] = registration;
             }
             else
             {
-                bucket.Add(reg);
+                bucket.Add(registration);
             }
         }
     }
 
     private void MovePendingRegistrations(string fromKey, string toKey)
     {
-        if (!_pendingAppRegistrations.TryGetValue(fromKey, out List<PendingWizardAppRegistration>? source))
+        if (!string.Equals(fromKey, toKey, StringComparison.OrdinalIgnoreCase)
+            && _pendingAppRegistrations.Remove(fromKey, out List<PendingWizardAppRegistration>? registrations))
         {
-            return;
+            AddPendingRegistrations(toKey, registrations);
         }
-
-        _pendingAppRegistrations.Remove(fromKey);
-        if (!_pendingAppRegistrations.TryGetValue(toKey, out List<PendingWizardAppRegistration>? dest))
-        {
-            _pendingAppRegistrations[toKey] = source;
-            return;
-        }
-
-        for (int i = 0; i < source.Count; i++)
-        {
-            int idx = dest.FindIndex(r => string.Equals(r.Package.WingetId, source[i].Package.WingetId, StringComparison.OrdinalIgnoreCase));
-            if (idx >= 0)
-            {
-                dest[idx] = source[i];
-            }
-            else
-            {
-                dest.Add(source[i]);
-            }
-        }
-    }
-
-    private List<PendingWizardAppRegistration> ConsumePendingRegistrations(string bucketKey)
-    {
-        if (_pendingAppRegistrations.TryGetValue(bucketKey, out List<PendingWizardAppRegistration>? bucket))
-        {
-            _pendingAppRegistrations.Remove(bucketKey);
-            return bucket;
-        }
-
-        return [];
-    }
-
-    private void RemovePendingRegistrations(string bucketKey)
-    {
-        _pendingAppRegistrations.Remove(bucketKey);
     }
 
     private void UpdateBackgroundInstallLabelFromPending()
@@ -1761,12 +1903,11 @@ public sealed partial class AppsViewModel
     }
 
     private void AppendInstallingTiles(
-        List<(string Id, string DisplayName, string TemplateId, string TemplateName, string AppKey, string? WingetId, string? IconKey, bool NeedsLightBackdrop, GuestAppLaunchTarget? LaunchTarget, bool IsPersisted, AppLaunchModePreference LaunchMode, string? BoundSbId, string? BoundSbName, AppReclickPreference ReclickMode, NetworkProfileConfig? Network, bool Monitoring, GpuSettings? Gpu, ClipboardMode? Clipboard, string? BorderHex, bool IsInstalling, string InstallStatusText)> desired,
+        List<(string Id, string DisplayName, string TemplateId, string TemplateName, string AppKey, string? WingetId, string? IconKey, bool NeedsLightBackdrop, GuestAppLaunchTarget? LaunchTarget, bool IsPersisted, AppLaunchModePreference LaunchMode, string? BoundSbId, string? BoundSbName, AppReclickPreference ReclickMode, NetworkProfileConfig? Network, bool Monitoring, GpuSettings? Gpu, ClipboardMode? Clipboard, string? BorderHex, bool IsInstalling, bool IsInstallDone, string InstallStatusText)> desired,
         HashSet<string> emittedIds,
         HashSet<string> emittedCompositeKeys)
     {
         TemplateSoftwareJobState? activeJob = _activeTemplateSoftwareJob is { IsRunning: true } j ? j : null;
-        var seenInstallingWingetKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         // 1. Emit installing tiles from live TemplateSoftwareJob (covers BOTH Apps Wizard AND Templates Software Store installs!).
         if (activeJob is { Items.Count: > 0 })
@@ -1794,8 +1935,6 @@ public sealed partial class AppsViewModel
                     continue;
                 }
 
-                seenInstallingWingetKeys.Add($"{activeJob.TemplateId}|{item.WingetId}");
-                string statusText = ResolveInstallingStatusText(activeJob, item);
                 desired.Add((
                     tileId,
                     item.DisplayName,
@@ -1817,7 +1956,8 @@ public sealed partial class AppsViewModel
                     null,
                     null,
                     true,
-                    statusText));
+                    item.IsInstalled && activeJob.Phase != TemplateSoftwareJobPhase.FinalizingTemplate,
+                    ResolveInstallingStatusText(activeJob, item)));
             }
         }
 
@@ -1827,12 +1967,24 @@ public sealed partial class AppsViewModel
             string bucketTemplateId = string.Equals(kvp.Key, PendingNewTemplateBucketKey, StringComparison.OrdinalIgnoreCase)
                 ? string.Empty
                 : kvp.Key;
+
+            // Once the job runs, its own list says which apps are still to come.
+            if (activeJob is not null && string.Equals(activeJob.TemplateId, bucketTemplateId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            TemplateSoftwareJobState? finishedJob = _wizardJob is { IsCompleted: true } finished
+                && string.Equals(finished.TemplateId, bucketTemplateId, StringComparison.OrdinalIgnoreCase)
+                    ? finished
+                    : null;
             List<PendingWizardAppRegistration> regs = kvp.Value;
             for (int i = 0; i < regs.Count; i++)
             {
                 PendingWizardAppRegistration reg = regs[i];
-                if (!string.IsNullOrEmpty(bucketTemplateId)
-                    && seenInstallingWingetKeys.Contains($"{bucketTemplateId}|{reg.Package.WingetId}"))
+                if (finishedJob is not null
+                    && !finishedJob.Items.Any(item => item.IsInstalled
+                        && string.Equals(item.WingetId, reg.Package.WingetId, StringComparison.OrdinalIgnoreCase)))
                 {
                     continue;
                 }
@@ -1871,7 +2023,10 @@ public sealed partial class AppsViewModel
                     null,
                     null,
                     true,
-                    Loc.Instance.AppsInstallingStatusPreparing));
+                    finishedJob is not null,
+                    finishedJob is not null
+                        ? Loc.Instance.SoftwareStoreInstalledBadge
+                        : Loc.Instance.AppsInstallingStatusPreparing));
             }
         }
     }
@@ -1904,22 +2059,18 @@ public sealed partial class AppsViewModel
             return Loc.Instance.AppsInstallingStatusPreparing;
         }
 
-        if (job.Phase is TemplateSoftwareJobPhase.RebootingGuest
-            or TemplateSoftwareJobPhase.ScanningInventory
-            or TemplateSoftwareJobPhase.FinalizingTemplate)
+        if (job.Phase == TemplateSoftwareJobPhase.FinalizingTemplate)
         {
-            return Loc.Instance.AppsInstallingStatusFinishing;
+            return SoftwareJobText.GetStage(job);
         }
 
         return item.Status switch
         {
             TemplateSoftwareJobItemStatus.Queued => Loc.Instance.AppsInstallingStatusQueued,
-            TemplateSoftwareJobItemStatus.Downloading => item.PercentComplete is > 0 and < 100
-                ? Loc.FormatApp("Apps.InstallingStatusDownloadingPctFormat", item.PercentComplete)
-                : Loc.Instance.AppsInstallingStatusDownloading,
-            TemplateSoftwareJobItemStatus.Installing => Loc.Instance.AppsInstallingStatusInstalling,
-            TemplateSoftwareJobItemStatus.Succeeded => Loc.Instance.AppsInstallingStatusFinishing,
-            _ => Loc.Instance.AppsInstallingStatusPreparing,
+            TemplateSoftwareJobItemStatus.Installing => job.Phase == TemplateSoftwareJobPhase.StoppingQueue
+                ? SoftwareJobText.GetStage(job)
+                : Loc.Instance.AppsInstallingStatusInstalling,
+            _ => Loc.Instance.SoftwareStoreInstalledBadge,
         };
     }
 
@@ -1958,7 +2109,7 @@ public sealed partial class AppsViewModel
         throw new TimeoutException(Loc.Instance.AppsWizardErrTemplateTimeout);
     }
 
-    private async Task WaitForSoftwareJobCompletionAsync(string templateId, int installStepIndex, CancellationToken ct)
+    private async Task<TemplateSoftwareJobState> WaitForSoftwareJobCompletionAsync(string templateId, CancellationToken ct)
     {
         for (int attempt = 0; attempt < 1800; attempt++)
         {
@@ -1972,35 +2123,10 @@ public sealed partial class AppsViewModel
 
             if (resp.TemplateSoftwareJob is { } job)
             {
-                bool phaseChanged = _activeTemplateSoftwareJob?.Phase != job.Phase;
-                _activeTemplateSoftwareJob = job.IsRunning ? job : null;
-                if (_lastState is not null)
-                {
-                    ReconcileAppsFromState(_lastState, _lastRunning);
-                    if (phaseChanged)
-                    {
-                        RefreshWizardTemplatesFromState(_lastState);
-                    }
-                }
-
-                if (job.Phase is TemplateSoftwareJobPhase.ScanningInventory or TemplateSoftwareJobPhase.FinalizingTemplate)
-                {
-                    MarkWizardStepDone(installStepIndex);
-                    MarkWizardStepActive(installStepIndex + 1);
-                }
-
+                _publishSoftwareJob(job);
                 if (job.IsCompleted)
                 {
-                    if (job.Phase is TemplateSoftwareJobPhase.Failed
-                        or TemplateSoftwareJobPhase.Canceled
-                        or TemplateSoftwareJobPhase.CompletedWithErrors)
-                    {
-                        string? itemError = job.Items?.FirstOrDefault(
-                            it => it.Status == TemplateSoftwareJobItemStatus.Failed && !string.IsNullOrWhiteSpace(it.Detail))?.Detail;
-                        throw new InvalidOperationException(job.ErrorMessage ?? itemError ?? Loc.Instance.CommonError);
-                    }
-
-                    return;
+                    return job;
                 }
             }
 
@@ -2008,24 +2134,6 @@ public sealed partial class AppsViewModel
         }
 
         throw new TimeoutException(Loc.Instance.AppsWizardErrInstallTimeout);
-    }
-
-    private void MarkWizardStepActive(int index)
-    {
-        if (index >= 0 && index < WizardProgressSteps.Count)
-        {
-            WizardProgressSteps[index].IsActive = true;
-            WizardProgressSteps[index].IsCompleted = false;
-        }
-    }
-
-    private void MarkWizardStepDone(int index)
-    {
-        if (index >= 0 && index < WizardProgressSteps.Count)
-        {
-            WizardProgressSteps[index].IsActive = false;
-            WizardProgressSteps[index].IsCompleted = true;
-        }
     }
 
     private void RefreshWizardLocalizedText()
@@ -2040,6 +2148,9 @@ public sealed partial class AppsViewModel
         {
             WizardProgressSteps[i].RefreshLocalizedText();
         }
+
+        WizardResult.RefreshLocalizedText();
+        NotifyWizardProgressChanged();
 
         TemplateBlockingDialog.RefreshLocalizedText();
 

@@ -1,0 +1,105 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.SoftwareJobResultView"
+             x:Name="SoftwareJobResultRoot"
+             x:DataType="vm:SoftwareJobResultViewModel">
+
+  <!-- What became of each app. Shared by the software window and the Add App wizard. -->
+  <StackPanel Spacing="12">
+    <Panel Width="44" Height="44" HorizontalAlignment="Center">
+      <Border Width="44"
+              Height="44"
+              CornerRadius="22"
+              Background="{DynamicResource AccentSoftBrush}"
+              IsVisible="{Binding IsSuccess}">
+        <controls:SvgIcon Kind="Check"
+                          IconSize="22"
+                          StrokeThickness="2.2"
+                          Foreground="{DynamicResource DotOnBrush}"
+                          HorizontalAlignment="Center"
+                          VerticalAlignment="Center" />
+      </Border>
+      <Border Width="44"
+              Height="44"
+              CornerRadius="22"
+              Background="{DynamicResource WarnSoftBrush}"
+              IsVisible="{Binding !IsSuccess}">
+        <controls:SvgIcon Kind="AlertTriangle"
+                          IconSize="22"
+                          Foreground="{DynamicResource DotWarnBrush}"
+                          HorizontalAlignment="Center"
+                          VerticalAlignment="Center" />
+      </Border>
+    </Panel>
+
+    <StackPanel Spacing="6">
+      <TextBlock x:Name="SoftwareJobResultTitle"
+                 Text="{Binding Title}"
+                 FontSize="16"
+                 FontWeight="SemiBold"
+                 TextAlignment="Center"
+                 TextWrapping="Wrap" />
+      <TextBlock x:Name="SoftwareJobResultDetail"
+                 Text="{Binding Detail}"
+                 FontSize="13"
+                 Foreground="{DynamicResource InkSecondaryBrush}"
+                 TextAlignment="Center"
+                 TextWrapping="Wrap" />
+    </StackPanel>
+
+    <ItemsControl x:Name="SoftwareJobResultList"
+                  ItemsSource="{Binding Items}">
+      <ItemsControl.ItemTemplate>
+        <DataTemplate x:DataType="vm:SoftwareQueueItemViewModel">
+          <Grid ColumnDefinitions="Auto,10,*,12,Auto" MinHeight="40">
+            <controls:AppIcon Grid.Column="0"
+                              Source="{Binding IconBitmap}"
+                              FallbackGlyph="{Binding FallbackGlyph}"
+                              NeedsLightBackdrop="{Binding NeedsLightBackdrop}"
+                              BoxSize="28"
+                              IconSize="20"
+                              BoxCornerRadius="6"
+                              VerticalAlignment="Center" />
+            <StackPanel Grid.Column="2" Spacing="1" VerticalAlignment="Center">
+              <TextBlock Text="{Binding DisplayName}"
+                         FontSize="13"
+                         FontWeight="Medium"
+                         TextTrimming="CharacterEllipsis" />
+              <TextBlock Text="{Binding DetailText}"
+                         IsVisible="{Binding IsFailed}"
+                         FontSize="11.5"
+                         Foreground="{DynamicResource DangerBrush}"
+                         TextWrapping="Wrap" />
+            </StackPanel>
+            <Panel Grid.Column="4" VerticalAlignment="Center">
+              <TextBlock Text="{Binding SoftwareStoreInstalledBadge, Source={x:Static loc:Loc.Instance}}"
+                         IsVisible="{Binding IsSucceeded}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <TextBlock Text="{Binding DetailText}"
+                         IsVisible="{Binding IsCanceled}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkMutedBrush}" />
+              <Panel IsVisible="{Binding #SoftwareJobResultRoot.((vm:SoftwareJobResultViewModel)DataContext).IsRetryAllowed}">
+                <Button Classes="BtnSecondary Compact"
+                        IsVisible="{Binding IsFailed}"
+                        Command="{Binding #SoftwareJobResultRoot.((vm:SoftwareJobResultViewModel)DataContext).RetryCommand}"
+                        CommandParameter="{Binding}"
+                        Content="{Binding SoftwareStoreRetryAction, Source={x:Static loc:Loc.Instance}}" />
+              </Panel>
+            </Panel>
+          </Grid>
+        </DataTemplate>
+      </ItemsControl.ItemTemplate>
+    </ItemsControl>
+
+    <Button Classes="BtnSecondary Compact"
+            HorizontalAlignment="Right"
+            IsVisible="{Binding ShowRetryAll}"
+            Command="{Binding RetryAllCommand}"
+            Content="{Binding RetryAllText}" />
+  </StackPanel>
+</UserControl>

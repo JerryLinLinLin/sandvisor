@@ -1558,7 +1558,7 @@ public sealed class HomeAndLaunchUiTests : AvaloniaUiTestBase
             OpenRdpAfter: false,
             PendingReboot: false,
             WinGetReady: true,
-            Items: [new TemplateSoftwareJobItemState("7zip.7zip", "7-Zip", kind, TemplateSoftwareJobItemStatus.Installing, 40)],
+            Items: [new TemplateSoftwareJobItemState("7zip.7zip", "7-Zip", kind, TemplateSoftwareJobItemStatus.Installing)],
             LogTail: null,
             StartedAtUtc: DateTimeOffset.UtcNow);
 
@@ -1603,7 +1603,7 @@ public sealed class HomeAndLaunchUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.ShowHomeOutdatedComposerOverlay);
             Assert.True(viewModel.ShowHomeOverlayBuildingIcon);
             Assert.False(viewModel.ShowHomeOverlayNoTemplateIcon);
-            Assert.Equal(Loc.Instance.SidebarBusyInstallingSoftware, viewModel.HomeOutdatedOverlayTitle);
+            Assert.Equal("正在安装软件 1/1", viewModel.HomeOutdatedOverlayTitle);
             Assert.Equal(viewModel.StandbyStatusText, viewModel.HomeOutdatedOverlayTitle);
             Assert.Equal(Loc.Instance.HomeSoftwareJobOverlayDesc, viewModel.HomeOutdatedOverlaySubtitle);
             Assert.False(viewModel.Sandboxes.CanCreateNewSandbox);
@@ -1623,10 +1623,11 @@ public sealed class HomeAndLaunchUiTests : AvaloniaUiTestBase
 
             job = CreateJob(TemplateSoftwareOperationKind.Upgrade);
             await ShowStateAsync(unlocked);
-            Assert.Equal(Loc.Instance.SidebarBusyUpdatingSoftware, viewModel.HomeOutdatedOverlayTitle);
+            Assert.Equal("正在更新软件 1/1", viewModel.HomeOutdatedOverlayTitle);
 
-            // An install started from the Add App wizard is named as an app, and its progress opens on the Apps page.
-            job = CreateJob(TemplateSoftwareOperationKind.Install);
+            // The Add App wizard is at work before its job starts, and its progress opens on the Apps page.
+            job = null;
+            backend.UpdateState(state => state with { Settings = state.Settings with { OnboardingCompleted = true } });
             viewModel.Apps.IsWizardInstallInFlight = true;
             viewModel.Apps.RunWizardInBackgroundCommand.Execute(null);
             await ShowStateAsync(unlocked);
@@ -1644,8 +1645,6 @@ public sealed class HomeAndLaunchUiTests : AvaloniaUiTestBase
             viewModel.NavigateHomeCommand.Execute(null);
 
             // 3. An open edit and a template that was left unlocked each name their own reason.
-            job = null;
-            backend.UpdateState(state => state with { Settings = state.Settings with { OnboardingCompleted = true } });
             editingTemplateIds = [ready.Id];
             await ShowStateAsync(unlocked);
             Assert.Equal(Loc.Instance.SidebarBusyEditingTemplate, viewModel.HomeOutdatedOverlayTitle);
